@@ -94,6 +94,8 @@ models/*.onnx
 # Config backups and control panel outputs
 configs/*.bak_*
 data/analysis_results/control_panel/
+/data/analysis_results/control_panel_duplicates_archive/
+/data/analysis_results/merged_fast/
 data/analysis_results/kinematic_validation/
 data/analysis_results/racket_pose_acceptance_*/
 
@@ -111,10 +113,7 @@ data/analysis_results/racket_pose_acceptance_*/
 # Node/Frontend (if any)
 data/control_uploads/
 node_modules/
-__pycache__/*.pyc
 clips/highlights/recordings/
-debug_frames/
-debug_frames/
 graphify-out/
 
 # Local runtime SQLite database
