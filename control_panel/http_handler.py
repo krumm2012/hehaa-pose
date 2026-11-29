@@ -245,6 +245,22 @@ def create_handler(controller: LocalPipelineController):
                         ),
                         head_only=head_only,
                     )
+                elif path in ("/api/players/training-history", "/api/players/training-history/events"):
+                    from urllib.parse import parse_qs, urlsplit
+                    query = parse_qs(urlsplit(self.path).query)
+                    if path.endswith("/events"):
+                        result = controller.training_history.events(
+                            query.get("session_id", [""])[0],
+                            query.get("stroke_type", ["all"])[0],
+                        )
+                    else:
+                        result = controller.training_history.overview(
+                            query.get("player_id", [None])[0],
+                            scope=query.get("scope", ["player"])[0],
+                            offset=int(query.get("offset", ["0"])[0]),
+                            limit=int(query.get("limit", ["25"])[0]),
+                        )
+                    self._send_json(result, head_only=head_only)
                 elif path == "/api/players/coach-reviews":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
@@ -394,6 +410,13 @@ def create_handler(controller: LocalPipelineController):
                 "/api/ground/profile/import",
                 "/api/players",
                 "/api/players/global-review",
+                "/api/players/training-history/reindex",
+                "/api/players/training-history/assign",
+                "/api/players/training-history/avatar",
+                "/api/players/training-history/delete",
+                "/api/players/training-history/restore",
+                "/api/players/training-history/restore-archive",
+                "/api/players/training-history/purge",
                 "/api/sessions/assign-player",
                 "/api/sessions/assign-player-batch",
                 "/api/sessions/dedup-cleanup",
@@ -449,6 +472,28 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.create_or_update_player(payload))
                 elif path == "/api/players/global-review":
                     self._send_json(controller.generate_player_global_review(payload))
+                elif path == "/api/players/training-history/reindex":
+                    self._send_json(controller.reindex_training_history())
+                elif path == "/api/players/training-history/assign":
+                    self._send_json(controller.training_history.assign(payload))
+                elif path == "/api/players/training-history/avatar":
+                    self._send_json(controller.training_history.set_avatar(payload))
+                elif path == "/api/players/training-history/purge":
+                    self._send_json(controller.purge_missing_training_history(payload))
+                elif path in (
+                    "/api/players/training-history/delete",
+                    "/api/players/training-history/restore",
+                    "/api/players/training-history/restore-archive",
+                ):
+                    session_id = payload.get("session_id")
+                    if not isinstance(session_id, str) or not session_id:
+                        raise ValueError("请指定训练记录 ID")
+                    if path.endswith("/delete"):
+                        self._send_json(controller.delete_training_history_record(session_id, payload.get("snapshot_version")))
+                    elif path.endswith("/restore-archive"):
+                        self._send_json(controller.restore_archived_training(session_id))
+                    else:
+                        self._send_json(controller.training_history.restore(session_id))
                 elif path == "/api/sessions/assign-player":
                     self._send_json(controller.assign_session_player(payload))
                 elif path == "/api/sessions/assign-player-batch":

@@ -18,8 +18,10 @@ from control_panel.db_store import (
     DEFAULT_PLAYER_NAME,
     _SESSION_ID_SAFE_PATTERN,
     _group_duplicate_sessions,
+    normalize_stroke_side,
     SessionDatabase,
 )
+from control_panel.player_history import PlayerHistoryWorkflow
 from control_panel.settings import _session_capture_time
 from control_panel.trajectory_refiner import SessionTrajectoryCache, refine_swing_trajectory
 from manual_review_workflow import (
@@ -48,6 +50,7 @@ class SessionStore:
         self._file_hash_cache: Dict[Tuple[str, int, int], str] = {}
         self._trajectory_cache = SessionTrajectoryCache()
         self.db = SessionDatabase(self.workspace / "data" / "tennis_sessions.db")
+        self.history = PlayerHistoryWorkflow(self.workspace, self.db)
 
     def _file_sha256(self, raw_source: str) -> Optional[str]:
         """Compute cached SHA-256 of a local video source if it exists on disk."""
@@ -175,9 +178,12 @@ class SessionStore:
         target_file = None
         session_dir = None
         target_session_id = session_id
+        read_only_history = False
 
         if session_id:
-            clean_id = re.sub(r"[^A-Za-z0-9_-]", "", session_id)
+            if not _SESSION_ID_SAFE_PATTERN.fullmatch(session_id):
+                raise ValueError("无效的训练记录 ID")
+            clean_id = session_id
             if active_session_id and clean_id == active_session_id and event_json_rel:
                 candidate = self.workspace / event_json_rel
                 if candidate.exists():
@@ -185,14 +191,11 @@ class SessionStore:
                     session_dir = (self.workspace / session_dir_rel) if session_dir_rel else candidate.parent
                     target_session_id = active_session_id
             if target_file is None:
-                base_dir = self.workspace / "data" / "analysis_results" / "control_panel"
-                candidate_dir = base_dir / clean_id
-                if candidate_dir.is_dir() and candidate_dir.resolve().parent == base_dir.resolve():
-                    json_candidates = list(candidate_dir.glob("*_swing_events.json"))
-                    if json_candidates:
-                        target_file = json_candidates[0]
-                        session_dir = candidate_dir
-                        target_session_id = clean_id
+                target_file = self.history.catalogue.event_path(clean_id)
+                if target_file is not None:
+                    session_dir = target_file.parent
+                    standard_dir = self.workspace / "data" / "analysis_results" / "control_panel" / clean_id
+                    read_only_history = session_dir != standard_dir.resolve()
         else:
             if event_json_rel:
                 candidate = self.workspace / event_json_rel
@@ -286,7 +289,7 @@ class SessionStore:
                 if len(self._session_events_cache) >= 32:
                     self._session_events_cache.pop(next(iter(self._session_events_cache)))
                 self._session_events_cache[cache_key] = (file_sig, result)
-            if resolved_sid:
+            if resolved_sid and not read_only_history:
                 try:
                     ts = _session_capture_time(session_dir) if session_dir else target_file.stat().st_mtime
                     disp = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
@@ -310,7 +313,7 @@ class SessionStore:
             "summary": events_res.get("summary") or {},
         }
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, *, include_deleted: bool = False) -> List[Dict[str, Any]]:
         base_dir = self.workspace / "data" / "analysis_results" / "control_panel"
         if not base_dir.exists():
             return []
@@ -443,6 +446,9 @@ class SessionStore:
             entry["player_name"] = p_info["player_name"] if p_info else DEFAULT_PLAYER_NAME
             entry["view_mode"] = p_info.get("view_mode", "single_view") if p_info else "single_view"
 
+        if not include_deleted:
+            hidden_sessions = self.history.hidden_session_ids()
+            sessions = [entry for entry in sessions if entry["session_id"] not in hidden_sessions]
         _, dedup_summary = _group_duplicate_sessions(sessions)
         kept_map = dedup_summary["kept_duplicates_map"]
         hidden_set = set(dedup_summary["hidden_session_ids"])
@@ -471,7 +477,7 @@ class SessionStore:
         return sessions
 
     def list_players(self) -> List[Dict[str, Any]]:
-        return self.db.list_players()
+        return self.db.list_players(exclude_session_ids=self.history.hidden_session_ids())
 
     def create_or_update_player(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.db.create_or_update_player(
@@ -504,6 +510,7 @@ class SessionStore:
         return self.db.compare_player_sessions(
             player_id=player_id or DEFAULT_PLAYER_ID,
             stroke_type=stroke_type,
+            exclude_session_ids=self.history.hidden_session_ids(),
         )
 
     def get_player_global_profile(
@@ -512,11 +519,12 @@ class SessionStore:
         days: Optional[int] = None,
         dedup: bool = True,
     ) -> Dict[str, Any]:
-        self.list_sessions()
+        self.list_sessions(include_deleted=True)
         return self.db.get_player_global_profile(
             player_id=player_id or DEFAULT_PLAYER_ID,
             days=days,
             dedup=dedup,
+            exclude_session_ids=self.history.hidden_session_ids(),
         )
 
     def _resolve_session_dir(self, session_id: str, stored_dir: Optional[str] = None) -> Path:
@@ -527,7 +535,7 @@ class SessionStore:
         return self.workspace / "data" / "analysis_results" / "control_panel" / session_id
 
     def get_swing_trajectory(self, session_id: str, event_id: int) -> Dict[str, Any]:
-        self.list_sessions()
+        self.list_sessions(include_deleted=True)
         sid = str(session_id or "").strip()
         if not sid or not _SESSION_ID_SAFE_PATTERN.match(sid):
             raise ValueError(f"非法 session_id: {sid}")
@@ -550,7 +558,7 @@ class SessionStore:
         days: Optional[int] = None,
         dedup: bool = True,
     ) -> Dict[str, Any]:
-        side_key = "backhand" if str(stroke_side or "").strip().lower() == "backhand" else "forehand"
+        side_key = normalize_stroke_side(stroke_side or "forehand")
         profile = self.get_player_global_profile(player_id=player_id, days=days, dedup=dedup)
         dom_hand = str((profile.get("player") or {}).get("dominant_hand") or "right")
         swings = (profile.get(side_key) or {}).get("swings") or []
@@ -585,8 +593,10 @@ class SessionStore:
         }
 
     def list_duplicate_sessions(self, player_id: Optional[str] = None) -> Dict[str, Any]:
-        self.list_sessions()
-        return self.db.list_duplicate_sessions(player_id=player_id)
+        self.list_sessions(include_deleted=True)
+        return self.db.list_duplicate_sessions(
+            player_id=player_id, exclude_session_ids=self.history.hidden_session_ids(),
+        )
 
     def cleanup_duplicate_sessions(
         self,

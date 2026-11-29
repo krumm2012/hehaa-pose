@@ -1,6 +1,11 @@
     let compareToken = "";
-    let pageViewMode = "forehand"; // "forehand" | "backhand" | "ab"
+    let pageViewMode = "forehand";
     let globalProfileData = null;
+    let globalProfileKey = "";
+    let analyticsRequest = 0;
+    let playersRequest = 0;
+    let unavailablePlayerId = "";
+    let trainingHistory = null;
     let globalGridPreset = "conflict_4"; // "conflict_4" | "timeline_4" | "best_worst_4" | "custom_2x2"
     let globalTrendMetricKey = "shoulder_turn_change";
     let globalSlots = []; // Max 4 entries: { label, side, sessionId, eventId }
@@ -20,11 +25,23 @@
     let dedupModalData = null;
     const dedupCheckedIds = new Set();
     let globalTrendViewMode = "auto"; // "auto" | "per_swing" | "per_session"
-    let trajectorySummaryBySide = { forehand: null, backhand: null };
+    let trajectorySummaryBySide = {};
+    let trajectoryRequest = 0;
     let activeTrajectorySwingList = [];
     let activeTrajectoryIndex = -1;
     let selectedRadarSwingKey = ""; // "" = global overview, or "${session_id}#${event_id}"
     let selectedGlobalAiChoice = "deepseek::deepseek-chat";
+
+    const COMPARE_STROKES = Object.freeze({
+      forehand: { label: "正手", prefix: "正", accent: "#38bdf8" },
+      single_handed_backhand: { label: "反手｜未标双反", prefix: "反", accent: "#4ade80" },
+      two_handed_backhand: { label: "双手反手", prefix: "双反", accent: "#a78bfa" },
+      backhand: { label: "反手（旧版混合）", prefix: "反", accent: "#4ade80" },
+    });
+
+    function strokeLabel(side) {
+      return Object.hasOwn(COMPARE_STROKES, side) ? COMPARE_STROKES[side].label : "";
+    }
 
     const CORE_COMPARE_METRICS = [
       { key: "shoulder_turn_change", label: "转肩角度变化", unit: "°", refMax: 90, higherBetter: true },
@@ -83,7 +100,11 @@
     }
 
     function activeStrokeSide() {
-      return pageViewMode === "backhand" ? "backhand" : "forehand";
+      return pageViewMode === "ab" ? "forehand" : pageViewMode;
+    }
+
+    function selectedPlayerId() {
+      return document.getElementById("compare-player-select")?.value || "";
     }
 
     function syncUrlParams() {
@@ -93,7 +114,7 @@
       const daysSel = document.getElementById("compare-days-select");
       const params = new URLSearchParams(window.location.search);
       params.set("mode", pageViewMode);
-      if (playerSel?.value) params.set("player_id", playerSel.value);
+      if (playerSel?.value || unavailablePlayerId) params.set("player_id", playerSel.value || unavailablePlayerId);
       else params.delete("player_id");
       if (daysSel?.value && daysSel.value !== "all") params.set("days", daysSel.value);
       else params.delete("days");
@@ -110,23 +131,23 @@
     }
 
     function updateModeTabCounts() {
-      const fhBtn = document.getElementById("mode-forehand-btn");
-      const bhBtn = document.getElementById("mode-backhand-btn");
-      const fhCnt = globalProfileData?.forehand?.total_swings;
-      const bhCnt = globalProfileData?.backhand?.total_swings;
-      if (fhBtn) fhBtn.textContent = fhCnt != null ? `🎾 正手全局 (${fhCnt}拍)` : "🎾 正手全局分析";
-      if (bhBtn) bhBtn.textContent = bhCnt != null ? `🛡️ 反手全局 (${bhCnt}拍)` : "🛡️ 反手全局分析";
+      document.querySelectorAll("[data-compare-mode]").forEach(button => {
+        const mode = button.dataset.compareMode;
+        const label = strokeLabel(mode);
+        if (!label) return;
+        const count = globalProfileData?.[mode]?.total_swings;
+        button.textContent = count == null ? label : `${label} · ${count}拍`;
+      });
     }
 
     function setPageViewMode(mode) {
-      if (mode === "global") mode = "forehand";
-      pageViewMode = ["forehand", "backhand", "ab"].includes(mode) ? mode : "forehand";
-      const fhBtn = document.getElementById("mode-forehand-btn");
-      const bhBtn = document.getElementById("mode-backhand-btn");
-      const abBtn = document.getElementById("mode-ab-btn");
-      if (fhBtn) fhBtn.classList.toggle("active", pageViewMode === "forehand");
-      if (bhBtn) bhBtn.classList.toggle("active", pageViewMode === "backhand");
-      if (abBtn) abBtn.classList.toggle("active", pageViewMode === "ab");
+      pageViewMode = mode === "ab" || Object.hasOwn(COMPARE_STROKES, mode) ? mode : "forehand";
+      document.querySelectorAll("[data-compare-mode]").forEach(button => {
+        const selected = button.dataset.compareMode === pageViewMode;
+        button.classList.toggle("active", selected);
+        button.setAttribute("aria-pressed", String(selected));
+        if (button.dataset.compareMode === "backhand") button.hidden = !selected;
+      });
 
       const daysSel = document.getElementById("compare-days-select");
       const strokeSel = document.getElementById("compare-stroke-select");
@@ -136,58 +157,101 @@
       if (strokeSel) strokeSel.hidden = pageViewMode !== "ab";
 
       syncUrlParams();
-      if (pageViewMode !== "ab" && globalProfileData) {
-        const sideKey = activeStrokeSide();
-        selectedRadarSwingKey = "";
-        globalSlots = buildDefaultGlobalSlots(sideKey, globalGridPreset === "custom_2x2" ? "conflict_4" : globalGridPreset);
-        renderSingleStrokeDashboard(sideKey);
-        if (!trajectorySummaryBySide[sideKey]) {
-          loadTrajectorySummary(sideKey);
-        }
-      } else {
-        loadActiveViewData();
-      }
+      loadActiveViewData({ reuseProfile: true });
     }
 
     async function loadComparePlayers(preferredPlayerId = "") {
       const sel = document.getElementById("compare-player-select");
       if (!sel) return;
-      const prev = preferredPlayerId || sel.value;
+      const request = ++playersRequest;
       const response = await api("/api/players");
       const data = await response.json();
+      if (request !== playersRequest) return;
       const players = data.players || [];
+      const prev = preferredPlayerId || unavailablePlayerId || sel.value;
+      unavailablePlayerId = prev && !players.some(player => player.player_id === prev) ? prev : "";
+      const nameCounts = new Map();
+      players.forEach(({ display_name: name }) => nameCounts.set(name, (nameCounts.get(name) || 0) + 1));
       [sel, document.getElementById("batch-target-player")].forEach(target => {
         if (!target) return;
         const targetPrev = target === sel ? prev : (target.value || prev);
         target.innerHTML = "";
+        if (target === sel && unavailablePlayerId) {
+          const placeholder = document.createElement("option");
+          placeholder.value = "";
+          placeholder.disabled = true;
+          placeholder.selected = true;
+          placeholder.textContent = "链接中的学员不可用";
+          target.appendChild(placeholder);
+        }
         players.forEach(p => {
           const opt = document.createElement("option");
           opt.value = p.player_id;
-          opt.textContent = `${p.display_name}${p.session_count ? ` (${p.session_count})` : ""}`;
+          const sameName = nameCounts.get(p.display_name) > 1;
+          const id = sameName ? ` · ${p.player_id}` : "";
+          opt.textContent = `${p.display_name}${id}${p.session_count ? ` (${p.session_count})` : ""}`;
           target.appendChild(opt);
         });
         if (targetPrev && Array.from(target.options).some(o => o.value === targetPrev)) {
           target.value = targetPrev;
+        } else if (target === sel && unavailablePlayerId) {
+          target.value = "";
         }
       });
     }
 
-    async function createNewComparePlayer() {
-      const name = window.prompt("请输入新学员姓名（例如：张三）：");
-      if (!name || !name.trim()) return;
-      try {
-        const res = await api("/api/players", {
-          method: "POST",
-          body: JSON.stringify({ display_name: name.trim() }),
-        });
-        const created = await res.json();
-        await loadComparePlayers(created.player_id || "");
-        syncUrlParams();
-        await loadActiveViewData();
-        showToast(`已创建学员：${created.display_name || name.trim()}`);
-      } catch (err) {
-        showToast(`创建学员失败：${err.message}`, true);
-      }
+    function bindComparePlayerCreation() {
+      const dialog = document.getElementById("create-player-dialog");
+      const form = document.getElementById("create-player-form");
+      const input = document.getElementById("create-player-name");
+      const submit = document.getElementById("create-player-submit");
+      const cancel = document.getElementById("create-player-cancel");
+      const error = document.getElementById("create-player-error");
+      document.getElementById("add-player-btn").addEventListener("click", () => {
+        form.reset();
+        error.hidden = true;
+        dialog.showModal();
+      });
+      cancel.addEventListener("click", () => dialog.close());
+      dialog.addEventListener("cancel", event => {
+        if (submit.disabled) event.preventDefault();
+      });
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (submit.disabled) return;
+        const name = input.value.trim();
+        if (!name) {
+          error.textContent = "请输入学员姓名";
+          error.hidden = false;
+          input.focus();
+          return;
+        }
+        submit.disabled = cancel.disabled = input.disabled = true;
+        error.hidden = true;
+        let created;
+        try {
+          const response = await api("/api/players", {
+            method: "POST",
+            body: JSON.stringify({ display_name: name }),
+          });
+          created = await response.json();
+        } catch (err) {
+          error.textContent = err.message;
+          error.hidden = false;
+          return;
+        } finally {
+          submit.disabled = cancel.disabled = input.disabled = false;
+        }
+        dialog.close();
+        try {
+          await loadComparePlayers(created.player_id);
+          syncUrlParams();
+          await loadActiveViewData();
+          showToast(`已创建学员 ${created.display_name}`);
+        } catch (err) {
+          showToast(`学员已创建，刷新列表失败。${err.message}`, true);
+        }
+      });
     }
 
     /* ============================================================
@@ -234,20 +298,16 @@
      * Single-Stroke Multi-Session Analysis (Forehand OR Backhand)
      * ============================================================ */
     function resolveGlobalSwing(side, sessionId, eventId) {
-      if (!globalProfileData) return null;
-      const sidePool = (globalProfileData[side]?.swings) || [];
-      if (!sidePool.length) return null;
-      const exact = sidePool.find(sw => sw.session_id === sessionId && sw.event_id === Number(eventId));
-      if (exact) return exact;
-      const inSess = sidePool.find(sw => sw.session_id === sessionId);
-      return inSess || sidePool[0];
+      if (!sessionId || !Number.isSafeInteger(eventId)) return null;
+      const sidePool = globalProfileData?.[side]?.swings || [];
+      return sidePool.find(sw => sw.session_id === sessionId && sw.event_id === eventId) || null;
     }
 
     function buildDefaultGlobalSlots(sideKey, preset) {
       const sideData = globalProfileData?.[sideKey] || {};
       const pool = sideData.swings || [];
       const pre = sideData.video_presets || {};
-      const sideName = sideKey === "backhand" ? "反手" : "正手";
+      const sideName = strokeLabel(sideKey);
 
       const mkSlot = (label, refObj, fallbackIdx = 0) => {
         if (refObj?.session_id) {
@@ -335,7 +395,7 @@
       const midSw1 = otherSids.length ? pickRepInSession(otherSids[0]) : minSw;
       const midSw2 = otherSids.length > 1 ? pickRepInSession(otherSids[otherSids.length - 1]) : maxSw;
 
-      const picked = [minSw, midSw1, midSw2, maxSw].filter(Boolean);
+      const picked = [minSw, midSw1, midSw2, maxSw];
       const labels = [
         `最低 ${metricLabel} 场`,
         `中间对照 A`,
@@ -347,7 +407,7 @@
         globalTrendMetricKey = metricKey;
       }
       globalSlots = [0, 1, 2, 3].map(i => {
-        const sw = picked[Math.min(i, picked.length - 1)];
+        const sw = picked[i];
         return {
           label: labels[i],
           side: sideKey,
@@ -462,9 +522,7 @@
 
     function renderGridSlotCardHtml(slot, idx) {
       const sw = resolveGlobalSwing(slot.side, slot.sessionId, slot.eventId);
-      const isFh = slot.side === "forehand";
-      const accentColor = isFh ? "#38bdf8" : "#4ade80";
-      const sideLabel = isFh ? "正手" : "反手";
+      const { label: sideLabel, accent: accentColor } = COMPARE_STROKES[slot.side];
       const sidePool = globalProfileData?.[slot.side]?.swings || [];
 
       const sessMap = new Map();
@@ -628,6 +686,10 @@
 
     function loadSwingIntoGridSlot(sessionId, eventId) {
       const sideKey = activeStrokeSide();
+      if (!resolveGlobalSwing(sideKey, sessionId, eventId)) {
+        showToast("该拍不在当前分析范围内", true);
+        return;
+      }
       if (globalSlots.length < 4) {
         globalSlots = buildDefaultGlobalSlots(sideKey, "conflict_4");
       }
@@ -793,7 +855,7 @@
 
     function buildSingleSideRadarSvg(sideKey, sideData, accentColor) {
       const swings = sideData?.swings || [];
-      const sidePrefix = sideKey === "backhand" ? "反" : "正";
+      const sidePrefix = COMPARE_STROKES[sideKey].prefix;
       const trajMap = buildTrajMapForSide(sideKey);
       const baseline = getSideRadarBaseline(sideKey, sideData, trajMap);
 
@@ -901,8 +963,7 @@
     function buildPerSwingRadarGalleryHtml(sideKey, sideData, accentColor) {
       const swings = sideData?.swings || [];
       if (!swings.length) return "";
-      const sidePrefix = sideKey === "backhand" ? "反" : "正";
-      const sideShort = sideKey === "backhand" ? "反手" : "正手";
+      const { label: sideShort, prefix: sidePrefix } = COMPARE_STROKES[sideKey];
       const trajMap = buildTrajMapForSide(sideKey);
       const baseline = getSideRadarBaseline(sideKey, sideData, trajMap);
 
@@ -984,7 +1045,7 @@
 
     function buildSingleSideTrendChartSvg(sideKey, sideData, metricKey, accentColor) {
       const cfg = TREND_METRIC_OPTIONS.find(m => m.key === metricKey) || TREND_METRIC_OPTIONS[0];
-      const sideShort = sideKey === "backhand" ? "反手" : "正手";
+      const sideShort = strokeLabel(sideKey);
       const pts = (sideData?.trend_series || []).filter(p => p[metricKey] != null);
       if (!pts.length) {
         return `<div style="padding:30px 12px; text-align:center; color:var(--muted); font-size:12px;">当前范围暂无${sideShort}「${escapeHtml(cfg.label)}」的场次趋势样本。</div>`;
@@ -1098,20 +1159,21 @@
     }
 
     async function loadTrajectorySummary(sideKey) {
-      const playerSel = document.getElementById("compare-player-select");
-      const daysSel = document.getElementById("compare-days-select");
-      if (!playerSel) return;
-      const pid = playerSel.value || "default";
-      const days = daysSel ? daysSel.value : "all";
+      const profile = globalProfileData;
+      const playerId = selectedPlayerId();
+      const days = document.getElementById("compare-days-select")?.value || "all";
+      if (!profile || !playerId) return;
       try {
         const qs = new URLSearchParams({
-          player_id: pid,
+          player_id: playerId,
           stroke_side: sideKey,
           dedup: dedupEnabled ? "1" : "0",
         });
         if (days && days !== "all") qs.set("days", days);
         const res = await api(`/api/players/trajectory-summary?${qs.toString()}`);
-        trajectorySummaryBySide[sideKey] = await res.json();
+        const summary = await res.json();
+        if (profile !== globalProfileData) return;
+        trajectorySummaryBySide[sideKey] = summary;
         if (pageViewMode !== "ab" && activeStrokeSide() === sideKey) {
           renderSingleStrokeDashboard(sideKey);
         }
@@ -1170,7 +1232,7 @@
       const plotH = H - padT - padB;
       const xOf = (idx) => (items.length <= 1 ? padL + plotW / 2 : padL + (idx / (items.length - 1)) * plotW);
       const yOf = (v) => padT + (1 - (v - minV) / (maxV - minV)) * plotH;
-      const sidePrefix = sideKey === "backhand" ? "反" : "正";
+      const sidePrefix = COMPARE_STROKES[sideKey].prefix;
 
       // Partition swings into chronological session spans to distinguish sessions visually
       const sessSpans = [];
@@ -1339,7 +1401,9 @@
       };
       const providerName = `${providerLabelMap[provider] || provider} (${model})`;
       const sideKey = activeStrokeSide();
-      const sideCn = sideKey === "backhand" ? "反手" : "正手";
+      const sideCn = strokeLabel(sideKey);
+      const profile = globalProfileData;
+      const playerId = playerSel.value;
       btn.disabled = true;
       btn.textContent = `⏳ ${providerName} 正在分析全部${sideCn}数据...`;
       outEl.style.color = "var(--muted)";
@@ -1348,7 +1412,7 @@
         const res = await api("/api/players/global-review", {
           method: "POST",
           body: JSON.stringify({
-            player_id: playerSel.value || "default",
+            player_id: playerId,
             days: daysSel?.value || "all",
             stroke_side: sideKey,
             dedup: dedupEnabled,
@@ -1357,8 +1421,9 @@
           }),
         });
         const data = await res.json();
-        const sideDataRef = sideKey === "backhand" ? (globalProfileData?.backhand) : (globalProfileData?.forehand);
+        const sideDataRef = profile === globalProfileData ? profile?.[sideKey] : null;
         if (sideDataRef) sideDataRef.latest_review = data;
+        trainingHistory?.refreshReviews(playerId, sideKey);
 
         const vpaths = Array.isArray(data.video_paths) && data.video_paths.length
           ? data.video_paths.map(p => escapeHtml(p.split("/").pop())).join(", ")
@@ -1389,17 +1454,22 @@
     function renderSingleStrokeDashboard(sideKey) {
       const body = document.getElementById("player-compare-body");
       if (!body || !globalProfileData) return;
-      const isFh = sideKey !== "backhand";
-      const sideData = isFh ? (globalProfileData.forehand || {}) : (globalProfileData.backhand || {});
-      const sideCn = isFh ? "正手 (Forehand)" : "反手 (Backhand)";
-      const sideShort = isFh ? "正手" : "反手";
-      const accent = isFh ? "#38bdf8" : "#4ade80";
+      const sideData = globalProfileData[sideKey] || {};
+      const { label: sideShort, accent, prefix: sidePrefixTbl } = COMPARE_STROKES[sideKey];
+      const sessionCountCard = `
+        <div class="kpi-card">
+          <span>统计范围内总场次</span>
+          <strong style="color:${accent};">${globalProfileData.total_sessions || 0} 场</strong>
+          <small>含${sideShort} ${sideData.session_count || 0} 场</small>
+        </div>
+      `;
 
       if (!sideData.total_swings) {
         body.innerHTML = `
+          <div class="kpi-strip">${sessionCountCard}</div>
           <div style="padding:36px 16px; text-align:center;">
             <strong style="display:block; font-size:15px; color:var(--text); margin-bottom:8px;">
-              「${escapeHtml(globalProfileData.player?.display_name || "该学员")}」在当前范围内暂无${sideCn}实战记录
+              「${escapeHtml(globalProfileData.player?.display_name || "该学员")}」在当前范围内暂无${sideShort}实战记录
             </strong>
             <span style="display:block; font-size:12px; color:var(--muted); margin-bottom:14px;">
               可切换另一侧查看，或点击「📂 批量归属会话」将挂在「默认球员」下的历史训练批量归入该学员。
@@ -1433,7 +1503,7 @@
       const kpiHtml = `
         ${dedupBannerHtml}
         <div class="kpi-strip">
-          <div class="kpi-card"><span>${sideShort}训练场次</span><strong style="color:${accent};">${sideData.session_count || 0} 场</strong><small>${sideCn}</small></div>
+          ${sessionCountCard}
           <div class="kpi-card"><span>${sideShort}实战拍数</span><strong>${sideData.total_swings || 0} 拍</strong><small>双视角 ${sideData.dual_view_swings || 0} · 单视角 ${sideData.single_view_swings || 0}</small></div>
           <div class="kpi-card"><span>动作定型度</span><strong style="color:${accent};">${sideData.consistency_index != null ? `${sideData.consistency_index}%` : "—"}</strong><small>越高代表多次动作越统一</small></div>
           <div class="kpi-card"><span>代表拍速 (中位)</span><strong>${repSpd ? `${Math.round(repSpd.median)} px/s` : "—"}</strong><small>${repSpd ? `P25~P75: ${Math.round(repSpd.p25)}~${Math.round(repSpd.p75)}` : "暂无有效拍速"}</small></div>
@@ -1569,7 +1639,6 @@
       // Per-session timeline table (prefer fitted Tier A+B medians when available)
       const trajMapForTables = buildTrajMapForSide(sideKey);
       const sideSwingsAll = sideData.swings || [];
-      const sidePrefixTbl = isFh ? "正" : "反";
       const sessionRowsHtml = (sideData.trend_series || []).slice().reverse().map(pt => {
         const sessSwings = sideSwingsAll.filter(s => s.session_id === pt.session_id);
         const validSessVals = [];
@@ -1730,7 +1799,7 @@
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
             <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
               <strong style="font-size:13px; color:var(--text);">📈 ${sideShort}训练波动与逐拍轨迹拟合观测</strong>
-              <span style="font-size:10.5px; padding:2px 7px; border-radius:4px; background:${isFh ? 'rgba(56,189,248,0.14)' : 'rgba(74,222,128,0.14)'}; color:${accent}; border:1px solid ${isFh ? 'rgba(56,189,248,0.32)' : 'rgba(74,222,128,0.32)'};">仅统计${sideShort} · 已隔离${isFh ? '反手' : '正手'}</span>
+              <span style="font-size:10.5px; padding:2px 7px; border-radius:4px; background:${accent}22; color:${accent}; border:1px solid ${accent}55;">${sideShort}</span>
               ${(() => {
                 const effMode = globalTrendViewMode === "auto"
                   ? ((sideData.trend_series || []).length <= 1 ? "per_swing" : "per_session")
@@ -1833,28 +1902,31 @@
       `;
     }
 
-    async function loadGlobalProfile() {
-      const body = document.getElementById("player-compare-body");
-      const playerSel = document.getElementById("compare-player-select");
-      const daysSel = document.getElementById("compare-days-select");
-      if (!body || !playerSel) return;
-      const pid = playerSel.value || "default";
-      const days = daysSel ? daysSel.value : "all";
+    function showActiveGlobalProfile() {
       const sideKey = activeStrokeSide();
-      body.textContent = `正在聚合该学员全部${sideKey === "backhand" ? "反手" : "正手"}训练数据...`;
+      selectedRadarSwingKey = "";
+      globalSlots = buildDefaultGlobalSlots(sideKey, globalGridPreset === "custom_2x2" ? "conflict_4" : globalGridPreset);
+      renderSingleStrokeDashboard(sideKey);
+      if (globalProfileData[sideKey]?.total_swings && !trajectorySummaryBySide[sideKey]) {
+        loadTrajectorySummary(sideKey);
+      }
+    }
+
+    async function loadGlobalProfile(body, request, playerId, days, profileKey) {
+      body.textContent = `正在聚合该学员的${strokeLabel(activeStrokeSide())}训练数据…`;
       try {
-        const qs = new URLSearchParams({ player_id: pid, dedup: dedupEnabled ? "1" : "0" });
+        const qs = new URLSearchParams({ player_id: playerId, dedup: dedupEnabled ? "1" : "0" });
         if (days && days !== "all") qs.set("days", days);
         const res = await api(`/api/players/global-profile?${qs.toString()}`);
-        globalProfileData = await res.json();
-        trajectorySummaryBySide = { forehand: null, backhand: null };
-        selectedRadarSwingKey = "";
+        const profile = await res.json();
+        if (request !== analyticsRequest) return;
+        if (profile.player?.player_id !== playerId) throw new Error("学员身份与请求不一致");
+        globalProfileData = profile;
+        globalProfileKey = profileKey;
         updateModeTabCounts();
-        globalSlots = buildDefaultGlobalSlots(sideKey, globalGridPreset === "custom_2x2" ? "conflict_4" : globalGridPreset);
-        renderSingleStrokeDashboard(sideKey);
-        loadTrajectorySummary(sideKey);
+        showActiveGlobalProfile();
       } catch (err) {
-        body.textContent = `加载全局训练数据失败：${err.message}`;
+        if (request === analyticsRequest) body.textContent = `加载全局训练数据失败。${err.message}`;
       }
     }
 
@@ -2297,27 +2369,45 @@
       renderCompareDashboard();
     }
 
-    async function loadPlayerComparison() {
-      const body = document.getElementById("player-compare-body");
-      const playerSel = document.getElementById("compare-player-select");
+    async function loadPlayerComparison(body, request, playerId) {
       const strokeSel = document.getElementById("compare-stroke-select");
-      if (!body || !playerSel) return;
-      const pid = playerSel.value || "default";
       const stroke = strokeSel ? strokeSel.value : "all";
       body.textContent = "正在查询数据库对比数据...";
       try {
-        const res = await api(`/api/players/compare?player_id=${encodeURIComponent(pid)}&stroke_type=${encodeURIComponent(stroke)}`);
+        const qs = new URLSearchParams({ player_id: playerId, stroke_type: stroke });
+        const res = await api(`/api/players/compare?${qs}`);
         const data = await res.json();
+        if (request !== analyticsRequest) return;
+        if (data.player?.player_id !== playerId) throw new Error("学员身份与请求不一致");
         latestCompareSessions = data.sessions || [];
         latestPersonalAttribution = data.personal_attribution || null;
         renderCompareDashboard();
       } catch (err) {
-        body.textContent = `查询对比数据失败：${err.message}`;
+        if (request === analyticsRequest) body.textContent = `查询对比数据失败。${err.message}`;
       }
     }
 
-    function loadActiveViewData() {
-      return pageViewMode === "ab" ? loadPlayerComparison() : loadGlobalProfile();
+    function loadActiveViewData({ reuseProfile = false } = {}) {
+      const request = ++analyticsRequest;
+      const body = document.getElementById("player-compare-body");
+      const playerId = selectedPlayerId();
+      const days = document.getElementById("compare-days-select")?.value || "all";
+      const profileKey = JSON.stringify([playerId, days, dedupEnabled]);
+      trainingHistory?.setContext(playerId, pageViewMode);
+      closeTrajectoryModal();
+      if (!reuseProfile || globalProfileKey !== profileKey) {
+        globalProfileData = null;
+        globalProfileKey = "";
+        trajectorySummaryBySide = {};
+        updateModeTabCounts();
+      }
+      if (!playerId) {
+        body.textContent = unavailablePlayerId ? "链接中的学员不可用。请选择其他学员。" : "请选择或新建学员查看分析。";
+        return;
+      }
+      if (pageViewMode === "ab") return loadPlayerComparison(body, request, playerId);
+      if (globalProfileData) return showActiveGlobalProfile();
+      return loadGlobalProfile(body, request, playerId, days, profileKey);
     }
 
     /* ============================================================
@@ -2440,6 +2530,7 @@
         if (mainSel) mainSel.value = targetPid;
         syncUrlParams();
         await loadActiveViewData();
+        trainingHistory?.refresh();
         showToast(`已将 ${data.updated_count} 场会话归属给「${data.player_name}」`);
       } catch (err) {
         showToast(`批量归属失败：${err.message}`, true);
@@ -2577,6 +2668,7 @@
         closeDedupModal();
         await loadComparePlayers();
         await loadActiveViewData();
+        trainingHistory?.refresh();
         showToast(`已安全归档 ${data.cleaned_count} 场重复记录至 control_panel_duplicates_archive`);
       } catch (err) {
         showToast(`去重清理失败：${err.message}`, true);
@@ -2720,7 +2812,8 @@
       const titleEl = document.getElementById("traj-modal-title");
       const subEl = document.getElementById("traj-modal-subtitle");
       const body = document.getElementById("traj-modal-body");
-      if (!modal || !body) return;
+      if (!modal || !body || !sessionId || !Number.isSafeInteger(eventId)) return;
+      const request = ++trajectoryRequest;
 
       const sidePool = (globalProfileData?.[activeStrokeSide()]?.swings) || [];
       activeTrajectorySwingList = sidePool.map(s => ({ session_id: s.session_id, event_id: s.event_id }));
@@ -2740,6 +2833,8 @@
         const qs = new URLSearchParams({ session_id: sessionId, event_id: String(eventId) });
         const res = await api(`/api/session/swing-trajectory?${qs.toString()}`);
         const d = await res.json();
+        if (request !== trajectoryRequest) return;
+        if (d.session_id !== sessionId || d.event_id !== eventId) throw new Error("挥拍身份与请求不一致");
         if (!d.available || !d.series) {
           body.innerHTML = `<div style="padding:24px; text-align:center; color:var(--muted);">${escapeHtml(d.reason || "暂无逐帧轨迹数据")}</div>`;
           return;
@@ -2820,11 +2915,13 @@
 
         body.innerHTML = summaryBar + chartSpeed + chartJoints + chartShoulder;
       } catch (err) {
+        if (request !== trajectoryRequest) return;
         body.innerHTML = `<div style="padding:24px; text-align:center; color:#f87171;">加载单拍拟合曲线失败：${escapeHtml(err.message)}</div>`;
       }
     }
 
     function closeTrajectoryModal() {
+      trajectoryRequest++;
       const modal = document.getElementById("trajectory-modal");
       if (modal) modal.hidden = true;
     }
@@ -2836,6 +2933,16 @@
       openTrajectoryModal(target.session_id, target.event_id);
     }
 
+    async function refreshComparePlayers() {
+      try {
+        await loadComparePlayers();
+      } catch (err) {
+        showToast(`加载学员列表失败。${err.message}`, true);
+      }
+      syncUrlParams();
+      return loadActiveViewData();
+    }
+
     async function initPlayerComparePage() {
       const params = new URLSearchParams(window.location.search);
       const initialPlayer = params.get("player_id") || "";
@@ -2844,12 +2951,13 @@
       const initialDays = params.get("days") || "all";
       const initialDedup = params.get("dedup");
       dedupEnabled = initialDedup !== "0" && initialDedup !== "false";
+      unavailablePlayerId = initialPlayer;
 
       const dedupChk = document.getElementById("compare-dedup-toggle");
       if (dedupChk) dedupChk.checked = dedupEnabled;
 
       const strokeSel = document.getElementById("compare-stroke-select");
-      if (strokeSel && ["all", "Forehand", "Backhand"].includes(initialStroke)) {
+      if (strokeSel && Array.from(strokeSel.options).some(option => option.value === initialStroke)) {
         strokeSel.value = initialStroke;
       }
       const daysSel = document.getElementById("compare-days-select");
@@ -2869,17 +2977,21 @@
         showToast(`加载学员列表失败：${err.message}`, true);
       }
 
-      const fhBtn = document.getElementById("mode-forehand-btn");
-      const bhBtn = document.getElementById("mode-backhand-btn");
-      const abBtn = document.getElementById("mode-ab-btn");
-      if (fhBtn) fhBtn.addEventListener("click", () => setPageViewMode("forehand"));
-      if (bhBtn) bhBtn.addEventListener("click", () => setPageViewMode("backhand"));
-      if (abBtn) abBtn.addEventListener("click", () => setPageViewMode("ab"));
-
       const playerSel = document.getElementById("compare-player-select");
+      if (typeof mountPlayerTrainingHistory === "function") {
+        trainingHistory = mountPlayerTrainingHistory({
+          api, onChanged: refreshComparePlayers, showToast, strokeLabel,
+          playerOptions: () => Array.from(playerSel.options),
+        });
+      }
+      document.querySelectorAll("[data-compare-mode]").forEach(button => {
+        button.addEventListener("click", () => setPageViewMode(button.dataset.compareMode));
+      });
+
       if (playerSel && !playerSel.dataset.bound) {
         playerSel.dataset.bound = "true";
         playerSel.addEventListener("change", () => {
+          unavailablePlayerId = "";
           syncUrlParams();
           loadActiveViewData();
         });
@@ -2888,21 +3000,17 @@
         daysSel.dataset.bound = "true";
         daysSel.addEventListener("change", () => {
           syncUrlParams();
-          loadGlobalProfile();
+          loadActiveViewData();
         });
       }
       if (strokeSel && !strokeSel.dataset.bound) {
         strokeSel.dataset.bound = "true";
         strokeSel.addEventListener("change", () => {
           syncUrlParams();
-          loadPlayerComparison();
+          loadActiveViewData({ reuseProfile: true });
         });
       }
-      const addBtn = document.getElementById("add-player-btn");
-      if (addBtn && !addBtn.dataset.bound) {
-        addBtn.dataset.bound = "true";
-        addBtn.addEventListener("click", createNewComparePlayer);
-      }
+      bindComparePlayerCreation();
       const batchBtn = document.getElementById("batch-assign-btn");
       if (batchBtn && !batchBtn.dataset.bound) {
         batchBtn.dataset.bound = "true";
@@ -2918,20 +3026,19 @@
         dedupChk.addEventListener("change", () => {
           dedupEnabled = Boolean(dedupChk.checked);
           syncUrlParams();
-          loadGlobalProfile();
+          loadActiveViewData();
         });
       }
       const refreshBtn = document.getElementById("refresh-compare-btn");
       if (refreshBtn && !refreshBtn.dataset.bound) {
         refreshBtn.dataset.bound = "true";
         refreshBtn.addEventListener("click", async () => {
-          await loadComparePlayers();
-          await loadActiveViewData();
+          await refreshComparePlayers();
+          trainingHistory?.refresh();
         });
       }
 
-      const resolvedMode = initialMode === "ab" ? "ab" : (initialMode === "backhand" ? "backhand" : "forehand");
-      setPageViewMode(resolvedMode);
+      setPageViewMode(initialMode);
     }
 
     if (typeof window !== "undefined") {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Tennis AI · 学员全局正反手姿态与对比</title>
+  <title>Tennis AI · 学员训练历史与挥拍分析</title>
   <link rel="stylesheet" href="/static/css/control_panel.css">
   <style>
     .shell {
@@ -28,6 +28,7 @@
     }
     .mode-pill-group {
       display: inline-flex;
+      flex-wrap: wrap;
       gap: 3px;
       padding: 3px;
       border-radius: 9px;
@@ -131,6 +132,123 @@
       box-shadow: var(--shadow);
       overflow: hidden;
     }
+    .training-history { margin-bottom: 14px; }
+    .history-toolbar,
+    .history-actions,
+    .history-pagination {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .training-history .card-heading { flex-wrap: wrap; }
+    .history-identity { display: flex; align-items: center; gap: 9px; }
+    .history-avatar,
+    .history-preview {
+      display: inline-grid;
+      flex: 0 0 auto;
+      place-items: center;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .history-avatar { width: 38px; height: 38px; border-radius: 50%; }
+    .history-preview { width: 64px; height: 56px; border-radius: 8px; }
+    .history-avatar img,
+    .history-preview img { width: 100%; height: 100%; object-fit: cover; }
+    .history-list {
+      max-height: 22rem;
+      margin: 0;
+      padding: 0 16px;
+      overflow: auto;
+      list-style: none;
+    }
+    .history-row {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .history-row:last-child { border-bottom: 0; }
+    .history-row[aria-current="true"] { background: rgba(103, 168, 255, .06); }
+    .history-description { min-width: 0; overflow-wrap: anywhere; }
+    .history-detail-text { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
+    .history-state { margin-left: 8px; color: var(--yellow); font-size: 12px; }
+    .history-message { margin: 0; padding: 8px 16px; color: var(--muted); }
+    .history-message .button { margin-left: 8px; }
+    .history-pagination { padding: 6px 16px 12px; color: var(--muted); }
+    .history-pagination span { min-width: 112px; text-align: center; }
+    .history-actions .button,
+    .history-toolbar .button,
+    .history-pagination .button {
+      display: inline-flex;
+      align-items: center;
+      min-height: 33px;
+      padding: 0 10px;
+      font-size: 12px;
+      text-decoration: none;
+    }
+    .history-detail,
+    .history-reviews { padding: 12px 16px; border-top: 1px solid var(--line); }
+    .history-detail h3 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+    .history-detail .history-message,
+    .history-reviews .history-message { padding: 8px 0; }
+    .history-events {
+      max-height: 25rem;
+      margin: 8px 0 0;
+      padding: 0;
+      overflow: auto;
+      list-style: none;
+    }
+    .history-event,
+    .history-review { padding: 8px 0; border-top: 1px solid var(--line); }
+    .history-review:first-child { margin-top: 8px; }
+    .history-review > summary,
+    .history-reviews > summary { cursor: pointer; }
+    .history-review-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .history-metrics {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px 14px;
+      margin: 4px 0 6px;
+      font-size: 12px;
+    }
+    .history-metrics > div { display: flex; gap: 5px; }
+    .history-metrics dt { color: var(--muted); }
+    .history-metrics dd { margin: 0; }
+    .history-dialog {
+      width: min(520px, calc(100% - 24px));
+      max-height: min(86vh, 800px);
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--panel);
+      color: var(--text);
+      box-shadow: var(--shadow);
+    }
+    .history-dialog::backdrop { background: rgba(5, 8, 13, .82); }
+    .history-confirm-body { padding: 14px 16px; }
+    .history-confirm-summary { margin: 0 0 12px; }
+    .history-form-field { display: grid; gap: 6px; margin-bottom: 12px; }
+    .history-form-field[hidden] { display: none; }
+    .history-form-field .compare-select { width: 100%; }
+    .history-confirm-images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+    .history-confirm-images[hidden] { display: none; }
+    .history-confirm-images figure { margin: 0; min-width: 0; }
+    .history-confirm-images figcaption { margin: 4px 0; color: var(--muted); }
+    .history-confirm-images .history-preview { width: 100%; height: 128px; }
+    .history-confirm-images img { object-fit: contain; }
+    .history-confirm-message { margin: 5px 0 10px; color: var(--red); }
+    .history-actions .history-delete, .history-toolbar .history-delete { color: var(--red); }
+    #history-purge-all[hidden] { display: none; }
+    @media (max-width: 880px) {
+      .history-row { grid-template-columns: auto minmax(0, 1fr); gap: 6px 10px; }
+      .history-row .history-actions { grid-column: 2; }
+    }
     @media (max-width: 1180px) {
       .compare-grid-1x4 {
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -159,15 +277,16 @@
       <div class="brand">
         <div class="brand-mark">TA</div>
         <div>
-          <h1>学员单侧姿态跨场次全局分析</h1>
-          <p>正反手严格分开分析 · 跨多次训练提炼共性与前后矛盾 · 1×4 四路全身同步视频复盘</p>
+          <h1>学员训练历史与挥拍分析</h1>
         </div>
       </div>
       <div class="header-actions compare-header-controls">
-        <div class="mode-pill-group" role="tablist" aria-label="视图模式">
-          <button id="mode-forehand-btn" type="button" class="mode-pill active">🎾 正手全局分析</button>
-          <button id="mode-backhand-btn" type="button" class="mode-pill">🛡️ 反手全局分析</button>
-          <button id="mode-ab-btn" type="button" class="mode-pill">⚖️ 单场 A/B 对比</button>
+        <div class="mode-pill-group" role="group" aria-label="分析模式">
+          <button id="mode-forehand-btn" type="button" class="mode-pill active" data-compare-mode="forehand" aria-pressed="true">正手</button>
+          <button id="mode-single-handed-backhand-btn" type="button" class="mode-pill" data-compare-mode="single_handed_backhand" aria-pressed="false">反手｜未标双反</button>
+          <button id="mode-two-handed-backhand-btn" type="button" class="mode-pill" data-compare-mode="two_handed_backhand" aria-pressed="false">双手反手</button>
+          <button id="mode-backhand-btn" type="button" class="mode-pill" data-compare-mode="backhand" aria-pressed="false" hidden>反手（旧版混合）</button>
+          <button id="mode-ab-btn" type="button" class="mode-pill" data-compare-mode="ab" aria-pressed="false">单场 A/B 对比</button>
         </div>
         <select id="compare-player-select" class="compare-select" aria-label="选择学员"></select>
         <button id="add-player-btn" type="button" class="button">+ 新建学员</button>
@@ -185,17 +304,115 @@
         <select id="compare-stroke-select" class="compare-select" aria-label="筛选动作类型" hidden>
           <option value="all">全部动作</option>
           <option value="Forehand">正手 (Forehand)</option>
-          <option value="Backhand">反手 (Backhand)</option>
+          <option value="single_handed_backhand">反手｜未标双反</option>
+          <option value="two_handed_backhand">双手反手</option>
+          <option value="Backhand">反手（旧版混合）</option>
         </select>
         <button id="refresh-compare-btn" type="button" class="button">刷新</button>
         <a href="/" class="button ghost" style="text-decoration:none;display:inline-flex;align-items:center;">← 返回控制台</a>
       </div>
     </header>
 
-    <section class="card" style="padding: 16px;">
-      <div id="player-compare-body" style="font-size: 13px; color: var(--muted);">正在加载学员姿态数据...</div>
-    </section>
+    <main>
+      <section id="training-history" class="card training-history" aria-labelledby="training-history-title">
+        <div class="card-heading">
+          <div class="history-identity">
+            <div id="history-student-avatar" class="history-avatar" aria-hidden="true">学</div>
+            <div>
+              <h2 id="training-history-title">训练历史</h2>
+              <p id="history-student-name">正在加载学员</p>
+            </div>
+          </div>
+          <div class="history-toolbar">
+            <div class="mode-pill-group" role="group" aria-label="历史范围">
+              <button type="button" class="mode-pill active" data-history-scope="player" aria-pressed="true">当前学员</button>
+              <button type="button" class="mode-pill" data-history-scope="unassigned" aria-pressed="false">待认领</button>
+              <button type="button" class="mode-pill" data-history-scope="archived" aria-pressed="false">归档</button>
+              <button type="button" class="mode-pill" data-history-scope="deleted" aria-pressed="false">已删除</button>
+            </div>
+            <button id="history-purge-all" type="button" class="button history-delete" hidden></button>
+            <button id="history-reindex" type="button" class="button">重新扫描</button>
+          </div>
+        </div>
+        <p id="history-message" class="history-message" role="status">正在加载训练历史…</p>
+        <ol id="history-entries" class="history-list" aria-label="训练记录" tabindex="0" hidden></ol>
+        <div id="history-pagination" class="history-pagination" aria-label="历史分页" hidden>
+          <button id="history-previous" type="button" class="button">上一页</button>
+          <span id="history-page-number"></span>
+          <button id="history-next" type="button" class="button">下一页</button>
+        </div>
+
+        <div id="history-event-detail" class="history-detail" hidden>
+          <div class="history-toolbar">
+            <h3 id="history-event-title" tabindex="-1"></h3>
+            <select id="history-event-stroke" class="compare-select" aria-label="逐拍动作筛选">
+              <option value="all">全部动作</option>
+              <option value="forehand">正手</option>
+              <option value="single_handed_backhand">反手｜未标双反</option>
+              <option value="two_handed_backhand">双手反手</option>
+            </select>
+            <div class="history-actions"><button id="history-event-close" type="button" class="button ghost">关闭逐拍</button></div>
+          </div>
+          <div id="history-events" aria-live="polite"></div>
+        </div>
+
+        <details id="history-review-disclosure" class="history-reviews">
+          <summary>教练报告存档</summary>
+          <div id="history-review-list" aria-live="polite"></div>
+        </details>
+      </section>
+
+      <section class="card" aria-label="挥拍分析" style="padding: 16px;">
+        <div id="player-compare-body" style="font-size: 13px; color: var(--muted);">正在加载学员姿态数据...</div>
+      </section>
+    </main>
   </div>
+
+  <dialog id="create-player-dialog" class="history-dialog" aria-labelledby="create-player-title">
+    <form id="create-player-form">
+      <div class="card-heading"><h2 id="create-player-title">新建学员</h2></div>
+      <div class="history-confirm-body">
+        <label class="history-form-field" for="create-player-name">
+          学员姓名
+          <input id="create-player-name" class="compare-select" type="text" required autofocus>
+        </label>
+        <p id="create-player-error" class="history-confirm-message" role="alert" hidden></p>
+        <div class="history-actions">
+          <button id="create-player-cancel" type="button" class="button ghost">取消</button>
+          <button id="create-player-submit" type="submit" class="button primary">创建学员</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="history-confirm-dialog" class="history-dialog" aria-labelledby="history-confirm-title">
+    <form id="history-confirm-form">
+      <div class="card-heading"><h2 id="history-confirm-title">确认训练归属</h2></div>
+      <div class="history-confirm-body">
+        <p id="history-confirm-summary" class="history-confirm-summary"></p>
+        <p id="history-confirm-notice" class="history-detail-text" hidden></p>
+        <label id="history-confirm-target-field" class="history-form-field" for="history-confirm-target" hidden>
+          目标学员
+          <select id="history-confirm-target" class="compare-select" required disabled></select>
+        </label>
+        <div id="history-confirm-images" class="history-confirm-images">
+          <figure>
+            <div id="history-confirm-avatar" class="history-preview"></div>
+            <figcaption id="history-confirm-player"></figcaption>
+          </figure>
+          <figure>
+            <div id="history-confirm-preview" class="history-preview"></div>
+            <figcaption>本场训练截图</figcaption>
+          </figure>
+        </div>
+        <p id="history-confirm-error" class="history-confirm-message" role="alert" hidden></p>
+        <div class="history-actions">
+          <button id="history-confirm-cancel" type="button" class="button ghost" autofocus>取消</button>
+          <button id="history-confirm-submit" type="submit" class="button primary">确认归属</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Batch Session Assignment Modal -->
   <div id="batch-assign-modal" class="modal-backdrop" hidden onclick="if(event.target===this)closeBatchAssignModal()">
@@ -274,6 +491,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
+  <script src="/static/js/player_history.js"></script>
   <script src="/static/js/player_compare.js"></script>
 </body>
 </html>

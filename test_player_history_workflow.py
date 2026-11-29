@@ -1,0 +1,448 @@
+import json
+from hashlib import sha256
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from http.server import ThreadingHTTPServer
+from local_control_panel import LocalPipelineController, create_handler
+
+
+class PlayerHistoryWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        config = self.root / "config.yaml"
+        config.write_text("realtime_swing: {}\n", encoding="utf-8")
+        roi = self.root / "roi.yaml"
+        roi.write_text(
+            "streams:\n  - stream_id: local\n    stream_source: rtsp://localhost/demo\n",
+            encoding="utf-8",
+        )
+        self.controller = LocalPipelineController(
+            workspace=self.root, config_path=config, roi_config_path=roi,
+            frontend_path=self.root / "index.html",
+        )
+        self.player = self.controller.create_or_update_player({"display_name": "张同学"})["player_id"]
+        self.other = self.controller.create_or_update_player({"display_name": "张同学"})["player_id"]
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(self.controller))
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def session(self, session_id, stroke):
+        place = self.root / "data" / "analysis_results" / "control_panel" / session_id
+        place.mkdir(parents=True)
+        (place / "clip.mp4").write_bytes(b"fixture video")
+        (place / "snapshot.jpg").write_bytes(b"fixture image")
+        (place / "test_swing_report.html").write_text("<h1>训练报告</h1>", encoding="utf-8")
+        (place / "test_swing_events.json").write_text(json.dumps({
+            "session": {"session_id": session_id},
+            "events": [{
+                "event_id": 7, "stroke_type": stroke, "is_shadow_swing": False,
+                "start_frame": 10, "contact_frame": 21, "end_frame": 32,
+                "extended_biomechanics": {"racket_head_speed": {"max_px_s": 920.0}},
+                "analysis_metrics": [
+                    {"key": "racket_max_speed", "label": "拍框峰值速度", "unit": "px/s", "value": 920.0}
+                ],
+                "clip_path": "clip.mp4", "impact_freeze_path": "snapshot.jpg",
+            }],
+        }), encoding="utf-8")
+        return place
+
+    def request(self, path, params=None, body=None, token=True):
+        url = f"http://127.0.0.1:{self.server.server_port}" + path
+        if params:
+            url += "?" + urlencode(params)
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Control-Token"] = self.controller.token
+        data = json.dumps(body).encode() if body is not None else None
+        with urlopen(Request(url, data=data, headers=headers), timeout=5) as response:
+            return json.load(response)
+
+    def history(self, **params):
+        return self.request("/api/players/training-history", {"player_id": self.player, **params})
+
+    def test_missing_record_moves_to_deleted_and_can_be_restored(self):
+        missing = "demo_20261128T090000Z_missing"
+        available = "demo_20261128T100000Z_available"
+        self.controller.assign_session_player({"session_id": missing, "player_id": "default"})
+        self.session(available, "Forehand")
+        self.controller.list_sessions()
+        remove = "/api/players/training-history/delete"
+        restore = "/api/players/training-history/restore"
+        body = {"session_id": missing}
+
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(remove, body=body, token=False)
+        self.assertEqual(blocked.exception.code, 403)
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(remove, body={"session_id": available})
+        self.assertEqual(blocked.exception.code, 400)
+
+        with patch.object(self.controller, "_artifacts", {"session_id": missing}), patch.object(
+            self.controller, "_process", SimpleNamespace(poll=lambda: None)
+        ):
+            with self.assertRaises(HTTPError) as blocked:
+                self.request(remove, body=body)
+        self.assertEqual(blocked.exception.code, 400)
+
+        self.request(remove, body=body)
+        self.request(remove, body=body)
+        self.assertEqual([row["session_id"] for row in self.history(scope="unassigned")["entries"]], [available])
+        self.assertEqual(self.history(scope="project")["total"], 1)
+        self.assertEqual([row["session_id"] for row in self.history(scope="deleted")["entries"]], [missing])
+        self.assertIn(missing, self.controller._session_store.db.get_session_player_map())
+
+        self.request(restore, body=body)
+        self.assertEqual(self.history(scope="deleted")["total"], 0)
+        self.assertEqual(self.history(scope="project")["total"], 2)
+
+        self.request(remove, body=body)
+        self.session(missing, "Forehand")
+        self.assertEqual(self.history(scope="deleted")["total"], 0)
+        self.assertEqual(self.history(scope="project")["total"], 2)
+
+    def test_archived_session_can_be_restored_and_assigned(self):
+        endpoint = "/api/players/training-history"
+        sid = "demo_20261128T090000Z_archived"
+        active_dir = self.session(sid, "Forehand")
+        archive = active_dir.parent.with_name("control_panel_duplicates_archive") / sid
+        archive.parent.mkdir()
+        active_dir.rename(archive)
+        self.assertEqual(self.history(scope="archived")["entries"][0]["session_id"], sid)
+        self.assertEqual(self.history(scope="unassigned")["total"], 0)
+        body = {"session_id": sid}
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/restore-archive", body=body, token=False)
+        self.assertEqual(blocked.exception.code, 403)
+        active_dir.mkdir()
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/restore-archive", body=body)
+        self.assertEqual(blocked.exception.code, 400)
+        self.assertTrue((archive / "test_swing_events.json").is_file())
+        active_dir.rmdir()
+        with patch.object(self.controller.training_history.catalogue, "_index_snapshot", return_value="errors"):
+            with self.assertRaises(HTTPError):
+                self.request(endpoint + "/restore-archive", body=body)
+        self.assertTrue(archive.is_dir())
+        self.assertFalse(active_dir.exists())
+
+        for _ in range(2):
+            self.request(endpoint + "/restore-archive", body=body)
+        self.assertEqual(self.history(scope="archived")["total"], 0)
+        restored = self.history(scope="unassigned")["entries"][0]
+        self.assertTrue(restored["registered"])
+        self.assertTrue(restored["links"]["report"].endswith("/test_swing_report.html"))
+        self.assertTrue((active_dir / "clip.mp4").is_file())
+        self.assertFalse(archive.exists())
+        self.request(endpoint + "/assign", body={**body, "player_id": self.player})
+        profile = self.request("/api/players/global-profile", {"player_id": self.player})
+        self.assertEqual(profile["forehand"]["total_swings"], 1)
+        self.assertEqual(self.history()["total"], 1)
+
+    def test_pending_session_without_visual_evidence_can_be_removed_and_restored(self):
+        endpoint = "/api/players/training-history"
+        incomplete = "demo_20261128T090000Z_incomplete"
+        complete = "demo_20261128T091000Z_complete"
+        directory = self.session(incomplete, "Forehand")
+        for filename in ("snapshot.jpg", "clip.mp4"):
+            (directory / filename).unlink()
+        self.session(complete, "Forehand")
+        self.controller.list_sessions()
+        pending = {row["session_id"]: row for row in self.history(scope="unassigned")["entries"]}
+        self.assertTrue(pending[incomplete]["deletable"])
+        self.assertFalse(pending[complete]["deletable"])
+        body = {"session_id": incomplete, "snapshot_version": pending[incomplete]["deletion_snapshot"]}
+        before = self.request("/api/players/training-history/events", {"session_id": incomplete})
+        self.assertTrue(before["events"][0]["metrics"])
+        self.request(endpoint + "/delete", body=body)
+        self.request(endpoint + "/reindex", body={})
+        self.assertEqual(self.history(scope="unassigned")["total"], 1)
+        self.assertEqual(self.history(scope="project")["total"], 1)
+        self.assertEqual([row["session_id"] for row in self.request("/api/sessions")], [complete])
+        duplicates = self.request("/api/sessions/duplicates", {"player_id": "default"})
+        self.assertEqual(duplicates["kept_session_ids"], [complete])
+        comparison = self.request("/api/players/compare", {"player_id": "default", "stroke_type": "Forehand"})
+        self.assertEqual([row["session_id"] for row in comparison["sessions"]], [complete])
+        profile = self.request("/api/players/global-profile", {"player_id": "default"})
+        self.assertEqual(profile["forehand"]["total_swings"], 1)
+        players = self.request("/api/players")["players"]
+        self.assertEqual(next(p for p in players if p["player_id"] == "default")["session_count"], 1)
+
+        trashed = self.history(scope="deleted")["entries"][0]
+        self.assertEqual(trashed["session_id"], incomplete)
+        self.assertFalse(trashed["purgeable"])
+        self.assertTrue((directory / "test_swing_events.json").is_file())
+        self.assertTrue((directory / "test_swing_report.html").is_file())
+        self.assertEqual(self.request(endpoint + "/events", {"session_id": incomplete}), before)
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/purge", body={"session_id": incomplete})
+        self.assertEqual(blocked.exception.code, 400)
+
+        self.request(endpoint + "/restore", body={"session_id": incomplete})
+        self.assertEqual(self.history(scope="unassigned")["total"], 2)
+        profile = self.request("/api/players/global-profile", {"player_id": "default"})
+        self.assertEqual(profile["forehand"]["total_swings"], 2)
+        self.controller.assign_session_player({"session_id": incomplete, "player_id": self.player})
+        assigned = self.history()["entries"][0]
+        self.assertFalse(assigned["deletable"])
+
+    def test_report_only_zero_swing_records_can_be_deleted_and_restored(self):
+        endpoint = "/api/players/training-history"
+        root = self.root / "data/analysis_results"
+        explicit_id = "demo_20261128T090000Z_zero"
+        legacy_path = root / "live_session_swing_events.json"
+        legacy_id = "legacy_" + sha256(legacy_path.relative_to(self.root).as_posix().encode()).hexdigest()[:24]
+        explicit_path = root / "control_panel" / explicit_id / "demo_swing_events.json"
+        explicit_path.parent.mkdir(parents=True)
+        for sid, path, document in (
+            (explicit_id, explicit_path, {"session": {"session_id": explicit_id}, "events": []}),
+            (legacy_id, legacy_path, {"events": []}),
+        ):
+            with self.subTest(session_id=sid):
+                path.write_text(json.dumps(document))
+                report = path.with_name(path.name.replace("_events.json", "_report.html"))
+                report.write_text("<h1>Empty session report</h1>")
+                self.request(endpoint + "/reindex", body={})
+                project = {row["session_id"]: row for row in self.history(scope="project")["entries"]}
+                self.assertTrue(project[sid].get("deletable"))
+                self.assertEqual(project[sid]["file_status"], "available")
+                self.assertIn("report", project[sid]["links"])
+                body = {"session_id": sid, "snapshot_version": project[sid]["deletion_snapshot"]}
+                self.request(endpoint + "/delete", body=body)
+                self.request(endpoint + "/reindex", body={})
+                self.assertNotIn(sid, {row["session_id"] for row in self.history(scope="project")["entries"]})
+                deleted = {row["session_id"]: row for row in self.history(scope="deleted")["entries"]}
+                self.assertFalse(deleted[sid]["purgeable"])
+                self.assertEqual(deleted[sid]["links"]["report"], project[sid]["links"]["report"])
+                with self.assertRaises(HTTPError) as blocked:
+                    self.request(endpoint + "/purge", body={"session_id": sid})
+                self.assertEqual(blocked.exception.code, 400)
+                self.assertTrue(path.is_file() and report.is_file())
+                self.request(endpoint + "/restore", body={"session_id": sid})
+                self.assertIn(sid, {row["session_id"] for row in self.history(scope="project")["entries"]})
+
+        legacy = next(row for row in self.history(scope="project")["entries"] if row["session_id"] == legacy_id)
+        body = {"session_id": legacy_id, "snapshot_version": legacy["deletion_snapshot"]}
+        self.request(endpoint + "/delete", body=body)
+        replacement = legacy_path.with_suffix(".tmp")
+        replacement.write_text(json.dumps({"events": []}))
+        replacement.replace(legacy_path)
+        self.assertIn(legacy_id, {row["session_id"] for row in self.history(scope="project")["entries"]})
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/delete", body=body)
+        self.assertEqual(blocked.exception.code, 400)
+
+    def test_permanent_removal_requires_trash_and_a_current_batch(self):
+        endpoint = "/api/players/training-history"
+        single = "demo_20261128T090000Z_single"
+        batch = "demo_20261128T090100Z_batch"
+        active = "demo_20261128T090200Z_active"
+        for sid in (single, batch, active):
+            self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/purge", body={"session_id": single})
+        self.assertEqual(blocked.exception.code, 400)
+        for sid in (single, batch):
+            self.request(endpoint + "/delete", body={"session_id": sid})
+        first_page = self.history(scope="deleted", limit=1)
+        self.assertEqual(len(first_page["entries"]), 1)
+        self.assertEqual(first_page["purge"]["count"], 2)
+        self.assertTrue(first_page["entries"][0]["purgeable"])
+        revision = {"revision": first_page["purge"]["revision"]}
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/purge", body=revision, token=False)
+        self.assertEqual(blocked.exception.code, 403)
+
+        self.request(endpoint + "/delete", body={"session_id": active})
+        with patch.object(self.controller, "_preparation", SimpleNamespace(artifacts={"session_id": active})):
+            with self.assertRaises(HTTPError) as blocked:
+                self.request(endpoint + "/purge", body={"session_id": active})
+            self.assertEqual(blocked.exception.code, 400)
+        self.assertEqual(self.request(endpoint + "/purge", body={"session_id": single}), {"deleted_count": 1})
+        self.assertEqual(self.history(scope="deleted")["purge"]["count"], 2)
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/purge", body=revision)
+        self.assertEqual(blocked.exception.code, 400)
+        self.assertEqual(self.history(scope="deleted")["total"], 2)
+
+        latest = self.history(scope="deleted")["purge"]["revision"]
+        self.assertEqual(self.request(endpoint + "/purge", body={"revision": latest}), {"deleted_count": 2})
+        self.request(endpoint + "/restore", body={"session_id": single})
+        self.request(endpoint + "/reindex", body={})
+        self.assertEqual(self.history(scope="deleted")["total"], 0)
+        self.assertEqual(self.history(scope="project")["total"], 0)
+        self.assertEqual(self.controller._session_store.db.get_session_player_map(), {})
+
+    def test_permanent_removal_preserves_referenced_and_reappearing_records(self):
+        endpoint = "/api/players/training-history"
+        protected = ("events", "metrics", "avatar", "report", "report_ref", "partial", "source", "reappeared")
+        sessions = {kind: f"demo_20261128T100000Z_{kind}" for kind in (*protected, "empty")}
+        events_dir = self.session(sessions["events"], "Forehand")
+        self.controller.list_sessions()
+        shutil.rmtree(events_dir)
+        for sid in sessions.values():
+            self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+            self.request(endpoint + "/delete", body={"session_id": sid})
+
+        db = self.controller._session_store.db
+        source = self.root / "source.mp4"
+        source.write_bytes(b"source video")
+        with db._connect() as conn:
+            conn.execute("INSERT INTO swing_metrics (session_id, event_id, metric_key) VALUES (?, 1, 'metric')",
+                         (sessions["metrics"],))
+            conn.execute("INSERT INTO player_history_avatars VALUES (?, ?)", (self.player, sessions["avatar"]))
+            conn.execute("UPDATE sessions SET source_path = ? WHERE session_id = ?", (str(source), sessions["source"]))
+        db.save_coach_review(
+            self.player, "forehand", "local", "fixture", "关联报告",
+            session_ids=[sessions["report"]],
+            evidence_packet={"swing_refs": [{"session_id": sessions["report_ref"], "event_id": 1}]},
+        )
+        partial = events_dir.parent / sessions["partial"]
+        partial.mkdir()
+        (partial / "report.html").write_text("<h1>partial report</h1>")
+
+        trash = self.history(scope="deleted")
+        self.assertEqual({row["session_id"] for row in trash["entries"] if row["purgeable"]},
+                         {sessions["empty"], sessions["reappeared"]})
+        self.session(sessions["reappeared"], "Forehand")
+        with self.assertRaises(HTTPError) as blocked:
+            self.request(endpoint + "/purge", body={"revision": trash["purge"]["revision"]})
+        self.assertEqual(blocked.exception.code, 400)
+        trash = self.history(scope="deleted")
+        self.assertEqual(trash["purge"]["count"], 1)
+        self.assertEqual(self.request(endpoint + "/purge", body={"revision": trash["purge"]["revision"]}),
+                         {"deleted_count": 1})
+        self.assertEqual(set(db.get_session_player_map()), {sessions[kind] for kind in protected})
+        self.assertTrue((partial / "report.html").is_file())
+        self.assertTrue(source.is_file())
+        self.assertEqual(len(db.list_coach_reviews(self.player)), 1)
+        self.assertEqual(self.history(scope="project")["entries"][0]["session_id"], sessions["reappeared"])
+
+    def test_pending_association_and_avatar_keep_identity_and_metrics(self):
+        anchor = "demo_20261128T100000Z_anchor"
+        nearby = "demo_20261128T101000Z_candidate"
+        self.session(anchor, "Forehand")
+        nearby_path = self.session(nearby, "Two-Handed Backhand") / "test_swing_events.json"
+        snapshot = json.loads(nearby_path.read_text(encoding="utf-8"))
+        shadow = dict(snapshot["events"][0], event_id=8, is_shadow_swing=True)
+        snapshot["events"].append(shadow)
+        nearby_path.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.controller.list_sessions()
+        self.controller.assign_session_player({"session_id": anchor, "player_id": self.player})
+        self.assertNotEqual(self.player, self.other)
+        pending = self.history(scope="unassigned")
+        self.assertEqual(len(pending["entries"]), 1)
+        self.assertEqual(pending["entries"][0]["near_seconds"], 600)
+        self.assertEqual(pending["entries"][0]["player_id"], "default")
+        body = {"session_id": nearby, "player_id": self.player}
+        with self.assertRaises(HTTPError) as blocked:
+            self.request("/api/players/training-history/assign", body=body, token=False)
+        self.assertEqual(blocked.exception.code, 403)
+        with self.assertRaises(HTTPError):
+            self.request("/api/players/training-history/avatar", body=body)
+        self.request("/api/players/training-history/assign", body=body)
+        avatar = self.request("/api/players/training-history/avatar", body=body)
+        self.assertTrue(avatar["url"].endswith("snapshot.jpg"))
+        with self.assertRaises(HTTPError):
+            self.request("/api/players/training-history/assign",
+                         body={"session_id": nearby, "player_id": self.other})
+        self.assertEqual(self.history()["player"]["avatar"], avatar)
+        self.assertEqual(self.history(scope="unassigned")["total"], 0)
+        project = self.history(scope="project", limit=1)
+        self.assertEqual(project["total"], 2)
+        self.assertEqual(project["entries"][0]["session_id"], nearby)
+        self.assertTrue(project["entries"][0]["links"]["report"].endswith("test_swing_report.html"))
+        self.assertEqual(self.history(scope="project", limit=1, offset=1)["entries"][0]["session_id"], anchor)
+        hit = self.request("/api/players/training-history/events",
+                           {"session_id": nearby, "stroke_type": "two_handed_backhand"})["events"]
+        self.assertEqual([(event["event_id"], event["contact_frame"]) for event in hit], [(7, 21)])
+        self.assertTrue(hit[0]["clip_url"].endswith("clip.mp4"))
+        self.assertTrue(any(m["unit"] == "px/s" and m["value_num"] == 920 for m in hit[0]["metrics"]))
+        opposite = self.request("/api/players/training-history/events",
+                                {"session_id": nearby, "stroke_type": "single_handed_backhand"})
+        self.assertEqual(opposite["events"], [])
+
+    def test_reassign_to_a_new_player_requires_the_current_owner(self):
+        sid = "demo_20261128T100000Z_reassign"
+        self.session(sid, "Forehand")
+        self.controller.list_sessions()
+        self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+        new_player = self.request("/api/players", body={"display_name": "张同学"})
+        self.assertNotIn(new_player["player_id"], {self.player, self.other})
+        endpoint = "/api/players/training-history/assign"
+        body = {"session_id": sid, "player_id": new_player["player_id"], "expected_player_id": self.player}
+        self.assertEqual(self.request(endpoint, body=body)["player_id"], new_player["player_id"])
+        self.assertEqual(self.history()["total"], 0)
+
+        new_history = self.request("/api/players/training-history", {"player_id": new_player["player_id"]})
+        self.assertEqual([row["session_id"] for row in new_history["entries"]], [sid])
+        profile = self.request("/api/players/global-profile", {"player_id": new_player["player_id"]})
+        self.assertEqual(profile["forehand"]["total_swings"], 1)
+        refs = self.request("/api/players/training-history/events", {"session_id": sid})["events"]
+        self.assertTrue(refs[0]["metrics"])
+        with self.assertRaises(HTTPError) as stale:
+            self.request(endpoint, body={**body, "player_id": self.other})
+        self.assertEqual(stale.exception.code, 400)
+        self.assertEqual(self.request(endpoint, body=body)["player_id"], new_player["player_id"])
+
+    def test_profile_and_history_reject_media_from_a_different_session(self):
+        requested = "demo_20261128T100000Z_requested"
+        different = "demo_20261128T101000Z_different"
+        source = self.session(requested, "Forehand") / "test_swing_events.json"
+        self.session(different, "Forehand")
+        snapshot = json.loads(source.read_text(encoding="utf-8"))
+        snapshot["events"][0].update(
+            clip_path=f"../{different}/clip.mp4",
+            clip_url=f"/artifacts/data/analysis_results/control_panel/{different}/clip.mp4",
+        )
+        source.write_text(json.dumps(snapshot), encoding="utf-8")
+        self.controller.list_sessions()
+        self.controller.assign_session_player({"session_id": requested, "player_id": self.player})
+        profile = self.request("/api/players/global-profile", {"player_id": self.player})
+        self.assertFalse(profile["forehand"]["swings"][0]["clip_url"])
+        events = self.request("/api/players/training-history/events", {"session_id": requested})
+        self.assertIsNone(events["events"][0]["clip_url"])
+
+    def test_coach_review_persists_exact_local_evidence_after_provider_call(self):
+        sid = "demo_20261128T100000Z_report"
+        self.session(sid, "Two-Handed Backhand")
+        self.controller.list_sessions()
+        self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "unit-test-key"}), patch(
+            "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
+            return_value={"model": "test-coach", "choices": [{"message": {"content": "双反测试评语"}}]},
+        ) as provider:
+            generated = self.request("/api/players/global-review", body={
+                "player_id": self.player, "stroke_side": "two_handed_backhand", "provider": "deepseek"
+            })
+            prompt = json.dumps(provider.call_args.kwargs["payload"], ensure_ascii=False)
+            self.assertNotIn("/artifacts/", prompt)
+            self.assertIn("双1(#7)", prompt)
+        self.assertEqual(generated["swing_refs"][0]["event_id"], 7)
+        self.assertTrue(generated["swing_refs"][0]["clip_url"].endswith("clip.mp4"))
+        reviews = self.request("/api/players/coach-reviews",
+                               {"player_id": self.player, "stroke_side": "two_handed_backhand"})
+        self.assertEqual(reviews[0]["swing_refs"], generated["swing_refs"])
+        self.assertEqual(reviews[0]["model"], "test-coach")
+        mixed = self.request("/api/players/coach-reviews",
+                             {"player_id": self.player, "stroke_side": "backhand"})
+        self.assertEqual(mixed, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

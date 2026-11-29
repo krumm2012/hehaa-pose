@@ -35,6 +35,9 @@ echo "[3/3] Running fast Python unit tests..."
   test_historical_metrics_properties.py \
   test_historical_vision_properties.py \
   test_history_panel_properties.py \
+  test_player_history_workflow.py \
+  test_training_history_catalog.py \
+  test_player_stroke_history.py \
   test_history_tracking_properties.py \
   test_ball_track_selector.py \
   test_interframe_pipeline.py \

@@ -66,6 +66,7 @@ from control_panel.settings import (
     sort_points_tl_tr_br_bl,
     validate_custom_stream_source,
 )
+from control_panel.db_store import normalize_stroke_side
 from control_panel.http_handler import create_handler
 from control_panel.session_store import SessionStore
 
@@ -912,6 +913,44 @@ class LocalPipelineController:
     ) -> Dict[str, Any]:
         return self._session_store.get_player_global_profile(player_id, days, dedup=dedup)
 
+    @property
+    def training_history(self):
+        return self._session_store.history
+
+    def reindex_training_history(self):
+        with self._lock:
+            active_id = (
+                self._artifacts.get("session_id")
+                if self._process is not None and self._process.poll() is None
+                else None
+            )
+        return self.training_history.reindex(active_id)
+
+    def delete_training_history_record(self, session_id, snapshot_version=None):
+        with self._lock:
+            if session_id in self._active_history_ids():
+                raise ValueError("正在分析或准备的训练无法删除")
+            return self.training_history.delete_record(session_id, snapshot_version)
+
+    def restore_archived_training(self, session_id):
+        with self._lock:
+            if session_id in self._active_history_ids():
+                raise ValueError("正在分析或准备的训练无法恢复")
+            self.training_history.catalogue.restore_archive(session_id)
+        return {"session_id": session_id}
+
+    def _active_history_ids(self):
+        ids = set()
+        if self._process is not None and self._process.poll() is None:
+            ids.add(self._artifacts.get("session_id"))
+        if self._preparation is not None:
+            ids.add(self._preparation.artifacts.get("session_id"))
+        return ids
+
+    def purge_missing_training_history(self, payload):
+        with self._lock:
+            return self.training_history.purge_missing(payload, self._active_history_ids())
+
     def list_duplicate_sessions(self, player_id: Optional[str] = None) -> Dict[str, Any]:
         return self._session_store.list_duplicate_sessions(player_id=player_id)
 
@@ -953,10 +992,18 @@ class LocalPipelineController:
         profile = self.get_player_global_profile(player_id=player_id, days=days, dedup=dedup_val)
         fh = profile.get("forehand") or {}
         bh = profile.get("backhand") or {}
-        if requested_side not in ("forehand", "backhand"):
-            requested_side = "forehand" if (fh.get("total_swings", 0) > 0 or bh.get("total_swings", 0) == 0) else "backhand"
-        side_data = fh if requested_side == "forehand" else bh
-        side_label = "正手 (Forehand)" if requested_side == "forehand" else "反手 (Backhand)"
+        if not requested_side:
+            requested_side = (
+                "forehand" if fh.get("total_swings", 0) or not bh.get("total_swings", 0) else "backhand"
+            )
+        requested_side = normalize_stroke_side(requested_side)
+        side_data = profile.get(requested_side) or {}
+        side_label = {
+            "forehand": "正手 (Forehand)",
+            "backhand": "反手合计 (Backhand)",
+            "single_handed_backhand": "反手·未标双反 (Backhand)",
+            "two_handed_backhand": "双反 (Two-Handed Backhand)",
+        }[requested_side]
         if side_data.get("total_swings", 0) < 1:
             raise ValueError(f"该学员在当前范围内暂无足够的{side_label}实战挥拍记录，无法生成分析总评")
 
@@ -1052,7 +1099,7 @@ class LocalPipelineController:
             (str(it.get("session_id")), int(it.get("event_id"))): it
             for it in (traj_summary.get("swings") or [])
         }
-        side_prefix = "反" if requested_side == "backhand" else "正"
+        side_prefix = {"forehand": "正", "two_handed_backhand": "双"}.get(requested_side, "反")
         raw_swings = side_data.get("swings") or []
 
         def _val_of(sw: Dict[str, Any], dg: Optional[Dict[str, Any]], key: str) -> Optional[float]:
@@ -1265,18 +1312,20 @@ class LocalPipelineController:
             f"   【一、🎾 主教练一句话定性（学员画像）】\n"
             "   用大白话打个生动形象的比喻，一针见血概括学员这侧动作的根本特质（例如：“你的下盘蹲得很扎实，手也敢甩，但中间的‘转体发条’没拧紧！前半场很生猛，后半场一累就开始纯靠胳膊硬抡！”）。\n\n"
             f"   【二、🌟 你的标杆好球 vs ⚠️ 你的偷懒弱球（具体拍号对照）】\n"
-            "   - 【标杆好球（记住这种感觉）】：具体点名打得最好的拍号（如正5、正15），告诉他当时身体感觉好在哪（深蹲踩实了、侧身转体拉满了、手臂甩得顺畅，打出了全场最爆的球速），让他强化肌肉记忆。\n"
+            f"   - 【标杆好球（记住这种感觉）】：具体点名打得最好的拍号（如{side_prefix}5、{side_prefix}15），告诉他当时身体感觉好在哪（深蹲踩实了、侧身转体拉满了、手臂甩得顺畅，打出了全场最爆的球速），让他强化肌肉记忆。\n"
             "   - 【偷懒弱球（抓出发力毛病）】：具体点名打得软、没威胁的拍号（如正1、正11，以及后半程偷懒的几拍），指出当时是怎么偷懒的（站直了没蹲、身体正对球网不侧身、单靠手去够球），并说明后半程体能下滑导致的动作变形。\n\n"
             f"   【三、🎯 场上即刻口诀与 1 个课后练习】\n"
             "   - 【球场实战口诀】：提炼一句学员在场上准备击球时能默念的 6~8 字口令（例如：“先侧身、深蹲下、转髋甩拍”）。\n"
             "   - 【课后专属练习】：给 1 项不拿球在家里或场边就能练的针对性动作（如“原地持拍拧毛巾转体练习”或“分腿垫步深蹲启动”），标明组数和练习感觉。\n\n"
             f"   【四、📊 好坏球关键动作对比（通俗对比表）】\n"
             "   用学员一目了然的简单列表，对比打得好的几拍与打得差的几拍的关键动作差异（如：好球时转肩侧身43°/下肢深蹲充分/打出全场最高速度；弱球时转肩仅17°/站得太直/球速下降近一半）。\n\n"
-            "3. 严禁混入另一侧（反手/正手）数据，必须严格基于数据包中真实拍号（如 正5、正15、正1 等）。"
+            f"3. 严禁混入其他动作类型数据，必须严格基于数据包中真实拍号（如 {side_prefix}5、{side_prefix}15、{side_prefix}1 等）。"
         )
         user_prompt = f"学员【{side_label}】拟合清洗后训练证据包（JSON）：\n" + json.dumps(
             evidence_packet, ensure_ascii=False, separators=(",", ":")
         )
+
+        swing_refs = self.training_history.review_references(raw_swings)
 
         last_exc: Optional[Exception] = None
         used_model = configured_model
@@ -1330,13 +1379,11 @@ class LocalPipelineController:
         if not raw_reply:
             raise RuntimeError(f"{provider_label} 返回为空: {last_exc or 'unknown'}")
 
-        session_ids = list(dict.fromkeys(str(sw.get("session_id") or "") for sw in raw_swings if sw.get("session_id")))
-        video_paths: List[str] = []
-        for s in (profile.get("sessions_catalog") or []):
-            if str(s.get("session_id") or "") in session_ids:
-                vp = s.get("source_path") or s.get("source_name")
-                if vp and str(vp) not in video_paths:
-                    video_paths.append(str(vp))
+        session_ids = list(dict.fromkeys(ref["session_id"] for ref in swing_refs))
+        video_paths = list(dict.fromkeys(
+            video for row in self.training_history.catalogue.records() if row["session_id"] in session_ids
+            if (video := row["links"].get("analysis_video") or row["links"].get("source_video"))
+        ))
 
         saved_rec = self._session_store.save_coach_review(
             player_id=(profile.get("player") or {}).get("player_id") or player_id or "default",
@@ -1346,7 +1393,7 @@ class LocalPipelineController:
             review_text=raw_reply,
             session_ids=session_ids,
             video_paths=video_paths,
-            evidence_packet=evidence_packet,
+            evidence_packet={**evidence_packet, "swing_refs": swing_refs},
             days_scope=str(days) if days is not None else "all",
             dedup=1 if dedup_val else 0,
         )
@@ -1363,6 +1410,7 @@ class LocalPipelineController:
             "session_ids": session_ids,
             "video_paths": video_paths,
             "evidence_packet": evidence_packet,
+            "swing_refs": swing_refs,
         }
 
     def list_coach_reviews(
