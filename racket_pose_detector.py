@@ -156,17 +156,28 @@ class RacketPoseDetector:
             if self.config.get('processing_mode')=='realtime' and not self.config.get('acceptance_run',False):
                 verify_pipeline_acceptance(self.config,self.digest)
         if self.config['backend']=='coreml':
-            import coremltools as ct
-            units={'ANE':ct.ComputeUnit.CPU_AND_NE,'ALL':ct.ComputeUnit.ALL,'CPU':ct.ComputeUnit.CPU_ONLY}
-            self.model=ct.models.MLModel(self.config['model_path'],compute_units=units[self.config['compute_units']])
-            spec=self.model.get_spec();self.output_name=spec.description.output[0].name
-            image=spec.description.input[0]
+            from coreml_rgb_runtime import is_rgb_model, load_coreml_model
+
+            self.model = load_coreml_model(self.config['model_path'], self.config['compute_units'])
+            if is_rgb_model(self.model):
+                self.output_name = self.model.output_name
+                name, dimensions = self.model.input_name, self.model.input_size
+                rgb, shape = True, self.model.output_shape
+            else:
+                from coremltools import proto
+
+                spec = self.model.get_spec()
+                self.output_name = spec.description.output[0].name
+                image = spec.description.input[0]
+                image_type = image.type.imageType
+                name, dimensions = image.name, (image_type.width, image_type.height)
+                rgb = image_type.colorSpace == proto.FeatureTypes_pb2.ImageFeatureType.RGB
+                shape = tuple(spec.description.output[0].type.multiArrayType.shape)
             size = self.config['imgsz']
-            if (image.name!='image' or image.type.imageType.width!=size or image.type.imageType.height!=size
-                    or image.type.imageType.colorSpace!=ct.proto.FeatureTypes_pb2.ImageFeatureType.RGB):
+            if name != 'image' or dimensions != (size, size) or not rgb:
                 raise ValueError(f'Racket model must match configured RGB image {size}x{size}')
             expected = (1, 26, sum((size // stride) ** 2 for stride in (8, 16, 32)))
-            if tuple(spec.description.output[0].type.multiArrayType.shape) != expected:
+            if shape != expected:
                 raise ValueError('Racket package output does not match configured resolution/topology')
         else:
             from ultralytics import YOLO

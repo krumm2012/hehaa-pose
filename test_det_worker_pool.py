@@ -11,7 +11,6 @@ import numpy as np
 
 from pipeline.det_worker_pool import DetWorkerPool
 from pose_estimator_yolo26 import PoseEstimatorYOLO26
-from static_ball_filter import StaticBallFilter
 from yolo26n_unified_detector import YOLO26nUnifiedDetector
 
 
@@ -58,9 +57,7 @@ class TestVectorizedParsersAndPool(unittest.TestCase):
         det._preprocess_pad = (0, 210)
         det.ball_conf_threshold = 0.65
         det.racket_conf_threshold = 0.50
-        det.ball_history = deque(maxlen=10)
         det.racket_history = deque(maxlen=10)
-        det.static_ball_filter = StaticBallFilter(cfg)
         det.detection_times = deque(maxlen=100)
         det.last_ball_diagnostics = {}
         det.last_racket_diagnostics = {}

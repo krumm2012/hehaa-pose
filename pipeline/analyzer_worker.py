@@ -19,24 +19,49 @@ from pipeline import create_output_directory
 from video_overlay_primitives import draw_ball_outline
 
 
+def _attach_racket_observation(frame_record, data, observation, config):
+    racket_list = data['racket']
+    frame_record['racket_pose'] = observation
+    frame_record['racket_selection_policy'] = config.get('selection_policy', 'mixed')
+    frame_record['racket_selection_policy_version'] = config.get('selection_policy_version')
+    frame_record['legacy_rackets'] = data.get('legacy_rackets', [])
+    frame_record['racket_selection_source'] = (
+        racket_list[0].get('source', 'legacy') if racket_list else 'missing'
+    )
+    if (racket_list and frame_record['racket_selection_source'] == 'racket_pose_model'
+            and (racket_list[0].get('observed') is not True
+                 or racket_list[0].get('source_frame_id') != frame_record['frame_id'])):
+        frame_record['racket_selection_source'] = 'racket_pose_model_derived'
+
+
+def _receive_startup_shadow(pipeline, frame_id):
+    while not pipeline.stop_event.is_set():
+        inference_done = pipeline.inf_done.is_set()
+        try:
+            update = pipeline.q_analyzer.get(timeout=2.0 if inference_done else 0.25)
+        except queue.Empty:
+            if inference_done and not pipeline.stop_event.is_set():
+                raise RuntimeError(f'Missing startup shadow result for frame {frame_id}')
+            continue
+        observation = update.get('racket_pose') if isinstance(update, dict) else None
+        if (not isinstance(observation, dict)
+                or update.get('startup_shadow_frame_id') != frame_id
+                or observation.get('frame_id') != frame_id):
+            raise RuntimeError(f'Mismatched startup shadow result for frame {frame_id}')
+        return update
+    return None
+
+
 def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
     """进程 3: 业务核心 + 全视觉渲染"""
     (ignore_child_interrupts_fn() if ignore_child_interrupts_fn else None)
     print("🚀 [Analyzer] 初始化高清渲染引擎...")
-    from frame_processor import FrameProcessor
-    from performance_metrics import FpsTracker, timed_call
-    from pose_renderer import draw_pose_keypoints
-    from video_writer_backend import create_video_writer
-
     perf_cfg = pipeline.config.get('pipeline_perf', {})
     dual_view_mgr = None
     dual_view_renderer = None
     sbs_width = pipeline.width
     sbs_height = pipeline.height
     ball_trail = []
-    from joint_racket_2d_live import LiveJointRacket2D
-    joint_2d_live = LiveJointRacket2D()
-
     headless_no_render = (
         bool(getattr(pipeline, 'headless', False))
         and not bool(pipeline.config.get('save_video', True))
@@ -47,19 +72,60 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
 
     if pipeline.algo2_dual_view and not headless_no_render:
         from dual_view_manager import DualViewManager
-        from dual_view_renderer import DualViewRenderer
 
         dual_view_mgr = DualViewManager(
             config_path=pipeline.algo2_config_path,
             stream_profile=pipeline.roi_profile,
         )
-        dual_view_renderer = DualViewRenderer(show_hud=True, show_skeleton=True)
         fw = dual_view_mgr.front_target_size[0] if dual_view_mgr.front_target_size else 540
         bw = dual_view_mgr.mirror_target_size[0] if dual_view_mgr.mirror_target_size else 540
         fh = dual_view_mgr.front_target_size[1] if dual_view_mgr.front_target_size else 720
         sbs_width = fw + bw
         sbs_height = fh
         print(f"🚀 [Analyzer] 算法 2.0 虚拟双机位 Side-by-Side 实时渲染引擎就绪: {sbs_width}x{sbs_height}")
+
+    # 性能开关（默认兼容原行为）
+    dual_view_enabled = False if headless_no_render else bool(perf_cfg.get('dual_view_enabled', True))
+    dual_view_scale = float(perf_cfg.get('dual_view_scale', 0.5))
+    hdmi_output_enabled = False if headless_no_render else bool(perf_cfg.get('hdmi_output_enabled', False))
+    display_origin = perf_cfg.get('display_origin') or [0, 0]
+    processed_display = None
+    if hdmi_output_enabled:
+        from processed_video_display import ProcessedVideoDisplay
+
+        processed_display = ProcessedVideoDisplay(
+            cv2_module=cv2,
+            origin=(int(display_origin[0]), int(display_origin[1])),
+            fullscreen=True,
+        )
+        print(
+            '📺 [HDMI] 处理后画面全屏输出已开启'
+            f' | origin: ({int(display_origin[0])}, {int(display_origin[1])})'
+            ' | ESC/q 退出'
+        )
+    queued_display = None
+    if not headless_no_render and perf_cfg.get('async_display_enabled', False) and (hdmi_output_enabled or pipeline.algo2_dual_view or dual_view_enabled):
+        from queued_video_display import QueuedVideoDisplay
+        if hdmi_output_enabled or pipeline.algo2_dual_view:
+            display_shape = (sbs_height, sbs_width, 3)
+        else:
+            display_shape = (int(pipeline.height*dual_view_scale), int(pipeline.width*dual_view_scale)*2, 3)
+        queued_display = QueuedVideoDisplay(display_shape, pipeline.stop_event,
+            origin=tuple(display_origin), fullscreen=hdmi_output_enabled,
+            window_name='Tennis AI - HDMI Output' if hdmi_output_enabled else ('Tennis AI Analyzer - Algo 2.0 Dual View (ESC to Quit)' if pipeline.algo2_dual_view else 'Tennis AI Analyer - Dual Comparison (ESC to Quit)'),
+            journal_path=str(Path(pipeline.config['video_output_path']).with_suffix(''))+'_display.jsonl',
+            preserve_frames=True, defer_startup=True)
+
+    from frame_processor import FrameProcessor
+    from performance_metrics import FpsTracker, timed_call
+    from pose_renderer import draw_pose_keypoints
+    from video_writer_backend import create_video_writer
+    from joint_racket_2d_live import LiveJointRacket2D
+    joint_2d_live = LiveJointRacket2D()
+    if dual_view_mgr is not None:
+        from dual_view_renderer import DualViewRenderer
+
+        dual_view_renderer = DualViewRenderer(show_hud=True, show_skeleton=True)
 
     # 视频录制
     save_video = pipeline.config.get('save_video', True)
@@ -91,37 +157,6 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
     last_frame_id = -1
     count = 0
     fps_tracker = FpsTracker()
-    # 性能开关（默认兼容原行为）
-    dual_view_enabled = False if headless_no_render else bool(perf_cfg.get('dual_view_enabled', True))
-    dual_view_scale = float(perf_cfg.get('dual_view_scale', 0.5))
-    hdmi_output_enabled = False if headless_no_render else bool(perf_cfg.get('hdmi_output_enabled', False))
-    display_origin = perf_cfg.get('display_origin') or [0, 0]
-    processed_display = None
-    if hdmi_output_enabled:
-        from processed_video_display import ProcessedVideoDisplay
-
-        processed_display = ProcessedVideoDisplay(
-            cv2_module=cv2,
-            origin=(int(display_origin[0]), int(display_origin[1])),
-            fullscreen=True,
-        )
-        print(
-            '📺 [HDMI] 处理后画面全屏输出已开启'
-            f' | origin: ({int(display_origin[0])}, {int(display_origin[1])})'
-            ' | ESC/q 退出'
-        )
-    queued_display = None
-    if not headless_no_render and perf_cfg.get('async_display_enabled', False) and (hdmi_output_enabled or pipeline.algo2_dual_view or dual_view_enabled):
-        from queued_video_display import QueuedVideoDisplay
-        if hdmi_output_enabled or pipeline.algo2_dual_view:
-            display_shape = (sbs_height, sbs_width, 3)
-        else:
-            display_shape = (int(pipeline.height*dual_view_scale), int(pipeline.width*dual_view_scale)*2, 3)
-        queued_display = QueuedVideoDisplay(display_shape, pipeline.stop_event,
-            origin=tuple(display_origin), fullscreen=hdmi_output_enabled,
-            window_name='Tennis AI - HDMI Output' if hdmi_output_enabled else ('Tennis AI Analyzer - Algo 2.0 Dual View (ESC to Quit)' if pipeline.algo2_dual_view else 'Tennis AI Analyer - Dual Comparison (ESC to Quit)'),
-            journal_path=str(Path(pipeline.config['video_output_path']).with_suffix(''))+'_display.jsonl',
-            preserve_frames=True)
     analysis_stride = max(1, int(perf_cfg.get('analysis_stride', 1)))
     draw_metrics_text = bool(perf_cfg.get('draw_metrics_text', True))
     collect_frame_results = bool(perf_cfg.get('collect_frame_results', True))
@@ -347,7 +382,10 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
 
     if dual_view_renderer is not None:
         dual_view_renderer.font_mgr.warmup_fonts()
+    if queued_display is not None:
+        queued_display.wait_ready()
     pipeline.analyzer_ready.set()
+    startup_shadow_error = None
     while not pipeline.stop_event.is_set():
         try:
             data = pipeline.q_analyzer.get(timeout=2.0)
@@ -361,6 +399,9 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             raise RuntimeError("Analyzer queue read failed") from exc
 
         fid, slot = data['id'], data['slot']
+        startup_shadow_pending = data.get('startup_shadow_pending', False)
+        if startup_shadow_pending and (count != 0 or headless_no_render or out_writer is not None):
+            raise RuntimeError('Startup shadow can only follow the first displayed frame')
         if count == 0:
             fps_tracker.start()
         if headless_no_render:
@@ -377,6 +418,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                 and dual_view_mgr is not None
                 and dual_view_renderer is not None
                 and data.get('dual_pose_res') is not None
+                and not startup_shadow_pending
             )
             canvas = shared_frames[slot] if zero_copy_dual_view else shared_frames[slot].copy()
             slot_released = False
@@ -441,17 +483,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             frame_record['inference_stage_ms'] = data.get('inference_stage_ms', {})
             frame_record['inference_schedule'] = data.get('inference_schedule','barrier')
             if data.get('racket_pose') is not None:
-                frame_record['racket_pose'] = data['racket_pose']
-                frame_record['racket_selection_policy'] = pipeline.racket_pose_config.get('selection_policy','mixed')
-                frame_record['racket_selection_policy_version'] = pipeline.racket_pose_config.get('selection_policy_version')
-                frame_record['legacy_rackets'] = data.get('legacy_rackets', [])
-                frame_record['racket_selection_source'] = (
-                    racket_list[0].get('source', 'legacy') if racket_list else 'missing'
-                )
-                if (racket_list and frame_record['racket_selection_source']=='racket_pose_model'
-                        and (racket_list[0].get('observed') is not True
-                             or racket_list[0].get('source_frame_id')!=fid)):
-                    frame_record['racket_selection_source']='racket_pose_model_derived'
+                _attach_racket_observation(frame_record, data, data['racket_pose'], pipeline.racket_pose_config)
             analysis_completed_at_unix_ns = time.time_ns()
             stamp_frame_record(
                 frame_record,
@@ -650,6 +682,23 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                 except (NotImplementedError, AttributeError): queue_depths[name] = None
             frame_record['pipeline_queue_depth'] = {'values':queue_depths,
                 'null_reason':'queue depth unavailable on backend; stage waiting times are recorded separately'}
+        if startup_shadow_pending:
+            try:
+                update = _receive_startup_shadow(pipeline, fid)
+            except RuntimeError as exc:
+                startup_shadow_error = exc
+                pipeline.stop_event.set()
+                break
+            if update is None:
+                break
+            if frame_record is not None:
+                _attach_racket_observation(frame_record, data, update['racket_pose'], pipeline.racket_pose_config)
+                frame_record['inference_stage_ms']['racket_join_ms'] = update['racket_join_ms']
+                frame_record['render_features']['shadow_overlay_deferred_at_display'] = True
+                if pipeline.racket_pose_config.get('render_joint_2d', True):
+                    frame_record['joint_racket_2d_live'] = joint_2d_live.update(
+                        frame_record, (pipeline.width, pipeline.height)
+                    )
         if realtime_runtime is not None and frame_record is not None:
             realtime_runtime.submit_frame(frame_record)
             if rendered_canvas is not None:
@@ -856,6 +905,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
     for s in shms: s.close()
     if pipeline.drop_stale_frames:
         print(f"⚡ [Analyzer] 已丢弃旧帧: {pipeline.dropped_stale_frames.value}")
+    if startup_shadow_error is not None:
+        raise startup_shadow_error
     if out_writer is not None:
         print("✅ [Analyzer] Exit and saved video")
     else:

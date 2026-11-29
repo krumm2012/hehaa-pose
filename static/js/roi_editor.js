@@ -130,11 +130,6 @@
       canvas.width = sw;
       canvas.height = sh;
 
-      const stream = selectedStream();
-      if ((!roiEditorState.courtPoints.length || !roiEditorState.mirrorPoints.length) && stream) {
-        initRoiEditorFromStream(stream);
-      }
-
       drawRoiCanvas();
     }
 

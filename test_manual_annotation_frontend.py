@@ -180,8 +180,14 @@ document.addEventListener=(name,fn)=>listeners.push({root:'document',name,fn});
 const annotationWorkspace={contains(){return false;},addEventListener(name,fn){listeners.push({root:'workspace',name,fn});}};
 function saveAnnotations(){writes++;}
 """+bindings+"""
-for(const row of listeners.filter(row=>row.root==='document'&&row.name==='input')){
- row.fn({target:{closest(){return {dataset:{}};}}});
+const handlers=listeners.filter(row=>row.root==='document'&&['input','change'].includes(row.name));
+assert.equal(handlers.length,2);
+for(const row of handlers){
+ for(const dataset of [undefined,null,{}, {annotationOrigin:'automatic'}]){
+  const targetCard={dataset};
+  row.fn({target:{closest(){return targetCard;}}});
+  if(dataset) assert.equal(dataset.annotationOrigin,'human');
+ }
 }
-assert.equal(writes,1,'Event cards are outside annotationWorkspace and must reach validation');
+assert.equal(writes,8,'Event cards are outside annotationWorkspace and must reach validation');
 """)

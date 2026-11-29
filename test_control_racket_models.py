@@ -50,8 +50,10 @@ class ControlRacketModelTests(unittest.TestCase):
             with patch('local_control_panel.subprocess.Popen', return_value=process), patch('local_control_panel.threading.Thread'):
                 status = controller.start({'stream_id': 'court01-main', 'racket_model_profile': '640_shadow',
                                            'racket_pose_mode': 'shadow', 'processing_mode': 'buffered'})
+            command = status['command']
+            runtime_config = Path(command[command.index('--config') + 1])
             try:
-                config = yaml.safe_load((controller._runtime_directory / 'runtime_config.yaml').read_text())
+                config = yaml.safe_load(runtime_config.read_text())
                 self.assertEqual(config['racket_pose']['imgsz'], 640)
                 self.assertEqual(config['racket_pose']['mode'], 'shadow')
                 self.assertEqual(status['racket_model']['imgsz'], 640)
@@ -59,7 +61,7 @@ class ControlRacketModelTests(unittest.TestCase):
                 self.assertTrue(any('640x640' in line for line in status['logs']))
                 self.assertEqual(controller.config_path.read_bytes(), original_config)
             finally:
-                shutil.rmtree(controller._runtime_directory)
+                shutil.rmtree(runtime_config.parent)
 
 
 if __name__ == '__main__':

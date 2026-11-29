@@ -12,15 +12,32 @@ def adapt_board(page, data):
     begin = page.index('const data=')
     end = page.index(';const $', begin)
     page = page[:begin] + 'const data=' + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + page[end:]
-    page = page.replace('独立关节点标注', '足部接地点辅助复核').replace('50.03 · ', '')
+    page = re.sub(r'<title>[^<]*</title>', '<title>足部接地点辅助复核</title>', page, count=1)
+    page = re.sub(r'<h1>[^<]*</h1>', '<h1>足部接地点辅助复核</h1>', page, count=1)
     page = page.replace('填写独立标注者编号', '填写复核者编号')
-    page = page.replace('不展示模型点。', '橙色空心点仅为原始模型脚踝参考，不是足底接地点，也不能一键接受为接地标签。此页结果属于模型参考辅助复核，不作为独立准确率真值；全部复核只确认已填写项，不填补缺失。')
-    page = page.replace('请按人物自身的左右标记；', '点击可见的鞋底与地面接触位置；脚离地请选择“腾空”，无法确认请选择“不可辨认”；请按人物自身的左右标记；')
+    page = page.replace(
+        '<strong>盲测基准规范</strong>：本面板不显示任何模型预测点或辅助建议。',
+        '橙色空心点仅为原始模型脚踝参考，不是足底接地点。全部复核只确认已填写项。',
+    ).replace(
+        '请按选手自身左右标注；',
+        '点击可见的鞋底与地面接触位置。脚离地请选择“腾空”，无法确认请选择“不可辨认”。请按选手自身左右标注；',
+    )
     page = page.replace("names.forEach((n,i)", "names.splice(0,names.length,'left_contact','right_contact');cn.splice(0,cn.length,'左足底接地点','右足底接地点');names.forEach((n,i)")
-    page = re.sub(r'<button id="unknown"[^>]*>', '<button id="airborne">腾空 / 未接地</button><button id="review-all">全部复核已填写项</button><button id="unknown">', page)
-    page = page.replace("visible:true,x:Math.round(point.x*100)/100,y:Math.round(point.y*100)/100", "visible:true,x:Math.round(point.x*100)/100,y:Math.round(point.y*100)/100,contact_state:'ground_contact_visible',origin:'human_marked',reviewed:true")
+    page = page.replace('<button id="unknown"', '<button id="airborne">腾空 / 未接地</button><button id="unknown"', 1)
+    page = page.replace('全部复核已填项', '全部复核已填写项', 1)
+    page = page.replace(
+        'data.labels[key()]={visible:true,',
+        "data.labels[key()]={visible:true,contact_state:'ground_contact_visible',origin:'human_marked',reviewed:true,",
+        1,
+    )
     page = page.replace("reason:'not_identifiable'", "reason:'not_identifiable',contact_state:'unknown',origin:'human_review',reviewed:true")
-    page = page.replace("$('unknown').onclick", "$('airborne').onclick=()=>{data.labels[key()]={visible:false,x:null,y:null,reason:'airborne',contact_state:'airborne',origin:'human_review',reviewed:true};draw()};$('review-all').onclick=()=>{if(!Object.keys(data.labels).length){$('state').textContent='请先标注接地点、腾空或不可辨认';return}for(const p of Object.values(data.labels)){p.reviewed=true;p.review_method='bulk_review'}$('confirm').checked=true;draw()};$('unknown').onclick", 1)
+    page = page.replace(
+        "$('unknown').onclick",
+        "$('airborne').onclick=()=>{data.labels[key()]={visible:false,x:null,y:null,"
+        "reason:'airborne',contact_state:'airborne',origin:'human_review',reviewed:true};"
+        "$('confirm').checked=false;draw()};$('unknown').onclick",
+        1,
+    )
     page = page.replace("$('marks').replaceChildren();", """$('marks').replaceChildren();for(const side of ['left','right']){const hint=data.ankle_references[$('frame').value+':'+$('view').value+':'+side+'_ankle'];if(hint){const mark=document.createElementNS('http://www.w3.org/2000/svg','circle');mark.setAttribute('cx',hint.x);mark.setAttribute('cy',hint.y);mark.setAttribute('r',8);mark.setAttribute('fill','none');mark.setAttribute('stroke','#ffb020');mark.setAttribute('stroke-width',3);$('marks').append(mark)}}""")
     page = page.replace("'joint_labels_draft.json'", "'ground_contact_review.json'")
     page = page.replace("if (candidate.confirmed === true && (!candidate.annotator_id", "if (JSON.stringify(candidate.ankle_references) !== JSON.stringify(data.ankle_references) || candidate.journal_sha256 !== data.journal_sha256) throw Error('脚踝参考或证据来源已改变');\n  if (candidate.confirmed === true && (!candidate.annotator_id")

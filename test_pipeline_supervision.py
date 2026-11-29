@@ -37,13 +37,13 @@ class PipelineSupervisionTests(unittest.TestCase):
         pipeline.inf_done = threading.Event()
         real_import = builtins.__import__
 
-        def fail_pose_import(name, *args, **kwargs):
-            if name == "pose_estimator_yolo26":
+        def fail_inference_import(name, *args, **kwargs):
+            if name == "detection_frame_context":
                 raise RuntimeError("model initialization failed")
             return real_import(name, *args, **kwargs)
 
         with patch("main_pipe.ignore_child_interrupts"):
-            with patch("builtins.__import__", side_effect=fail_pose_import):
+            with patch("builtins.__import__", side_effect=fail_inference_import):
                 with self.assertRaisesRegex(
                     RuntimeError,
                     "model initialization failed",

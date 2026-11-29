@@ -19,7 +19,7 @@ class UnifiedDetectorROITests(unittest.TestCase):
         model=Mock();model.get_spec.return_value=spec
         fake_ct=SimpleNamespace(ComputeUnit=SimpleNamespace(CPU_ONLY=1,CPU_AND_GPU=2,CPU_AND_NE=3,ALL=4),
             models=SimpleNamespace(MLModel=Mock(return_value=model)))
-        with patch('yolo26n_unified_detector.ct',fake_ct):
+        with patch.dict('sys.modules', {'coremltools': fake_ct}):
             detector=YOLO26nUnifiedDetector('fixture.mlpackage',{},roi_manager=manager)
         self.assertIs(detector.roi_manager,manager)
         detector._preprocess=lambda frame:None

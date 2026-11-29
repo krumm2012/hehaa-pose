@@ -4,11 +4,7 @@
 import numpy as np
 import cv2
 from typing import List, Dict, Tuple, Optional
-
-try:
-    import coremltools as ct
-except ModuleNotFoundError:
-    ct = None
+from coreml_rgb_runtime import is_rgb_model, load_coreml_model
 
 # COCO Keypoint indices (YOLO26-pose 使用标准 COCO 17 关键点)
 # 0: nose, 1: left_eye, 2: right_eye, 3: left_ear, 4: right_ear,
@@ -29,27 +25,12 @@ class PoseEstimatorYOLO26:
             roi_manager: ROI 管理器 (可选)
         """
         print(f"🤖 加载 YOLO26-pose 模型: {model_path}")
-        if ct is None:
-            raise ImportError(
-                "coremltools is required to initialize PoseEstimatorYOLO26. "
-                "Install coremltools or run tests that do not instantiate the CoreML model."
-            )
-
-        # 获取计算单元配置
         pose_compute_units_str = config.get('pose_compute_units', 'ALL')
-        compute_units_map = {
-            'CPU': ct.ComputeUnit.CPU_ONLY,
-            'GPU': ct.ComputeUnit.CPU_AND_GPU,
-            'ANE': ct.ComputeUnit.CPU_AND_NE,
-            'ALL': ct.ComputeUnit.ALL
-        }
-        compute_units = compute_units_map.get(pose_compute_units_str.upper(), ct.ComputeUnit.ALL)
-
         print(f"   Pose 计算单元: {pose_compute_units_str}")
 
         # 加载 Core ML 模型
         try:
-            self.model = ct.models.MLModel(model_path, compute_units=compute_units)
+            self.model = load_coreml_model(model_path, pose_compute_units_str)
             print("✅ YOLO26-pose 模型加载成功")
         except Exception as e:
             print(f"❌ 模型加载失败: {e}")
@@ -126,6 +107,8 @@ class PoseEstimatorYOLO26:
 
     def _get_input_size(self) -> Tuple[int, int]:
         """获取模型输入尺寸"""
+        if is_rgb_model(self.model):
+            return self.model.input_size
         try:
             spec = self.model.get_spec()
             # 通常 YOLO 模型输入是 [1, 3, H, W]
@@ -192,41 +175,6 @@ class PoseEstimatorYOLO26:
             self._preprocess_pad = (0, 0)
             rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
             return Image.fromarray(rgb)
-
-    def _postprocess_keypoints(self, keypoints: np.ndarray, confidences: np.ndarray) -> List[Dict]:
-        """
-        后处理关键点，将坐标映射回原始图像尺寸
-
-        Args:
-            keypoints: 关键点坐标 [num_persons, num_keypoints, 2]
-            confidences: 关键点置信度 [num_persons, num_keypoints]
-
-        Returns:
-            关键点字典列表
-        """
-        person_keypoints_list = []
-
-        # 计算缩放比例
-        scale_x = self.original_size[0] / self.input_size[0]
-        scale_y = self.original_size[1] / self.input_size[1]
-
-        for person_idx in range(keypoints.shape[0]):
-            valid_kpts = {}
-
-            for kp_idx, name in enumerate(self.keypoint_names):
-                conf = confidences[person_idx, kp_idx]
-
-                if conf > self.keypoint_confidence:
-                    # 映射回原始尺寸
-                    x = int(keypoints[person_idx, kp_idx, 0] * scale_x)
-                    y = int(keypoints[person_idx, kp_idx, 1] * scale_y)
-                    valid_kpts[name] = (x, y)
-                else:
-                    valid_kpts[name] = None
-
-            person_keypoints_list.append(valid_kpts)
-
-        return person_keypoints_list
 
     def get_keypoints(self, frame: np.ndarray, include_confidence: bool = False,
                       coordinate_size: Optional[Tuple[int, int]] = None) -> List[Dict]:

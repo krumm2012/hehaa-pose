@@ -87,6 +87,8 @@ def create_handler(controller: LocalPipelineController):
                 return
 
             last_status_state = curr_status.get("state")
+            last_resident_models = curr_status.get("resident_models")
+            last_preparation = (curr_status.get("preparation_id"), curr_status.get("preparation"))
             last_pid = curr_status.get("pid")
             last_returncode = curr_status.get("returncode")
             last_log_count = len(curr_status.get("logs") or [])
@@ -109,8 +111,11 @@ def create_handler(controller: LocalPipelineController):
                         last_ping_time = now
 
                     curr_status = controller.status()
+                    preparation = (curr_status.get("preparation_id"), curr_status.get("preparation"))
                     state_changed = (
                         curr_status.get("state") != last_status_state
+                        or curr_status.get("resident_models") != last_resident_models
+                        or preparation != last_preparation
                         or curr_status.get("pid") != last_pid
                         or curr_status.get("returncode") != last_returncode
                     )
@@ -121,6 +126,8 @@ def create_handler(controller: LocalPipelineController):
                     if state_changed or elapsed_tick or logs_changed:
                         send_sse_event("status", curr_status)
                         last_status_state = curr_status.get("state")
+                        last_resident_models = curr_status.get("resident_models")
+                        last_preparation = preparation
                         last_pid = curr_status.get("pid")
                         last_returncode = curr_status.get("returncode")
                         last_status_time = now
@@ -375,6 +382,7 @@ def create_handler(controller: LocalPipelineController):
             allowed_paths = {
                 "/api/preview",
                 "/api/start",
+                "/api/prepare",
                 "/api/video/upload",
                 "/api/stop",
                 "/api/manual-review/evaluate",
@@ -423,6 +431,8 @@ def create_handler(controller: LocalPipelineController):
                     )
                 elif path == "/api/start":
                     self._send_json(controller.start(payload))
+                elif path == "/api/prepare":
+                    self._send_json(controller.prepare(payload))
                 elif path == "/api/stop":
                     self._send_json(controller.stop())
                 elif path == "/api/roi/config":

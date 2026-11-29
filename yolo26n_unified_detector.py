@@ -10,16 +10,10 @@ from PIL import Image
 import time
 from collections import deque
 
-try:
-    import coremltools as ct
-except ModuleNotFoundError:
-    ct = None
-
-from ball_candidate_selector import select_ball_candidate
 from ball_track_selector import BallTrackSelector
+from coreml_rgb_runtime import is_rgb_model, load_coreml_model
 from overlay_marker_recovery import recover_overlay_detections
 from racket_candidate_selector import racket_center, select_racket_candidate
-from static_ball_filter import StaticBallFilter
 
 
 class YOLO26nUnifiedDetector:
@@ -35,9 +29,6 @@ class YOLO26nUnifiedDetector:
             roi_manager: ROI 管理器（可选）
             load_model: 是否加载 Core ML 权重（仅使用 adopt_external_packet 时可传 False）
         """
-        if load_model and ct is None:
-            raise RuntimeError("coremltools is required to initialize YOLO26nUnifiedDetector")
-
         print(f"🚀 初始化 YOLO26n 统一检测器...")
         
         self.config = config
@@ -46,30 +37,23 @@ class YOLO26nUnifiedDetector:
         if load_model:
             # 获取计算单元配置
             compute_units_str = config.get('compute_units', 'ALL')
-            compute_units_map = {
-                'CPU': ct.ComputeUnit.CPU_ONLY,
-                'GPU': ct.ComputeUnit.CPU_AND_GPU,
-                'ANE': ct.ComputeUnit.CPU_AND_NE,
-                'ALL': ct.ComputeUnit.ALL
-            }
-            compute_units = compute_units_map.get(compute_units_str.upper(), ct.ComputeUnit.ALL)
-            
-            # 加载 Core ML 模型
             print(f"   加载模型: {model_path}")
             print(f"   计算单元: {compute_units_str}")
-            self.model = ct.models.MLModel(model_path, compute_units=compute_units)
-            
-            # 获取模型输入尺寸
-            spec = self.model.get_spec()
-            self._coreml_input_names = {inp.name for inp in spec.description.input}
-            self._coreml_output_names = {out.name for out in spec.description.output}
-            input_desc = spec.description.input[0]
-            if hasattr(input_desc.type, 'imageType'):
-                self.input_height = input_desc.type.imageType.height
-                self.input_width = input_desc.type.imageType.width
+            self.model = load_coreml_model(model_path, compute_units_str)
+            if is_rgb_model(self.model):
+                self._coreml_input_names = {self.model.input_name}
+                self._coreml_output_names = {self.model.output_name}
+                self.input_width, self.input_height = self.model.input_size
             else:
                 self.input_height = 640
                 self.input_width = 640
+                spec = self.model.get_spec()
+                self._coreml_input_names = {inp.name for inp in spec.description.input}
+                self._coreml_output_names = {out.name for out in spec.description.output}
+                input_desc = spec.description.input[0]
+                if hasattr(input_desc.type, 'imageType'):
+                    self.input_height = input_desc.type.imageType.height
+                    self.input_width = input_desc.type.imageType.width
         else:
             print(f"   跳过模型加载（外部多进程检测聚合模式）")
             self.model = None
@@ -102,11 +86,7 @@ class YOLO26nUnifiedDetector:
         print(f"   类别 ID: ball={self.ball_class_id}, racket={self.racket_class_id}")
         print(f"   预处理: {self.preprocess_mode}")
         
-        # 球追踪历史（用于过滤静态球）
-        self.ball_history = deque(maxlen=10)
         self.racket_history = deque(maxlen=10)
-        self.static_threshold = config.get('static_ball_movement_threshold_px', 6)
-        self.static_ball_filter = StaticBallFilter(config)
         self.ball_track_selector = BallTrackSelector(config)
         
         # 性能统计
@@ -137,7 +117,6 @@ class YOLO26nUnifiedDetector:
         view.last_parse_diagnostics = {}
         view.last_ball_diagnostics = {}
         view.last_racket_diagnostics = {}
-        view.static_ball_filter = None
         view.ball_track_selector = None
         return view
 
@@ -149,7 +128,6 @@ class YOLO26nUnifiedDetector:
         coordinate_offset=(0, 0),
         retain_racket_candidates=False,
         racket_source='external',
-        prepared_input=None,
         copy_packet=True,
     ):
         effective_source = 'raw_legacy' if racket_source != 'external' else 'external'
@@ -159,7 +137,6 @@ class YOLO26nUnifiedDetector:
             full_frame_size=full_frame_size,
             retain_racket_candidates=retain_racket_candidates,
             racket_source=effective_source,
-            prepared_input=prepared_input,
         )
         packet = {
             'frame_id': frame_id,
@@ -215,7 +192,6 @@ class YOLO26nUnifiedDetector:
         full_frame_size=None,
         retain_racket_candidates=False,
         racket_source='legacy',
-        prepared_input=None,
     ):
         """
         统一检测球和球拍
@@ -228,16 +204,8 @@ class YOLO26nUnifiedDetector:
         """
         if racket_source not in ('legacy', 'external', 'raw_legacy'):
             raise ValueError('Unsupported racket source')
-        if prepared_input is not None:
-            input_image, gain, pad, orig_h, orig_w = prepared_input
-            self.original_height = orig_h
-            self.original_width = orig_w
-            self._preprocess_gain = gain
-            self._preprocess_pad = pad
-        else:
-            # 保存原始尺寸
-            self.original_height, self.original_width = frame.shape[:2]
-            input_image = self._preprocess(frame)
+        self.original_height, self.original_width = frame.shape[:2]
+        input_image = self._preprocess(frame)
         self.tracking_frame_width = (
             int(full_frame_size[0])
             if full_frame_size is not None
@@ -362,8 +330,8 @@ class YOLO26nUnifiedDetector:
             adjusted.append(item)
         return adjusted
     
-    def _build_input_packet(self, frame):
-        """将输入 BGR 帧预处理为 PIL 图像与 letterbox 几何元数据。"""
+    def _preprocess(self, frame):
+        """将 BGR 帧转换为 PIL 图像并保存坐标映射。"""
         orig_h, orig_w = frame.shape[:2]
         if self.preprocess_mode == 'letterbox':
             gain = min(self.input_width / orig_w, self.input_height / orig_h)
@@ -387,21 +355,14 @@ class YOLO26nUnifiedDetector:
                 cv2.COLOR_BGR2RGB,
                 dst=buf[pad_y:pad_y + resized_height, pad_x:pad_x + resized_width],
             )
-            return (Image.fromarray(buf), gain, (pad_x, pad_y), orig_h, orig_w)
+            self._preprocess_gain = gain
+            self._preprocess_pad = (pad_x, pad_y)
+            return Image.fromarray(buf)
         target_size = (self.input_width, self.input_height)
         resized = frame if frame.shape[1::-1] == target_size else cv2.resize(frame, target_size)
-        return (Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)), None, (0, 0), orig_h, orig_w)
-
-    def prepare_input_packet(self, frame):
-        """预处理帧图像供跨帧流水线线程提前准备输入，不修改检测几何状态。"""
-        return self._build_input_packet(frame)
-
-    def _preprocess(self, frame):
-        """预处理图像"""
-        pil_image, gain, pad, _, _ = self._build_input_packet(frame)
-        self._preprocess_gain = gain
-        self._preprocess_pad = pad
-        return pil_image
+        self._preprocess_gain = None
+        self._preprocess_pad = (0, 0)
+        return Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
     
     def _parse_predictions(self, predictions):
         """解析模型输出"""
@@ -660,269 +621,6 @@ class YOLO26nUnifiedDetector:
         )
         self.last_ball_diagnostics = selection.diagnostics
         return [selection.active_ball] if selection.active_ball is not None else []
-
-    def _filter_static_balls_legacy(self, ball_detections, racket_detections=None):
-        """Select the active ball and filter persistent static false positives."""
-        diagnostics = {
-            "raw_candidates": len(ball_detections or []),
-            "kept_candidates": 0,
-            "continuity_enabled": True,
-            "continuity_disabled_reason": None,
-            "rejections": {
-                "static_hard_mask": 0,
-                "low_conf_unsupported": 0,
-                "upper_mirror_unsupported": 0,
-                "track_became_static": 0,
-            },
-            "selected": None,
-            "final_decision": "no_candidates",
-            "top_candidates": [],
-        }
-        if not ball_detections:
-            self.static_ball_filter.update([])
-            self.last_ball_diagnostics = diagnostics
-            return []
-
-        previous_position = self.ball_history[-1] if self.ball_history else None
-        previous_velocity = None
-        previous_motion_px = None
-        if len(self.ball_history) >= 2:
-            previous_velocity = [
-                float(self.ball_history[-1][0] - self.ball_history[-2][0]),
-                float(self.ball_history[-1][1] - self.ball_history[-2][1]),
-            ]
-            previous_motion_px = float(
-                np.linalg.norm(
-                    np.array(self.ball_history[-1], dtype=float) - np.array(self.ball_history[-2], dtype=float)
-                )
-            )
-        previous_in_static_zone = bool(
-            previous_position is not None
-            and self.static_ball_filter.should_mask(
-                previous_position,
-                near_previous_track=False,
-                near_racket=False,
-            )
-        )
-        max_motion_for_continuity = float(
-            self.config.get("ball_max_motion_for_continuity_px", 140.0)
-        )
-        continuity_enabled = (
-            (previous_motion_px is None or previous_motion_px <= max_motion_for_continuity)
-            and not previous_in_static_zone
-        )
-        diagnostics["continuity_enabled"] = bool(continuity_enabled)
-        if not continuity_enabled:
-            if previous_in_static_zone:
-                diagnostics["continuity_disabled_reason"] = "previous_in_static_zone"
-            else:
-                diagnostics["continuity_disabled_reason"] = "previous_motion_too_large"
-        scoring_previous_position = previous_position if continuity_enabled else None
-        scoring_previous_velocity = previous_velocity if continuity_enabled else None
-        continuity_distance = float(self.config.get("ball_continuity_distance_px", 180.0))
-        continuity_keep_ratio = float(self.config.get("static_ball_keep_if_near_prev_ratio", 0.8))
-        racket_distance = float(self.config.get("ball_racket_proximity_distance_px", 360.0))
-        racket_keep_ratio = float(self.config.get("static_ball_keep_if_near_racket_ratio", 0.65))
-        hard_mask_allow_near_prev_min_motion_px = float(
-            self.config.get("static_ball_hard_mask_allow_near_prev_min_motion_px", 16.0)
-        )
-        hard_mask_allow_near_prev_distance_px = float(
-            self.config.get("static_ball_hard_mask_allow_near_prev_distance_px", 24.0)
-        )
-        near_prev_threshold = continuity_distance * continuity_keep_ratio
-        near_racket_threshold = racket_distance * racket_keep_ratio
-
-        racket_centers = []
-        for racket in racket_detections or []:
-            center = racket_center(racket)
-            if center is not None:
-                racket_centers.append(center)
-
-        self.static_ball_filter.update([det.get("position") for det in ball_detections if det.get("position")])
-        adjusted_candidates = []
-        for det in ball_detections:
-            pos = det.get("position")
-            if not pos:
-                continue
-            dist_to_prev = None
-            if previous_position is not None:
-                dist_to_prev = float(
-                    np.linalg.norm(np.array(pos, dtype=float) - np.array(previous_position, dtype=float))
-                )
-            near_prev = (
-                scoring_previous_position is not None
-                and np.linalg.norm(np.array(pos, dtype=float) - np.array(scoring_previous_position, dtype=float)) <= near_prev_threshold
-            )
-            near_racket = any(
-                np.linalg.norm(np.array(pos, dtype=float) - np.array(center, dtype=float)) <= near_racket_threshold
-                for center in racket_centers
-            )
-            near_prev_for_mask = bool(
-                near_prev
-                and (
-                    (previous_motion_px is not None and previous_motion_px >= hard_mask_allow_near_prev_min_motion_px)
-                    or (
-                        dist_to_prev is not None
-                        and dist_to_prev <= hard_mask_allow_near_prev_distance_px
-                        and not previous_in_static_zone
-                    )
-                )
-            )
-            if self.static_ball_filter.should_mask(
-                pos,
-                near_previous_track=near_prev_for_mask,
-                near_racket=near_racket,
-            ):
-                diagnostics["rejections"]["static_hard_mask"] += 1
-                diagnostics["top_candidates"].append({
-                    "position": [float(pos[0]), float(pos[1])],
-                    "raw_confidence": float(det.get("confidence", 0.0)),
-                    "adjusted_confidence": 0.0,
-                    "masked": True,
-                    "near_prev": bool(near_prev),
-                    "near_racket": bool(near_racket),
-                    "reason": "static_hard_mask",
-                })
-                continue
-            penalty = self.static_ball_filter.penalty(
-                pos,
-                near_previous_track=near_prev,
-                near_racket=near_racket,
-            )
-            adjusted = dict(det)
-            adjusted["confidence"] = max(0.0, float(det.get("confidence", 0.0)) - penalty)
-            adjusted["static_penalty"] = float(penalty)
-            adjusted_candidates.append(adjusted)
-            diagnostics["top_candidates"].append({
-                "position": [float(pos[0]), float(pos[1])],
-                "raw_confidence": float(det.get("confidence", 0.0)),
-                "adjusted_confidence": float(adjusted["confidence"]),
-                "masked": False,
-                "near_prev": bool(near_prev),
-                "near_racket": bool(near_racket),
-                "reason": "kept",
-            })
-
-        diagnostics["kept_candidates"] = len(adjusted_candidates)
-        selector_config = {
-            **self.config,
-            "frame_height": getattr(
-                self,
-                "tracking_frame_height",
-                getattr(self, "original_height", None),
-            ),
-        }
-        best_ball = select_ball_candidate(
-            adjusted_candidates,
-            previous_position=scoring_previous_position,
-            previous_velocity=scoring_previous_velocity,
-            racket_detections=racket_detections,
-            config=selector_config,
-        )
-        if best_ball is None:
-            diagnostics["final_decision"] = "no_candidate_after_filter"
-            diagnostics["top_candidates"] = sorted(
-                diagnostics["top_candidates"],
-                key=lambda c: c.get("adjusted_confidence", 0.0),
-                reverse=True,
-            )[:8]
-            self.last_ball_diagnostics = diagnostics
-            return []
-
-        best_pos = best_ball.get("position")
-        best_conf = float(best_ball.get("confidence", 0.0))
-        near_prev_selected = (
-            scoring_previous_position is not None
-            and best_pos is not None
-            and np.linalg.norm(np.array(best_pos, dtype=float) - np.array(scoring_previous_position, dtype=float)) <= near_prev_threshold
-        )
-        near_racket_selected = False
-        if best_pos is not None and racket_centers:
-            near_racket_selected = any(
-                np.linalg.norm(np.array(best_pos, dtype=float) - np.array(center, dtype=float)) <= near_racket_threshold
-                for center in racket_centers
-            )
-
-        supported_track = near_prev_selected or near_racket_selected
-        min_selected_conf = float(self.config.get("ball_min_selected_confidence", 0.05))
-        if best_conf < min_selected_conf and not supported_track:
-            diagnostics["rejections"]["low_conf_unsupported"] += 1
-            diagnostics["selected"] = {
-                "position": [float(best_pos[0]), float(best_pos[1])] if best_pos is not None else None,
-                "confidence": float(best_conf),
-                "supported_track": False,
-            }
-            diagnostics["final_decision"] = "reject_low_conf_unsupported"
-            diagnostics["top_candidates"] = sorted(
-                diagnostics["top_candidates"],
-                key=lambda c: c.get("adjusted_confidence", 0.0),
-                reverse=True,
-            )[:8]
-            self.last_ball_diagnostics = diagnostics
-            return []
-
-        mirror_hard_min_y_ratio = self.config.get("ball_play_area_min_y_ratio_hard")
-        if mirror_hard_min_y_ratio is not None and best_pos is not None:
-            try:
-                hard_min_y = float(mirror_hard_min_y_ratio) * float(self.original_height)
-                if float(best_pos[1]) < hard_min_y and not supported_track:
-                    diagnostics["rejections"]["upper_mirror_unsupported"] += 1
-                    diagnostics["selected"] = {
-                        "position": [float(best_pos[0]), float(best_pos[1])],
-                        "confidence": float(best_conf),
-                        "supported_track": False,
-                    }
-                    diagnostics["final_decision"] = "reject_upper_mirror_unsupported"
-                    diagnostics["top_candidates"] = sorted(
-                        diagnostics["top_candidates"],
-                        key=lambda c: c.get("adjusted_confidence", 0.0),
-                        reverse=True,
-                    )[:8]
-                    self.last_ball_diagnostics = diagnostics
-                    return []
-            except (TypeError, ValueError):
-                pass
-
-        ball_pos = best_ball['position']
-        
-        # 添加到历史
-        self.ball_history.append(ball_pos)
-        
-        # 检查是否静止
-        if len(self.ball_history) >= 10:
-            positions = np.array(self.ball_history)
-            movement = np.max(np.std(positions, axis=0))
-            
-            if movement < self.static_threshold:
-                # 静止球，过滤掉
-                diagnostics["rejections"]["track_became_static"] += 1
-                diagnostics["selected"] = {
-                    "position": [float(ball_pos[0]), float(ball_pos[1])],
-                    "confidence": float(best_conf),
-                    "supported_track": bool(supported_track),
-                }
-                diagnostics["final_decision"] = "reject_track_became_static"
-                diagnostics["top_candidates"] = sorted(
-                    diagnostics["top_candidates"],
-                    key=lambda c: c.get("adjusted_confidence", 0.0),
-                    reverse=True,
-                )[:8]
-                self.last_ball_diagnostics = diagnostics
-                return []
-
-        diagnostics["selected"] = {
-            "position": [float(ball_pos[0]), float(ball_pos[1])],
-            "confidence": float(best_conf),
-            "supported_track": bool(supported_track),
-        }
-        diagnostics["final_decision"] = "selected"
-        diagnostics["top_candidates"] = sorted(
-            diagnostics["top_candidates"],
-            key=lambda c: c.get("adjusted_confidence", 0.0),
-            reverse=True,
-        )[:8]
-        self.last_ball_diagnostics = diagnostics
-        return [best_ball]
 
     def _select_primary_racket(self, racket_detections, ball_detections=None):
         """Keep only the active racket, suppressing mirror/reflection candidates."""

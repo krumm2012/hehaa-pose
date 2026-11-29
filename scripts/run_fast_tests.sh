@@ -7,7 +7,9 @@ cd "$ROOT_DIR"
 PYTHON_BIN="${PYTHON_BIN:-./venv_yolo26/bin/python}"
 
 echo "[1/3] Checking frontend JS syntax..."
-node -c static/js/*.js
+for file in static/js/*.js; do
+  node -c "$file"
+done
 
 echo "[2/3] Running frontend CJS unit tests..."
 node --test tests/*.cjs
@@ -15,15 +17,36 @@ node --test tests/*.cjs
 echo "[3/3] Running fast Python unit tests..."
 "$PYTHON_BIN" -m unittest \
   test_local_control_panel.py \
+  test_control_panel_preparation.py \
+  test_control_racket_models.py \
+  test_coreml_rgb_runtime.py \
+  test_resident_coreml.py \
+  test_resident_panel_lifecycle.py \
+  test_ground_reference.py \
   test_analysis_metric_delivery.py \
   test_swing_evaluation.py \
   test_swing_biomechanics.py \
   test_swing_report_builder.py \
   test_swing_session_summary.py \
   test_main_pipe_cli.py \
+  test_manual_review_properties.py \
+  test_manual_annotation_frontend.py \
+  test_practice_scoring.py \
+  test_historical_metrics_properties.py \
+  test_historical_vision_properties.py \
+  test_history_panel_properties.py \
+  test_history_tracking_properties.py \
+  test_ball_track_selector.py \
+  test_interframe_pipeline.py \
+  test_pipeline_start_gate.py \
+  test_shadow_preview_startup.py \
+  test_startup_shadow_analyzer.py \
   test_pipeline_supervision.py \
   test_pipeline_runtime_optimizations.py \
   test_reader_runtime.py \
+  test_realtime_swing_runtime.py \
+  test_processed_video_display.py \
+  test_queued_video_display.py \
   test_pipeline_performance_controls.py
 
 echo "All fast tests passed."

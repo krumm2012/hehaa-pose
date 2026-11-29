@@ -7,6 +7,7 @@ behind this module's small interface.
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from typing import Callable, Dict, Optional

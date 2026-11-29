@@ -68,15 +68,24 @@ class PracticeScoringTests(unittest.TestCase):
         self.assertIsNone(score_event(e)["score"])
 
     def test_realtime_offline_report_share_identical_score(self):
-        e=evidence(); canonical=attach_score(e)
-        self.assertEqual(e["swing_score"], canonical["score"])
-        self.assertEqual(e["biomechanics"]["extended_biomechanics"]["swing_quality_score"]["overall_score"], canonical["score"])
-        self.assertEqual(build_impact_telemetry_card(e)["practice_score"], canonical)
-        with TemporaryDirectory() as td:
-            root=Path(td);(root/"frames.json").write_text(json.dumps({"video_info":{"fps":25},"frames":[]}))
-            (root/"events.json").write_text(json.dumps({"events":[e]}))
-            report=build_report_payload(str(root/"frames.json"),str(root/"events.json"))
-        self.assertEqual(report["events"][0]["practice_score"], canonical)
+        for rating in (None, 1, 3, 5):
+            for confirmed in (False, True):
+                with self.subTest(rating=rating, confirmed=confirmed), TemporaryDirectory() as td:
+                    event = evidence()
+                    if rating is not None:
+                        event["practice_review"] = {
+                            "ratings": dict.fromkeys(DIMENSIONS, rating), "confirmed": confirmed,
+                        }
+                    canonical = attach_score(event)
+                    self.assertEqual(event["swing_score"], canonical["score"])
+                    quality = event["biomechanics"]["extended_biomechanics"]["swing_quality_score"]
+                    self.assertEqual(quality["overall_score"], canonical["score"])
+                    self.assertEqual(build_impact_telemetry_card(event)["practice_score"], canonical)
+                    root = Path(td)
+                    (root / "frames.json").write_text(json.dumps({"video_info": {"fps": 25}, "frames": []}))
+                    (root / "events.json").write_text(json.dumps({"events": [event]}))
+                    report = build_report_payload(str(root / "frames.json"), str(root / "events.json"))
+                    self.assertEqual(report["events"][0]["practice_score"], canonical)
 
     def test_old_score_never_rescaled_or_promoted(self):
         for old in [0, .8, 85, 99]:

@@ -14,7 +14,9 @@ import yaml
 import os
 import json
 import argparse
+import select
 import signal
+import sys
 import traceback
 import uuid
 from pathlib import Path
@@ -27,6 +29,7 @@ from analysis_data_contracts import (
     document_contract,
     normalize_session_id,
     stamp_frame_record,
+    utc_iso_from_ns,
 )
 from reader_runtime import DeadlinePacer, SourceFrameClock, SourceMediaClock
 from roi_stream_config import resolve_roi_stream_profile, sanitize_stream_source
@@ -125,12 +128,14 @@ class MultiprocessPipeline:
         )
         self.session_started_at_unix_ns = time.time_ns()
         self.session_id = normalize_session_id(session_id, prefix="tennis")
+        self._prepared_start = os.environ.get('TENNIS_PREPARE_START') == '1'
         self.session_output_dir = None
         if session_output_root:
             self.session_output_dir = (
                 Path(session_output_root).expanduser() / self.session_id
             ).resolve()
-            self.session_output_dir.mkdir(parents=True, exist_ok=True)
+            if not self._prepared_start:
+                self.session_output_dir.mkdir(parents=True, exist_ok=True)
         self.evidence_manifest = evidence_manifest
 
         # 命令行参数覆盖配置
@@ -512,6 +517,8 @@ class MultiprocessPipeline:
         self.is_stream_source = isinstance(self.video_path, str) and self.video_path.startswith(
             ('http://', 'https://', 'rtsp://', 'rtmp://', 'tcp://', 'udp://')
         )
+        if self._prepared_start and self.is_stream_source:
+            raise ValueError('Prepared startup requires a local video')
         self.capture_open_timeout_ms = max(0, int(perf_cfg.get('reader_open_timeout_ms', 5000)))
         self.capture_read_timeout_ms = max(0, int(perf_cfg.get('reader_read_timeout_ms', 2000)))
         self.live_reconnect = bool(perf_cfg.get('live_reconnect', True))
@@ -863,8 +870,62 @@ class MultiprocessPipeline:
     def _write_evidence_manifest(self, status: str) -> Optional[str]:
         return write_evidence_manifest(self, status)
 
+    @staticmethod
+    def _process_error(failure):
+        detail = failure.get('traceback') or failure.get('message') or ''
+        return PipelineProcessError(
+            f"{failure.get('role', 'Pipeline')} failed: "
+            f"{failure.get('error_type', 'Error')}: "
+            f"{failure.get('message', '')}\n{detail}"
+        )
+
+    def _wait_for_start(self, inference, input_fd, timeout=60.0):
+        deadline = time.monotonic() + timeout
+        start_command = b'start\n'
+        received = bytearray()
+        ready_announced = False
+        while True:
+            if self.stop_event.is_set() or not inference.is_alive():
+                try:
+                    failure = self.q_failures.get(timeout=0.1)
+                except queue.Empty:
+                    failure = {
+                        'role': 'Inference',
+                        'error_type': 'ProcessExit',
+                        'message': f'exit code {inference.exitcode} before start',
+                    }
+                raise self._process_error(failure)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                if ready_announced:
+                    return False
+                raise PipelineProcessError('Inference did not become ready before preparation timed out')
+            if self.inf_ready.is_set() and not ready_announced:
+                print('TENNIS_START_READY', flush=True)
+                ready_announced = True
+            if select.select([input_fd], [], [], min(0.05, remaining))[0]:
+                data = os.read(input_fd, len(start_command) - len(received))
+                if not data:
+                    return False
+                received.extend(data)
+                if received == start_command:
+                    return True
+                if not start_command.startswith(received):
+                    return False
+
     def run(self):
         objs = []
+        processes = {}
+        prepared = getattr(self, '_prepared_start', False)
+        started = not prepared
+        failure = None
+        interrupted = False
+
+        def start_process(role):
+            process = mp.Process(target=self._process_entry, args=(role,), name=f'tennis-{role.lower()}')
+            process.start()
+            processes[role] = process
+
         try:
             for name in self.shm_names:
                 objs.append(
@@ -874,28 +935,21 @@ class MultiprocessPipeline:
                         size=self.frame_size + 8,
                     )
                 )
-        except Exception:
-            for shm in objs:
-                shm.close()
-                try:
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
-            raise
-
-        processes = {
-            role: mp.Process(
-                target=self._process_entry,
-                args=(role,),
-                name=f"tennis-{role.lower()}",
-            )
-            for role in ("Reader", "Inference", "Analyzer")
-        }
-        for process in processes.values():
-            process.start()
-        failure = None
-        interrupted = False
-        try:
+            if prepared:
+                start_process('Inference')
+                if not self._wait_for_start(processes['Inference'], sys.stdin.fileno()):
+                    return
+                self.session_started_at_unix_ns = time.time_ns()
+                self.session_metadata.update(
+                    started_at_unix_ns=self.session_started_at_unix_ns,
+                    started_at=utc_iso_from_ns(self.session_started_at_unix_ns),
+                )
+                if self.session_output_dir is not None:
+                    self.session_output_dir.mkdir(parents=True, exist_ok=True)
+                started = True
+            for role in ('Reader', 'Inference', 'Analyzer'):
+                if role not in processes:
+                    start_process(role)
             while any(process.is_alive() for process in processes.values()):
                 try:
                     failure = self.q_failures.get(timeout=0.1)
@@ -920,9 +974,14 @@ class MultiprocessPipeline:
             interrupted = True
             print("\n🛑 收到停止请求，正在安全关闭Pipeline...")
             self.stop_event.set()
+        except BaseException:
+            self.stop_event.set()
+            raise
         finally:
+            if not started:
+                self.stop_event.set()
             self._join_or_terminate(processes)
-            if failure is None and not interrupted:
+            if started and failure is None and not interrupted:
                 for role, process in processes.items():
                     if process.exitcode not in (0, None):
                         failure = {
@@ -939,6 +998,8 @@ class MultiprocessPipeline:
                 except FileNotFoundError:
                     pass
 
+        if not started:
+            return
         evidence_error = None
         try:
             self._write_evidence_manifest(
@@ -949,12 +1010,7 @@ class MultiprocessPipeline:
             print(f'❌ [Evidence] 证据清单生成失败: {exc}')
 
         if failure is not None:
-            detail = failure.get("traceback") or failure.get("message") or ""
-            raise PipelineProcessError(
-                f"{failure.get('role', 'Pipeline')} failed: "
-                f"{failure.get('error_type', 'Error')}: "
-                f"{failure.get('message', '')}\n{detail}"
-            )
+            raise self._process_error(failure)
         if evidence_error is not None:
             raise RuntimeError("Evidence manifest generation failed") from evidence_error
         print("🏁 任务流执行完毕")

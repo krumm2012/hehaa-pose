@@ -394,6 +394,14 @@
       }
     }
 
+    let startingAnalysis = false;
+
+    function analysisPayload() {
+      const sessionInput = $("session_name");
+      if (sessionInput) sessionInput.value = ensureUniqueSessionName(sessionInput.value);
+      return formPayload();
+    }
+
     async function startAnalysis() {
       if ($("stream_id").value === "local_video" && !state.videoId) {
         showToast("请先选择视频并等待上传完成", true);
@@ -405,13 +413,11 @@
       }
       if (!settingsForm.reportValidity()) return;
       const sessionInput = $("session_name");
-      if (sessionInput) {
-        sessionInput.value = ensureUniqueSessionName(sessionInput.value, { forceRefresh: false });
-      }
+      const startPayload = analysisPayload();
       savePreset();
+      startingAnalysis = true;
       $("start-button").disabled = true;
       try {
-        const startPayload = formPayload();
         const playerSel = document.getElementById("session-player-select");
         if (playerSel && playerSel.value) {
           startPayload.player_id = playerSel.value;
@@ -430,6 +436,7 @@
       } catch (error) {
         showToast(`启动失败：${error.message}`, true);
       } finally {
+        startingAnalysis = false;
         await pollStatus();
       }
     }
@@ -458,6 +465,7 @@
     }
 
     function updateStatus(status) {
+      const residentModelsReady = status.resident_models?.state === "ready";
       state.status = status.state;
       const modelStatus = $("running-racket-model");
       if (modelStatus && status.racket_model) {
@@ -471,14 +479,15 @@
       pill.className = `status-pill ${status.state}`;
       const running = status.state === "running";
       const stopping = status.state === "stopping";
-      $("start-button").disabled = running || stopping;
+      $("start-button").disabled = startingAnalysis || running || stopping;
       $("stop-button").disabled = !running;
       $("pid-value").textContent = status.pid ?? "—";
       $("elapsed-value").textContent = `${Math.round(status.elapsed_seconds || 0)}s`;
       $("return-value").textContent = status.returncode ?? "—";
       $("process-description").textContent = running
         ? "实时处理与事件分析正在运行"
-        : stopping ? "等待 Pipeline 安全释放资源" : "等待启动";
+        : stopping ? "等待 Pipeline 安全释放资源"
+        : residentModelsReady ? "主分析模型已常驻，可直接开始" : "等待启动";
       const logs = (status.logs || []).join("\n") || "控制台日志将在这里显示。";
       const log = $("log-output");
       const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 42;

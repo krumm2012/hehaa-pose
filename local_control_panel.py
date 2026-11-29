@@ -20,6 +20,7 @@ import threading
 import time
 import webbrowser
 from collections import deque
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from http import HTTPStatus
@@ -70,6 +71,108 @@ from control_panel.session_store import SessionStore
 
 _CONTROL_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 _CONTROL_IMPORTED_AT_UNIX_NS = time.time_ns()
+_RESIDENT_SOCKET_ENV = "TENNIS_RESIDENT_COREML_SOCKET"
+
+
+@dataclass
+class AnalysisLaunch:
+    process: subprocess.Popen
+    runtime_directory: Path
+    command: List[str]
+    artifacts: Dict[str, str]
+    model: Dict[str, Any]
+    logs: deque
+    signature: Any = None
+    ground_binding: Any = None
+    ready: bool = False
+    activated: bool = False
+
+
+class ResidentModelHost:
+    """Own the resident models for the lifetime of the control panel."""
+
+    def __init__(self):
+        self._directory = None
+        self._process = None
+        self._reader = None
+        self._startup = threading.Event()
+        self.readiness = None
+
+    def start(self, workspace, executable, models, timeout=90.0):
+        self._directory = Path(tempfile.mkdtemp(prefix="tn-model-", dir="/tmp"))
+        socket = self._directory / "rpc.sock"
+        command = [str(executable), "-u", "-m", "resident_coreml", "--socket", str(socket)]
+        for source, units, copies in models:
+            command.extend(("--model", str(source), units, str(copies)))
+        environment = os.environ.copy()
+        environment.pop(_RESIDENT_SOCKET_ENV, None)
+        try:
+            self._process = subprocess.Popen(
+                command, cwd=workspace, env=environment, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
+            )
+            self._reader = threading.Thread(
+                target=self._read_output, args=(self._process.stdout,),
+                daemon=True, name="tennis-resident-model-log-reader",
+            )
+            self._reader.start()
+            if not self._startup.wait(timeout):
+                raise RuntimeError("等待常驻模型启动超时")
+            if self.readiness is None or self._process.poll() is not None or not socket.is_socket():
+                raise RuntimeError("常驻模型进程在就绪前退出")
+        except BaseException:
+            self.close()
+            raise
+
+    def _read_output(self, stream):
+        try:
+            with stream:
+                for line in stream:
+                    line = line.rstrip()
+                    if line in {"TENNIS_RESIDENT_READY", "TENNIS_RESIDENT_DEGRADED"}:
+                        self.readiness = "ready" if line == "TENNIS_RESIDENT_READY" else "degraded"
+                        self._startup.set()
+                    elif line:
+                        print(f"[resident] {line}", flush=True)
+        finally:
+            self._startup.set()
+
+    def pid(self):
+        process = self._process
+        if self.readiness is not None and process is not None and process.poll() is None:
+            return process.pid
+        return None
+
+    def socket_path(self):
+        directory = self._directory
+        if directory is not None and self.pid() is not None:
+            return directory / "rpc.sock"
+        return None
+
+    def close(self):
+        process, directory, reader = self._process, self._directory, self._reader
+        self._process = self._directory = self._reader = None
+        try:
+            if process is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+                try:
+                    process.wait(timeout=4.0)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                        process.wait()
+        finally:
+            if reader is not None:
+                reader.join(timeout=1.0)
+            if directory is not None:
+                shutil.rmtree(directory, ignore_errors=True)
 
 
 class LocalPipelineController:
@@ -103,9 +206,11 @@ class LocalPipelineController:
         self._change_condition = threading.Condition()
         self._server_stop_event = threading.Event()
         self._process: Optional[subprocess.Popen] = None
+        self._resident_model_host: Optional[ResidentModelHost] = None
+        self._resident_model_state = "disabled"
         self._active_racket_model = None
-        self._reader_thread: Optional[threading.Thread] = None
-        self._runtime_directory: Optional[Path] = None
+        self._preparation: Optional[AnalysisLaunch] = None
+        self._canceling_preparation: Optional[subprocess.Popen] = None
         self._state = "stopped"
         self._started_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
@@ -126,6 +231,64 @@ class LocalPipelineController:
     def stop_server(self) -> None:
         self._server_stop_event.set()
         self._notify_change()
+
+    def start_resident_models(self, config: Dict[str, Any]) -> None:
+        from coreml_rgb_runtime import _supported_host
+
+        if self._resident_model_host is not None:
+            return
+        if not _supported_host():
+            self._resident_model_state = "unavailable"
+            return
+        models = self._resident_model_plan(config)
+        if not models:
+            self._resident_model_state = "unavailable"
+            return
+        print("[resident] 正在加载检测和人体姿态模型", flush=True)
+        host = ResidentModelHost()
+        try:
+            host.start(self.workspace, self._pipeline_python(), models)
+        except (OSError, RuntimeError) as error:
+            self._resident_model_state = "failed"
+            print(f"[resident] {error}", flush=True)
+        else:
+            self._resident_model_host = host
+            print(f"[resident] {'常驻模型已就绪' if host.readiness == 'ready' else '部分常驻模型已就绪'}", flush=True)
+
+    def _resident_model_plan(self, config: Dict[str, Any]):
+        models = {}
+
+        def add(source, units, copies):
+            if source is None:
+                return
+            path = (self.workspace / source).resolve()
+            if path.suffix in {".mlpackage", ".mlmodel"} and path.exists():
+                key = (path, units)
+                models[key] = max(copies, models.get(key, 0))
+
+        detector = config.get("unified_detection") or {}
+        if str(detector.get("compute_units", "ALL")).upper() == "ANE":
+            add(detector.get("model_path"), "ANE", 2)
+        if str(config.get("pose_compute_units", "ALL")).upper() == "ALL":
+            pose_copies = 1 if (config.get("pipeline_perf") or {}).get("pose_stitched_single_pass") else 2
+            for choice in ("configured", "yolo26n-pose.mlpackage", "yolo26m-pose.mlpackage"):
+                try:
+                    source = self._resolve_pose_model_path(choice, config)
+                except ValueError:
+                    continue
+                add(source, "ALL", pose_copies)
+        return [(path, units, copies) for (path, units), copies in models.items()]
+
+    def _resident_model_status(self):
+        host = self._resident_model_host
+        if host is None:
+            return {"state": self._resident_model_state, "pid": None}
+        pid = host.pid()
+        return {"state": host.readiness if pid is not None else "failed", "pid": pid}
+
+    def _pipeline_python(self):
+        preferred = self.workspace / "venv_yolo26/bin/python"
+        return preferred if preferred.exists() else Path(sys.executable)
 
     def public_config(self) -> Dict[str, Any]:
         config = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
@@ -158,6 +321,7 @@ class LocalPipelineController:
         pose_n_available = (self.workspace / "yolo26n-pose.mlpackage").is_dir()
         return {
             "token": self.token,
+            "resident_models": self._resident_model_status(),
             "camera_credentials_configured": {
                 stream["stream_id"]: all(self._saved_credentials(stream["stream_id"]))
                 for stream in self.streams
@@ -265,6 +429,8 @@ class LocalPipelineController:
                 "logs": list(self._logs),
                 "artifacts": dict(self._artifacts),
                 "racket_model": self._active_racket_model,
+                "resident_models": self._resident_model_status(),
+                **self._preparation_status(),
                 "service_build": {
                     "schema": "tennis.control-service-build.v1",
                     "pid": os.getpid(),
@@ -400,20 +566,86 @@ class LocalPipelineController:
             raise ValueError(f"姿态模型不存在: {pose_model}")
         return pose_model
 
+    def prepare(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._start_or_prepare(payload, prepare=True)
+
     def start(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self._start_or_prepare(payload, prepare=False)
+
+    def _preparation_status(self):
+        launch = self._preparation
+        if launch is not None and launch.process.poll() is None:
+            return {
+                'preparation': 'ready' if launch.ready else 'loading',
+                'preparation_id': launch.artifacts['session_id'],
+            }
+        return {'preparation': None, 'preparation_id': None}
+
+    def _cancel_preparation(self) -> None:
+        launch = self._preparation
+        self._preparation = None
+        if launch is not None:
+            with suppress(OSError):
+                launch.process.stdin.close()
+            if launch.process.poll() is None:
+                self._canceling_preparation = launch.process
+            self._notify_change()
+
+    @staticmethod
+    def _file_stamp(path):
+        stat = path.stat()
+        return (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def _preparation_signature(self, settings, source_stamp, config):
+        # A prepared child has consumed these source and calibration files.
+        # Check file identity as well as timestamps to reject replacement.
+        dual = config.get('algo2_dual_view') or {}
+        racket = config.get('racket_pose') or {}
+        detector = config.get('unified_detection') or {}
+        inputs = [
+            self.roi_config_path,
+            dual.get('config_path') or 'configs/dual_view_config.yaml',
+            config.get('yolo_pose_model_path'),
+            detector.get('model_path'),
+        ]
+        if racket.get('mode') != 'legacy':
+            inputs.extend(racket.get(key) for key in (
+                'model_path', 'acceptance_path', 'runtime_acceptance_path',
+            ))
+        stamps = []
+        for name in filter(None, inputs):
+            path = self.workspace / name
+            entries = (sorted(p for p in path.rglob('*') if p.is_file() and p.name != '.DS_Store')
+                       if path.is_dir() else (path,))
+            for entry in entries:
+                try:
+                    if entry.name == 'Manifest.json' and path.suffix == '.mlpackage':
+                        # Core ML can rewrite the manifest as it opens a package.
+                        stamps.append((entry, hashlib.sha256(entry.read_bytes()).digest()))
+                    else:
+                        stamps.append(self._file_stamp(entry))
+                except FileNotFoundError:
+                    stamps.append((entry, None))
+        return settings, source_stamp, config, stamps
+
+    def _start_or_prepare(self, payload: Dict[str, Any], *, prepare: bool) -> Dict[str, Any]:
+        if prepare and payload.get('stream_id') != LOCAL_VIDEO_ID:
+            with self._lock:
+                self._cancel_preparation()
+                return {'preparation': None}
         settings = ControlSettings.from_payload(payload)
         stream = self._stream_from_payload(payload)
         with self._lock:
             self._refresh_process_state()
             if self._state in {"running", "stopping"}:
+                if prepare:
+                    return {'preparation': None}
                 raise RuntimeError("分析进程已在运行")
             output_dir = self._safe_output_directory(settings.output_dir)
-            output_dir.mkdir(parents=True, exist_ok=True)
             source = self._authenticated_source(stream, payload)
-            runtime_directory = Path(
-                tempfile.mkdtemp(prefix="tennis-control-")
-            )
-            runtime_config = runtime_directory / "runtime_config.yaml"
+            pending = self._preparation
+            source_stamp = (self._file_stamp(Path(source))
+                            if settings.stream_id == LOCAL_VIDEO_ID and (prepare or pending) else None)
             config = yaml.safe_load(
                 self.config_path.read_text(encoding="utf-8")
             ) or {}
@@ -448,8 +680,15 @@ class LocalPipelineController:
             ground_stream_id = target_id or stream['stream_id']
             store = GroundCalibrationStore(self.workspace)
             resolved = {'calibration': None, 'application': None}
+            ground_binding = None
             if store.directory.exists() or GroundCameraProfiles(self.workspace).directory.exists():
-                binding = source_binding(source, ground_stream_id)
+                binding_key = (source_stamp, ground_stream_id)
+                if source_stamp and pending and pending.ground_binding and pending.ground_binding[0] == binding_key:
+                    binding = pending.ground_binding[1]
+                else:
+                    binding = source_binding(source, ground_stream_id)
+                if source_stamp:
+                    ground_binding = binding_key, binding
                 resolved = self._resolve_ground_calibration(binding)
             config['ground_reference'] = ({**resolved,
                                          'context_stream_id': ground_stream_id}
@@ -458,82 +697,130 @@ class LocalPipelineController:
             visualization["show_roi_boundary"] = settings.show_roi_boundary
             visualization["show_roi_fill"] = settings.show_roi_fill
             visualization["show_roi_points"] = settings.show_roi_points
-            runtime_config.write_text(
-                yaml.safe_dump(
-                    config,
-                    allow_unicode=True,
-                    sort_keys=False,
-                ),
-                encoding="utf-8",
-            )
-            os.chmod(runtime_config, 0o600)
-            command, artifacts = self._build_command(
-                settings,
-                runtime_config,
-                output_dir,
-                effective_pose_model=effective_pose_model,
-            )
-            environment = os.environ.copy()
-            environment["PYTHONUNBUFFERED"] = "1"
-            self._logs.clear()
-            self._logs.append(
-                f"[control] 启动 {stream['label']} · "
-                f"{stream.get('public_source') or stream['source']}"
-            )
-            model_config = config.get('racket_pose') or {}
-            self._active_racket_model = {
-                'profile': settings.racket_model_profile, 'mode': settings.racket_pose_mode,
-                'path': model_config.get('model_path'), 'imgsz': model_config.get('imgsz', 960),
-                'compute_units': model_config.get('compute_units', 'ANE'),
-            }
-            self._logs.append('[control] 球拍模型: {} | {}x{} | {} | {}'.format(
-                model_config.get('model_path', '未配置'), model_config.get('imgsz', 960),
-                model_config.get('imgsz', 960), model_config.get('compute_units', 'ANE'), settings.racket_pose_mode))
-            self._process = subprocess.Popen(
-                command,
-                cwd=str(self.workspace),
-                env=environment,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                start_new_session=True,
-            )
-            self._runtime_directory = runtime_directory
-            self._state = "running"
-            self._started_at = time.time()
-            self._stopped_at = None
-            self._returncode = None
-            self._public_command = [
-                sanitize_stream_source(item)
-                if "://" in item
-                else item
-                for item in command
-            ]
-            self._artifacts.clear()
-            self._artifacts.update(artifacts)
-            req_player_id = str(payload.get("player_id") or "").strip()
-            if req_player_id and artifacts.get("session_id"):
+            signature = self._preparation_signature(settings, source_stamp, config) if source_stamp else None
+            if source_stamp and self._file_stamp(Path(source)) != source_stamp:
+                self._cancel_preparation()
+                raise ValueError("本地视频在启动校验期间发生变化，请重新启动")
+            if pending and pending.signature == signature and pending.process.poll() is None:
+                if prepare:
+                    return self._preparation_status()
                 try:
-                    self._session_store.assign_session_player(
-                        {"session_id": artifacts["session_id"], "player_id": req_player_id}
-                    )
-                except Exception:
-                    pass
-            self._reader_thread = threading.Thread(
-                target=self._read_output,
-                args=(self._process,),
-                daemon=True,
-                name="tennis-control-log-reader",
-            )
-            self._reader_thread.start()
-            self._notify_change()
-            return self.status()
+                    pending.process.stdin.write('start\n')
+                    pending.process.stdin.flush()
+                except (OSError, ValueError):
+                    self._cancel_preparation()
+                else:
+                    self._preparation = None
+                    with suppress(OSError):
+                        pending.process.stdin.close()
+                    return self._activate_launch(pending, payload)
+            self._cancel_preparation()
+            if prepare and self._canceling_preparation and self._canceling_preparation.poll() is None:
+                return {'preparation': 'canceling'}
+            runtime_directory = Path(tempfile.mkdtemp(prefix="tennis-control-"))
+            runtime_config = runtime_directory / "runtime_config.yaml"
+            try:
+                launch = self._spawn_analysis(settings, stream, config, runtime_config, output_dir,
+                                              effective_pose_model, signature if prepare else None)
+            except BaseException:
+                shutil.rmtree(runtime_directory, ignore_errors=True)
+                raise
+            if prepare:
+                launch.ground_binding = ground_binding
+                self._preparation = launch
+                self._start_log_reader(launch)
+                return self._preparation_status()
+            status = self._activate_launch(launch, payload)
+            self._start_log_reader(launch)
+            return status
+
+    def _spawn_analysis(self, settings, stream, config, runtime_config, output_dir,
+                        effective_pose_model, signature):
+        runtime_config.write_text(
+            yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8",
+        )
+        os.chmod(runtime_config, 0o600)
+        command, artifacts = self._build_command(
+            settings, runtime_config, output_dir, effective_pose_model=effective_pose_model,
+        )
+        environment = os.environ.copy()
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment.pop("TENNIS_PREPARE_START", None)
+        environment.pop(_RESIDENT_SOCKET_ENV, None)
+        host = self._resident_model_host
+        socket = host.socket_path() if host is not None else None
+        if socket is not None:
+            environment[_RESIDENT_SOCKET_ENV] = str(socket)
+        if signature is not None:
+            environment["TENNIS_PREPARE_START"] = "1"
+        model_config = config.get('racket_pose') or {}
+        model = {
+            'profile': settings.racket_model_profile, 'mode': settings.racket_pose_mode,
+            'path': model_config.get('model_path'), 'imgsz': model_config.get('imgsz', 960),
+            'compute_units': model_config.get('compute_units', 'ANE'),
+        }
+        logs = deque([
+            f"[control] 启动 {stream['label']} · {stream.get('public_source') or stream['source']}",
+            f"[control] 球拍模型: {model['path']} | {model['imgsz']}x{model['imgsz']} | "
+            f"{model['compute_units']} | {model['mode']}",
+        ], maxlen=300)
+        process = subprocess.Popen(
+            command, cwd=str(self.workspace), env=environment,
+            stdin=subprocess.PIPE if signature is not None else None,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,
+        )
+        return AnalysisLaunch(process, runtime_config.parent, command, artifacts, model, logs, signature)
+
+    def _activate_launch(self, launch, payload):
+        launch.activated = True
+        self._process = launch.process
+        self._active_racket_model = launch.model
+        self._logs = launch.logs
+        self._state = "running"
+        self._started_at = time.time()
+        self._stopped_at = None
+        self._returncode = None
+        self._public_command = [
+            sanitize_stream_source(item) if "://" in item else item for item in launch.command
+        ]
+        self._artifacts.clear()
+        self._artifacts.update(launch.artifacts)
+        req_player_id = str(payload.get("player_id") or "").strip()
+        if req_player_id and launch.artifacts.get("session_id"):
+            try:
+                (self.workspace / launch.artifacts["session_dir"]).mkdir(parents=True, exist_ok=True)
+                self._session_store.assign_session_player(
+                    {"session_id": launch.artifacts["session_id"], "player_id": req_player_id}
+                )
+            except Exception:
+                pass
+        self._notify_change()
+        return self.status()
+
+    def _start_log_reader(self, launch):
+        threading.Thread(
+            target=self._read_output, args=(launch,), daemon=True, name="tennis-control-log-reader",
+        ).start()
+        if launch.signature is not None:
+            threading.Thread(
+                target=self._watch_preparation_exit, args=(launch,),
+                daemon=True, name="tennis-preparation-watcher",
+            ).start()
+
+    def _watch_preparation_exit(self, launch):
+        process = launch.process
+        process.wait()
+        with self._lock:
+            if not launch.activated:
+                # A native model child can keep the log pipe open after the
+                # preflight exits. The watcher is independent of that pipe.
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(process.pid, signal.SIGTERM)
 
     def stop(self) -> Dict[str, Any]:
         with self._lock:
+            self._cancel_preparation()
             self._refresh_process_state()
             if (
                 self._process is None
@@ -552,9 +839,18 @@ class LocalPipelineController:
             return self.status()
 
     def shutdown(self) -> None:
-        self.stop_server()
-        self.stop()
-        process = self._process
+        try:
+            self.stop_server()
+            self.stop()
+            for process in (self._process, self._canceling_preparation):
+                self._wait_for_shutdown(process)
+        finally:
+            host = self._resident_model_host
+            if host is not None:
+                host.close()
+
+    @staticmethod
+    def _wait_for_shutdown(process) -> None:
         if process is not None and process.poll() is None:
             try:
                 process.wait(timeout=8.0)
@@ -567,7 +863,6 @@ class LocalPipelineController:
                     process.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     pass
-        self._cleanup_runtime_directory()
 
     def artifact_path(self, request_path: str) -> Path:
         return self._session_store.artifact_path(request_path)
@@ -1414,7 +1709,6 @@ class LocalPipelineController:
         stem = settings.session_name
         session_id = generate_session_id(stem)
         session_dir = output_dir / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
         relative = lambda path: str(
             path.resolve().relative_to(self.workspace)
         )
@@ -1427,12 +1721,8 @@ class LocalPipelineController:
         frame_snapshot = session_dir / f"{stem}_frames_latest.json"
         evidence_manifest = session_dir / f"{stem}_evidence_manifest.json"
         preview = session_dir / f"{stem}_swing_report_roi_preview.jpg"
-        python_executable = Path(sys.executable)
-        preferred_python = self.workspace / "venv_yolo26/bin/python"
-        if preferred_python.exists():
-            python_executable = preferred_python
         command = [
-            str(python_executable),
+            str(self._pipeline_python()),
             str(self.workspace / "main_pipe.py"),
             "--config",
             str(runtime_config),
@@ -1686,29 +1976,39 @@ class LocalPipelineController:
             )
         return preview
 
-    def _read_output(self, process: subprocess.Popen) -> None:
+    def _read_output(self, launch: AnalysisLaunch) -> None:
+        process = launch.process
         stream = process.stdout
         try:
             if stream is not None:
                 for line in stream:
-                    text = line.rstrip()
-                    if text:
-                        with self._lock:
-                            self._logs.append(text)
-                        self._notify_change()
+                    if not (message := line.rstrip()):
+                        continue
+                    with self._lock:
+                        if launch.signature is not None and message == "TENNIS_START_READY":
+                            launch.ready = True
+                        else:
+                            launch.logs.append(message)
+                    self._notify_change()
             returncode = process.wait()
             with self._lock:
-                self._returncode = int(returncode)
-                self._stopped_at = time.time()
-                self._state = "stopped" if returncode == 0 else "failed"
-                self._logs.append(
-                    f"[control] 进程结束，返回码 {returncode}"
-                )
+                if self._preparation is launch:
+                    self._preparation = None
+                if self._canceling_preparation is process:
+                    self._canceling_preparation = None
+                if launch.activated and self._process is process:
+                    self._returncode = int(returncode)
+                    self._stopped_at = time.time()
+                    self._state = "stopped" if returncode == 0 else "failed"
+                    launch.logs.append(f"[control] 进程结束，返回码 {returncode}")
             self._notify_change()
         finally:
             if stream is not None:
                 stream.close()
-            self._cleanup_runtime_directory()
+            if process.stdin is not None:
+                with suppress(OSError):
+                    process.stdin.close()
+            shutil.rmtree(launch.runtime_directory, ignore_errors=True)
 
     def _refresh_process_state(self) -> None:
         if self._process is None:
@@ -1723,13 +2023,6 @@ class LocalPipelineController:
             self._stopped_at = time.time()
             if self._state != old_state:
                 self._notify_change()
-
-    def _cleanup_runtime_directory(self) -> None:
-        with self._lock:
-            directory = self._runtime_directory
-            self._runtime_directory = None
-        if directory is not None and directory.exists():
-            shutil.rmtree(directory, ignore_errors=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1785,30 +2078,26 @@ def main(argv=None) -> int:
         username_env=args.username_env,
         password_env=args.password_env,
     )
-    server = ThreadingHTTPServer(
-        (args.host, int(args.port)),
-        create_handler(controller),
-    )
-    url = f"http://{args.host}:{int(args.port)}/"
-    print(f"🎛️ 本地控制面板: {url}")
-    print(
-        f"🔐 摄像头凭据环境变量: "
-        f"{args.username_env} / {args.password_env}"
-    )
-    print(
-        f"🧠 DeepSeek密钥环境变量: {deepseek_api_key_env} | "
-        f"{'已配置' if os.environ.get(deepseek_api_key_env) else '未配置'}"
-    )
-    if args.open:
-        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
-        server.serve_forever(poll_interval=0.25)
+        with ThreadingHTTPServer(
+            (args.host, int(args.port)), create_handler(controller), bind_and_activate=False,
+        ) as server:
+            server.server_bind()
+            controller.start_resident_models(config)
+            server.server_activate()
+            url = f"http://{args.host}:{server.server_port}/"
+            print(f"🎛️ 本地控制面板: {url}", flush=True)
+            print(f"🔐 摄像头凭据环境变量: {args.username_env} / {args.password_env}")
+            print(
+                f"🧠 DeepSeek密钥环境变量: {deepseek_api_key_env} | "
+                f"{'已配置' if os.environ.get(deepseek_api_key_env) else '未配置'}"
+            )
+            if args.open:
+                threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+            server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         print("\n🛑 正在关闭本地控制面板…")
     finally:
-        controller.stop_server()
-        server.shutdown()
-        server.server_close()
         controller.shutdown()
     return 0
 
