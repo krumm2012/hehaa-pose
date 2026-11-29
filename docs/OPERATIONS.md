@@ -147,4 +147,12 @@ venv_yolo26/bin/python replay_evidence_bundle.py \
 3. 清理前逐个核对归档文件的 SHA-256，并提取数据库副本验证可恢复。训练会话和归档训练继续保留原路径，供页面读取报告和逐拍数据。
 4. 把确认可重建的缓存或字节相同的重复副本移至 `quarantine/`，保留相对路径和哈希。要恢复文件，先确认原位置空闲，再按清单移回。清理后对照训练历史、待认领、归档和已删除的记录清单。
 
+完整恢复时，先解包到独立目录。解包会改变会话文件的 inode，可能让文件仍在磁盘上的已删除记录重回历史列表。如果备份附带 `restore-history-state.py` 和 `deleted-history.json`，将 `tennis_backup_dir` 和 `tennis_restore_dir` 分别设为备份目录和解包目录。在项目根目录运行以下命令，再启动恢复目录的服务。
+
+```bash
+PYTHONPATH="$PWD" ./venv_yolo26/bin/python "$tennis_backup_dir/restore-history-state.py" "$tennis_restore_dir"
+```
+
+对照备份前的历史清单，并按清单核对外部视频原路径。
+
 2026-10-20本机清理后，分析产物约8.07GiB、项目约15GiB；目录体积会继续变化。文件系统透明压缩保持原字节和路径，普通读取/HTTP继续可用；`*.jsonl.gz`或`*.journals.tar.gz`则需按回执无损恢复后重放，不要把压缩文件直接当JSONL传入。清理不要直接套用根目录`cleanup.sh`，它会递归删除缓存并涉及历史分析目录。
