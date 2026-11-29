@@ -1,9 +1,9 @@
-import queue
 import struct
 import threading
 import time
 import unittest
 from collections import deque
+from itertools import product
 from multiprocessing import shared_memory
 from unittest.mock import Mock
 
@@ -177,20 +177,49 @@ class InterframeTests(unittest.TestCase):
             self.assertEqual(list(iterator),[1,2,3])
         finally:iterator.close();pipeline.close()
 
-    def test_empty_and_short_eof_drain_in_order(self):
-        for count in (0,1,2,19):
-            p=self.make(lambda n:{'frame':n},count)
-            try:self.assertEqual([r['frame'] for r in p],list(range(count)))
-            finally:p.close()
+    def test_eof_preserves_order_and_preparation_stays_within_credits(self):
+        for count, credits in product((0, 1, 2, 3, 19), (2, 3, 5)):
+            with self.subTest(count=count, credits=credits):
+                source = list(range(count - 1, -1, -1))
+                inputs = iter(source)
+                prepared = []
 
-    def test_preparation_failure_propagates_instead_of_successful_eof(self):
-        def prepare(n):
-            if n==1:raise ValueError('model failed')
-            return n
-        p=self.make(prepare)
-        try:
-            with self.assertRaisesRegex(RuntimeError,'preparation failed'):list(p)
-        finally:p.close()
+                def prepare(frame):
+                    prepared.append(frame)
+                    return frame
+
+                pipe = InterframePipeline(
+                    lambda cancelled: next(inputs, None), prepare, threading.Event(),
+                    close_timeout=1, max_in_flight=credits,
+                )
+                delivered = []
+                try:
+                    for frame in pipe:
+                        self.assertLessEqual(len(prepared) - len(delivered), credits)
+                        delivered.append(frame)
+                    self.assertEqual(delivered, source)
+                    self.assertEqual(prepared, source)
+                finally:
+                    pipe.close()
+
+    def test_preparation_failure_propagates_after_exactly_the_successful_prefix(self):
+        for count in (1, 2, 5, 9):
+            for failing in range(count):
+                with self.subTest(count=count, failing=failing):
+                    def prepare(n):
+                        if n == failing:
+                            raise ValueError('model failed')
+                        return n
+
+                    pipe = self.make(prepare, count)
+                    delivered = []
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, 'preparation failed') as error:
+                            delivered.extend(pipe)
+                        self.assertIsInstance(error.exception.__cause__, ValueError)
+                        self.assertEqual(delivered, list(range(failing)))
+                    finally:
+                        pipe.close()
 
     def test_cancel_when_pending_queue_is_full_terminates(self):
         second=threading.Event()
@@ -205,7 +234,7 @@ class InterframeTests(unittest.TestCase):
         detector=YOLO26nUnifiedDetector.__new__(YOLO26nUnifiedDetector)
         detector.model=object();detector.detection_times=deque()
         detector.last_parse_diagnostics={};detector.last_racket_diagnostics={}
-        detector.last_ball_diagnostics={};detector.static_ball_filter=object();detector.ball_track_selector=object()
+        detector.last_ball_diagnostics={};detector.ball_track_selector=object()
         raw=detector.candidate_inference_view()
         self.assertIs(raw.model,detector.model)
         self.assertIsNone(raw.ball_track_selector)
@@ -222,71 +251,35 @@ class InterframeTests(unittest.TestCase):
         self.assertEqual(raw.last_parse_diagnostics,{'value':[8]})
         with self.assertRaises(ValueError):detector.adopt_external_packet(first,8)
 
-    def test_three_stage_preprocess_preserves_order_and_propagates_errors(self):
-        inputs = iter(range(6))
-        stop = threading.Event()
-        pipe = InterframePipeline(
-            lambda cancelled: next(inputs, None),
-            lambda item: {'frame': item['frame'], 'prep': item['prep']},
-            stop,
-            close_timeout=1,
-            max_in_flight=3,
-            preprocess=lambda n: {'frame': n, 'prep': n * 10},
-        )
-        try:
-            self.assertEqual(list(pipe), [{'frame': i, 'prep': i * 10} for i in range(6)])
-        finally:
-            pipe.close()
-
-        inputs_err = iter(range(4))
-        stop_err = threading.Event()
-        pipe_err = InterframePipeline(
-            lambda cancelled: next(inputs_err, None),
-            lambda item: item,
-            stop_err,
-            close_timeout=1,
-            max_in_flight=3,
-            preprocess=lambda n: (_ for _ in ()).throw(ValueError('prep failed')) if n == 1 else n,
-        )
-        try:
-            with self.assertRaisesRegex(RuntimeError, 'preparation failed'):
-                list(pipe_err)
-        finally:
-            pipe_err.close()
-
-    def test_detector_prepare_input_packet_matches_preprocess_and_reuses_letterbox(self):
+    def test_detector_receives_rgb_and_fresh_letterbox_geometry_as_frame_size_changes(self):
         det = YOLO26nUnifiedDetector.__new__(YOLO26nUnifiedDetector)
-        det.input_width = 960
-        det.input_height = 960
+        det.input_width = det.input_height = 96
         det.preprocess_mode = 'letterbox'
         det.model = Mock()
         det.model.predict.return_value = {}
         det._coreml_input_names = set()
         det.detection_times = deque(maxlen=10)
         det.last_parse_diagnostics = {}
-        det.last_ball_diagnostics = {}
-        det.last_racket_diagnostics = {}
         det.roi_manager = None
         det.config = {}
-        det.racket_conf_threshold = 0.5
-        det.ball_conf_threshold = 0.5
         det._parse_predictions = lambda preds: ([], [])
-        det._filter_static_balls = lambda b, r: b
-        det._select_primary_racket = lambda r, b: r
 
-        frame = np.full((1440, 2560, 3), 64, dtype=np.uint8)
-        pkt1 = det.prepare_input_packet(frame)
-        self.assertEqual(pkt1[0].size, (960, 960))
-        self.assertEqual(pkt1[1:], (960 / 2560, (0, 210), 1440, 2560))
-        geom_first = det._letterbox_geom
-        pkt2 = det.prepare_input_packet(frame)
-        self.assertEqual(det._letterbox_geom, geom_first)
-        self.assertEqual(np.asarray(pkt1[0])[0, 0].tolist(), [114, 114, 114])
-        self.assertEqual(np.asarray(pkt2[0])[300, 100].tolist(), [64, 64, 64])
-
-        det.detect_unified(frame, prepared_input=pkt2)
-        self.assertEqual(det._preprocess_gain, pkt2[1])
-        self.assertEqual(det._preprocess_pad, pkt2[2])
+        dimensions_and_padding = ((257, 97, 0, 30), (97, 257, 30, 0), (96, 96, 0, 0))
+        for sequence in (dimensions_and_padding, dimensions_and_padding[::-1]):
+            for index, (width, height, pad_x, pad_y) in enumerate(sequence):
+                with self.subTest(width=width, height=height, index=index):
+                    frame = np.empty((height, width, 3), dtype=np.uint8)
+                    frame[:] = (17 + index, 46, 83)
+                    det.detect_unified(frame, racket_source='raw_legacy')
+                    image = np.asarray(det.model.predict.call_args.args[0]['image'])
+                    self.assertEqual(image.shape, (96, 96, 3))
+                    np.testing.assert_array_equal(image[48, 48], [83, 46, 17 + index])
+                    np.testing.assert_array_equal(
+                        image[0, 0], [114, 114, 114] if pad_x or pad_y else image[48, 48],
+                    )
+                    self.assertEqual(det._preprocess_pad, (pad_x, pad_y))
+                    self.assertAlmostEqual(det._preprocess_gain, 96 / max(width, height))
+                    self.assertEqual((det.original_width, det.original_height), (width, height))
 
 
 if __name__=='__main__':unittest.main()

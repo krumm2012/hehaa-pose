@@ -13,6 +13,18 @@ import cv2
 import numpy as np
 
 
+def can_defer_shadow_preview(pipeline):
+    return (
+        pipeline.racket_pose_config['mode'] == 'shadow'
+        and pipeline.processing_mode == 'offline'
+        and not pipeline.is_stream_source
+        and not pipeline.headless
+        and not pipeline.config.get('save_video', True)
+        and pipeline.algo2_dual_view
+        and pipeline.inference_schedule == 'barrier'
+    )
+
+
 def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
     """进程 2: AI 推理核心 (平行调度)"""
     (ignore_child_interrupts_fn() if ignore_child_interrupts_fn else None)
@@ -29,8 +41,6 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
     try:
         from detection_frame_context import DetectionFrameContext
         from pipeline.det_worker_pool import DetWorkerPool, build_roi_manager
-        from pose_estimator_yolo26 import PoseEstimatorYOLO26
-        from yolo26n_unified_detector import YOLO26nUnifiedDetector
 
         roi_manager = build_roi_manager(
             pipeline.roi_profile,
@@ -66,6 +76,16 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
             )
             det_pool.launch()
 
+        if pipeline.racket_pose_config['mode'] != 'legacy':
+            from racket_pose_runtime import RacketPoseRuntime
+            racket_pose_runtime = RacketPoseRuntime(
+                {**pipeline.racket_pose_config,'opencv_threads':perf_cfg.get('opencv_threads'),
+                 'pipeline_profile':'dual' if pipeline.algo2_dual_view else 'single',
+                 'source_dimensions':[pipeline.width,pipeline.height],'source_fps':pipeline.fps},
+                pipeline.processing_mode, pipeline.racket_pose_journal, defer_startup=True,
+            )
+
+        from yolo26n_unified_detector import YOLO26nUnifiedDetector
         detector = YOLO26nUnifiedDetector(
             pipeline.config['unified_detection']['model_path'],
             pipeline.config['unified_detection'],
@@ -98,6 +118,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                 f"拼图单次推理: {'开启' if dual_pose_estimator.stitched_single_pass else '关闭'}"
             )
         else:
+            from pose_estimator_yolo26 import PoseEstimatorYOLO26
             pose_estimator = PoseEstimatorYOLO26(
                 pipeline.config['yolo_pose_model_path'],
                 pipeline.config,
@@ -151,18 +172,11 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
             )
         if pipeline.drop_stale_frames:
             print("⚡ [Inference] 直播新鲜度模式：Reader只保留最新待推理帧")
-        if pipeline.racket_pose_config['mode'] != 'legacy':
-            from racket_pose_runtime import RacketPoseRuntime
-            racket_pose_runtime = RacketPoseRuntime(
-                {**pipeline.racket_pose_config,'opencv_threads':perf_cfg.get('opencv_threads'),
-                 'pipeline_profile':'dual' if pipeline.algo2_dual_view else 'single',
-                 'source_dimensions':[pipeline.width,pipeline.height],'source_fps':pipeline.fps},
-                pipeline.processing_mode, pipeline.racket_pose_journal,
-            )
+        check_first_shadow = racket_pose_runtime is not None and can_defer_shadow_preview(pipeline)
+        if racket_pose_runtime is not None and not check_first_shadow:
+            racket_pose_runtime.wait_ready()
             if racket_pose_runtime.disabled_reason:
                 print('⚠️ [RacketPose] 旁路停用，保留旧链路: ' + racket_pose_runtime.disabled_reason)
-        pipeline.inf_ready.set()
-
         from racket_temporal_tracker import RacketTemporalTracker
         recovery_config = pipeline.config.get("unified_detection", {})
         racket_tracker = (RacketTemporalTracker(recovery_config)
@@ -279,9 +293,12 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
             if use_det_pool
             else (interframe if interframe is not None else serial_tasks())
         )
+        pipeline.inf_ready.set()
         for task in tasks:
             slot = task['slot']
             frame_ptr = shared_frames[slot]
+            startup_shadow_pending = check_first_shadow and not racket_pose_runtime.ready_now()
+            check_first_shadow = False
             stage_a=task.get('_stage_a')
             stage_b_started=time.perf_counter()
             inference_started_at_unix_ns = stage_a['started_at_unix_ns'] if stage_a else time.time_ns()
@@ -291,7 +308,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
             pose_detection_frame = frame_ptr
             pose_submitted = (
                 racket_pose_runtime.submit(frame_ptr, task['idx'], task.get('source_time'),source_descriptor(task))
-                if racket_pose_runtime is not None and not stage_a else False
+                if racket_pose_runtime is not None and not stage_a and not startup_shadow_pending else False
             )
             racket_pose_observation = stage_a['observation'] if stage_a else None
             racket_dispatch_ms = stage_a['racket_dispatch_ms'] if stage_a else (time.perf_counter() - dispatch_started) * 1000
@@ -368,7 +385,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                 from ball_observation_contract import stamp_ball_detections
                 join_started = time.perf_counter()
                 legacy_rackets = list(raw_rackets or [])
-                if racket_pose_runtime is not None and not stage_a:
+                if racket_pose_runtime is not None and not stage_a and not startup_shadow_pending:
                     racket_pose_observation = racket_pose_runtime.resolve(task['idx'], pose_submitted)
                     if pipeline.racket_pose_config['mode'] == 'active' and not pipeline.exclusive_racket_source:
                         from racket_pose_detector import select_pose_candidate
@@ -522,6 +539,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                     'ball_diagnostics': ball_diagnostics,
                     'racket_diagnostics': racket_diagnostics,
                     'racket_pose': racket_pose_observation,
+                    'startup_shadow_pending': startup_shadow_pending,
                     'legacy_rackets': legacy_rackets,
                     'inference_schedule': pipeline.inference_schedule,
                     'inference_stage_ms': {'stage_a_ms':stage_a['stage_a_ms'] if stage_a else 0.,
@@ -538,6 +556,21 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                     'inference_started_at_unix_ns': inference_started_at_unix_ns,
                     'inference_completed_at_unix_ns': inference_completed_at_unix_ns,
                 })
+                if startup_shadow_pending:
+                    # Analyzer retains the original slot until it receives this result.
+                    racket_started = time.perf_counter()
+                    racket_pose_runtime.wait_ready(pipeline.stop_event)
+                    if pipeline.stop_event.is_set():
+                        break
+                    submitted = racket_pose_runtime.submit(
+                        frame_ptr, task['idx'], task.get('source_time'), source_descriptor(task),
+                    )
+                    observation = racket_pose_runtime.resolve(task['idx'], submitted)
+                    pipeline.q_analyzer.put({
+                        'startup_shadow_frame_id': task['idx'],
+                        'racket_pose': observation,
+                        'racket_join_ms': (time.perf_counter() - racket_started) * 1000,
+                    })
             else:
                 # 使用 ThreadPool 同时驱动检测和姿态模型。
                 if stage_a:

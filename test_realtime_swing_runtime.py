@@ -1,5 +1,7 @@
 import threading
 import unittest
+from contextlib import nullcontext
+from unittest.mock import Mock
 
 from realtime_swing_runtime import RealtimeSwingRuntime
 
@@ -66,6 +68,30 @@ class RealtimeSwingRuntimeTests(unittest.TestCase):
             runtime.close()
 
         self.assertTrue(stop_event.is_set())
+
+    def test_tts_shutdown_failures_do_not_skip_persistence_or_stop_analysis(self):
+        for failure in (None, TimeoutError, OSError, RuntimeError):
+            for has_output in (False, True):
+                with self.subTest(failure=failure, has_output=has_output):
+                    output = FakeOutput() if has_output else None
+                    journal = Mock(spec=["close"])
+                    speech = Mock(spec=["close"])
+                    if failure:
+                        speech.close.side_effect = failure("speech shutdown failed")
+                    stop_event = threading.Event()
+                    runtime = RealtimeSwingRuntime(
+                        engine=None, output=output, frame_journal=journal, coach_tts_sidecar=speech,
+                        stop_event=stop_event,
+                    )
+                    with self.assertLogs("realtime_swing", "WARNING") if failure else nullcontext():
+                        runtime.close()
+                    runtime.close()
+
+                    journal.close.assert_called_once()
+                    speech.close.assert_called_once()
+                    self.assertFalse(stop_event.is_set())
+                    if has_output:
+                        self.assertTrue(output.closed)
 
 
 class OutputSnapshotRegressionTests(unittest.TestCase):

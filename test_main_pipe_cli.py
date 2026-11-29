@@ -203,7 +203,10 @@ class MainPipeCliTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as tmp:
             out_path = str(Path(tmp) / 'merged.mp4')
-            with patch.object(MultiprocessPipeline, '_open_capture', return_value=fake_cap):
+            candidate_path = Path(tmp) / 'candidate.mlpackage'
+            candidate_path.mkdir()
+            with patch('racket_model_profiles.EXPERIMENT_640_PATH', str(candidate_path)), \
+                    patch.object(MultiprocessPipeline, '_open_capture', return_value=fake_cap):
                 pipe = MultiprocessPipeline(
                     'configs/yolo26_tennis_config.yaml',
                     input_path='data/example.mp4',
@@ -224,6 +227,7 @@ class MainPipeCliTests(unittest.TestCase):
             self.assertFalse(pipe.config['pipeline_perf']['async_display_enabled'])
             self.assertIsNone(pipe.config['pipeline_perf']['json_dump_indent'])
             self.assertEqual(pipe.config['yolo_pose_model_path'], 'yolo26n-pose.mlpackage')
+            self.assertEqual(pipe.racket_pose_config['model_path'], str(candidate_path.resolve()))
             self.assertEqual(pipe.racket_pose_config['imgsz'], 640)
             self.assertEqual(pipe.racket_pose_config['mode'], 'shadow')
             self.assertEqual(pipe.det_workers, 0)

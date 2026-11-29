@@ -79,7 +79,7 @@ class GroundReferenceTests(unittest.TestCase):
         result=renderer.render_dual_frame(dual,pose,ground_reference=reference,ground_geometry=engine.overlay_geometry)
         # Ground reference grid is rendered only on the front view; back view stays untouched.
         self.assertFalse(np.array_equal(result[20,10],baseline[20,10]))
-        self.assertTrue(np.array_equal(result[500,600+99],baseline[500,600+99]))
+        np.testing.assert_array_equal(result[:, 600:], baseline[:, 600:])
         for change in [{'source_frame_id':1},{'image_size':[1200,1080]},{'reasons':['camera_geometry_not_confirmed']}]:
             actual=renderer.render_dual_frame(dual,pose,ground_reference={**reference,**change},ground_geometry=engine.overlay_geometry)
             np.testing.assert_array_equal(actual,baseline)
@@ -306,15 +306,19 @@ const setTimeout=callback=>callback();
             _,binding=controller._ground_binding(payload)
             doc=calibration();doc['binding']=binding
             saved=GroundCalibrationStore(root).save(doc,binding)
-            (root/'main_pipe.py').write_text('import time; time.sleep(.2)\n')
+            (root/'main_pipe.py').write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "config = Path(sys.argv[sys.argv.index('--config') + 1])\n"
+                "Path('received_config.yaml').write_bytes(config.read_bytes())\n"
+            )
             try:
                 controller.start(payload)
-                runtime=yaml.safe_load((controller._runtime_directory/'runtime_config.yaml').read_text())
-                self.assertEqual(runtime['ground_reference']['calibration'],saved)
-                self.assertEqual(controller.roi_config_path.read_bytes(),original)
                 deadline=time.monotonic()+3
                 while controller.status()['state'] in ('running','stopping') and time.monotonic()<deadline:time.sleep(.02)
                 self.assertEqual(controller.status()['returncode'],0)
+                runtime=yaml.safe_load((root/'received_config.yaml').read_text())
+                self.assertEqual(runtime['ground_reference']['calibration'],saved)
+                self.assertEqual(controller.roi_config_path.read_bytes(),original)
             finally:
                 controller.stop()
 

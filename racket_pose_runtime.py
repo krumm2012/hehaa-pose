@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import multiprocessing as mp
+import os
 import queue
 import time
 from pathlib import Path
@@ -54,13 +55,17 @@ def _worker(config, incoming, outgoing, journal_path):
         warmup_ms=(time.perf_counter()-warming_started)*1000
         if config['mode']=='active' and warmup['status']=='numerical_failure':
             raise ValueError('Racket model failed finite-output warmup')
-        if journal_path:
+        prepared = os.environ.get('TENNIS_PREPARE_START') == '1'
+        if journal_path and not prepared:
             Path(journal_path).parent.mkdir(parents=True,exist_ok=True)
             journal=open(journal_path,'x',encoding='utf-8')
         outgoing.put({'kind':'ready','model_sha256':detector.digest,'startup_timing_ms':{'load_ms':load_ms,'warmup_ms':warmup_ms}})
         while True:
             task=incoming.get()
             if task is None:break
+            if journal_path and journal is None:
+                Path(journal_path).parent.mkdir(parents=True, exist_ok=True)
+                journal = open(journal_path, 'x', encoding='utf-8')
             started_unix_ns=time.time_ns()
             with frames.read(task) as frame:
                 result=detector.detect(frame,task['frame_id'],task['source_time'],task.get('prepared'))
@@ -88,8 +93,7 @@ def _worker(config, incoming, outgoing, journal_path):
 
 
 class RacketPoseRuntime:
-    def __init__(self,config,processing_mode,journal_path=None,worker_target=None):
-        startup_started=time.perf_counter()
+    def __init__(self,config,processing_mode,journal_path=None,worker_target=None,*,defer_startup=False):
         self.config=accepted_runtime_config(config,processing_mode);self.processing_mode=processing_mode
         from racket_source_policy import is_exclusive
         if is_exclusive(self.config) and processing_mode not in ('buffered','offline'):
@@ -105,19 +109,55 @@ class RacketPoseRuntime:
         self.journal_path=journal_path;self.model_sha256=None
         ctx=mp.get_context('spawn');self.incoming=ctx.Queue(maxsize=1);self.outgoing=ctx.Queue(maxsize=8)
         self.process=ctx.Process(target=worker_target or _worker,args=(self.config,self.incoming,self.outgoing,journal_path),name='tennis-racket-pose')
+        self._startup_started = time.monotonic()
         self.process.start()
-        deadline=time.monotonic()+self.config['startup_timeout_seconds']
-        while time.monotonic()<deadline:
-            try:message=self.outgoing.get(timeout=.05)
-            except queue.Empty:
-                if not self.process.is_alive():break
-                continue
-            if message.get('kind')=='ready':
-                self.model_sha256=message.get('model_sha256')
-                self.startup_timing_ms={**message.get('startup_timing_ms',{}),'spawn_to_ready_ms':(time.perf_counter()-startup_started)*1000}
+        if not defer_startup:
+            try:
+                self.wait_ready()
+            except BaseException:
+                self.close()
+                raise
+
+    def wait_ready(self, stop_event=None):
+        if self.startup_timing_ms or self.disabled_reason:
+            return
+        deadline = self._startup_started + self.config['startup_timeout_seconds']
+        while True:
+            if stop_event is not None and stop_event.is_set():
                 return
-            if message.get('kind')=='error':self._disable(message['error']);return
+            remaining = deadline - time.monotonic()
+            # Consume an already queued result even when the caller was busy
+            # loading the other models through the startup deadline.
+            try:message=self.outgoing.get(timeout=min(.05, max(0, remaining)))
+            except queue.Empty:
+                if remaining <= 0 or not self.process.is_alive():break
+                continue
+            if self._accept_startup_message(message):
+                return
         self._disable('Racket pose worker failed to become ready')
+
+    def ready_now(self):
+        if self.startup_timing_ms or self.disabled_reason:
+            return True
+        try:
+            message = self.outgoing.get_nowait()
+        except queue.Empty:
+            return False
+        return self._accept_startup_message(message)
+
+    def _accept_startup_message(self, message):
+        if message.get('kind') == 'ready':
+            self.model_sha256 = message.get('model_sha256')
+            self.startup_timing_ms = {
+                **message.get('startup_timing_ms', {}),
+                'spawn_to_ready_ms': (time.monotonic() - self._startup_started) * 1000,
+            }
+            self.last_progress = time.monotonic()
+            return True
+        if message.get('kind') == 'error':
+            self._disable(message['error'])
+            return True
+        return False
 
     def _disable(self,reason):
         self.disabled_reason=reason
@@ -210,7 +250,7 @@ class RacketPoseRuntime:
                 except queue.Full:time.sleep(.01)
         self.process.join(timeout=.5)
         if self.process.is_alive():self.process.terminate();self.process.join(timeout=1)
-        if self.journal_path:
+        if self.journal_path and (self.submitted or os.environ.get('TENNIS_PREPARE_START') != '1'):
             summary={'config':self.config,'model_sha256':self.model_sha256,'metrics':self.metrics,
                      'disabled_reason':self.disabled_reason,'processing_mode':self.processing_mode,'startup_timing_ms':self.startup_timing_ms}
             Path(self.journal_path).with_suffix('.summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))

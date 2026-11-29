@@ -23,15 +23,15 @@ def _display_worker(incoming, ready, close_event, stop_event, errors, options):
         if options.get('journal_path'):
             path=Path(options['journal_path']);path.parent.mkdir(parents=True, exist_ok=True)
             journal=path.open('w', encoding='utf-8')
-        # Realize Cocoa before Reader starts; the first source frame is evidence.
-        if display.show(np.zeros(options['frame_shape'], dtype=np.uint8)):
+        visible = options['fullscreen']
+        if visible and display.show(np.zeros(options['frame_shape'], dtype=np.uint8)):
             stop_event.set()
         ready.set()
         while not close_event.is_set() and not stop_event.is_set():
             try:
                 task = incoming.get(timeout=.04)
             except queue.Empty:
-                if cv2.waitKey(1) & 0xff in (27, ord('q'), ord('Q')):
+                if visible and cv2.waitKey(1) & 0xff in (27, ord('q'), ord('Q')):
                     stop_event.set()
                 continue
             if task is None:
@@ -39,6 +39,7 @@ def _display_worker(incoming, ready, close_event, stop_event, errors, options):
             fid, frame, submitted_ns = task
             began_ns=time.time_ns()
             if display.show(frame):stop_event.set()
+            visible = True
             completed_ns=time.time_ns()
             if journal:
                 journal.write(json.dumps({'frame_id':fid,'submitted_at_unix_ns':submitted_ns,
@@ -58,7 +59,7 @@ class QueuedVideoDisplay:
     """One pending image with backpressure; report ESC and worker failure upstream."""
     def __init__(self, frame_shape, stop_event, *, origin=(0,0), fullscreen=False,
                  window_name='Tennis AI Analyzer', journal_path=None,
-                 startup_timeout=10.0, preserve_frames=True, _worker_target=None):
+                 startup_timeout=10.0, preserve_frames=True, defer_startup=False, _worker_target=None):
         self.preserve_frames=bool(preserve_frames)
         self.shape=tuple(frame_shape)
         self.stop_event=stop_event
@@ -77,14 +78,22 @@ class QueuedVideoDisplay:
         self.process=context.Process(target=_worker_target or _display_worker,
             args=(self.incoming,self.ready,self.close_event,self.stop_event,self.errors,options),
             name='tennis-preview', daemon=True)
+        self._startup_deadline = time.monotonic() + startup_timeout
         self.process.start()
-        if not self.ready.wait(startup_timeout):
+        if not defer_startup:
+            self.wait_ready()
+
+    def wait_ready(self):
+        if self._startup_deadline is None:
+            return
+        if not self.ready.wait(max(0.0, self._startup_deadline - time.monotonic())):
             self.failed=True
             self.close()
             raise RuntimeError('Preview worker startup timed out')
         try:self._check()
         except BaseException:
             self.close();raise
+        self._startup_deadline = None
 
     def _check(self):
         try:error=self.errors.get_nowait()
@@ -98,6 +107,7 @@ class QueuedVideoDisplay:
 
     def show(self, frame, frame_id=None):
         if self.closed:raise RuntimeError('Preview already closed')
+        self.wait_ready()
         self._check()
         if self.stop_event.is_set():return True
         if frame.shape!=self.shape or frame.dtype!=np.uint8:

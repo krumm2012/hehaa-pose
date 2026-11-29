@@ -44,14 +44,14 @@ class ProcessedVideoDisplay:
         # the realized window. Draw and pump events before moving; otherwise
         # macOS binds the window to the main Retina display.
         self.cv2.imshow(self.window_name, first_frame)
-        self.cv2.waitKey(100)
+        self.cv2.waitKey(100 if self.fullscreen else 1)
         self.cv2.moveWindow(
             self.window_name,
             self.origin[0],
             self.origin[1],
         )
-        self.cv2.waitKey(100)
         if self.fullscreen:
+            self.cv2.waitKey(100)
             self.cv2.setWindowProperty(
                 self.window_name,
                 self.cv2.WND_PROP_FULLSCREEN,

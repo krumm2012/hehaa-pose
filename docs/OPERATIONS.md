@@ -20,6 +20,18 @@ venv_yolo26/bin/python local_control_panel.py --help
 
 ## 2. 推荐：控制面板
 
+Apple Silicon 上，控制面板启动时会加载并预热常驻检测和人体姿态模型，就绪后提供 HTTP 服务。面板启动时间包含模型加载。随后可在 Standard 或 Lite 中选择本地视频并直接开始。会话结束后模型仍可复用，关闭面板时释放。
+
+安装本机编译缓存可以缩短面板启动。首次部署或更新 macOS、模型、Core ML 桥接源码后，可在项目根目录运行以下命令。命令使用 Xcode 的 `xcrun` 编译现有模型，并用合成输入完成一次设备专用化。
+
+```bash
+./venv_yolo26/bin/python -m coreml_rgb_runtime
+```
+
+编译产物保存在 `~/Library/Caches/TennisAnalyzer/CoreML`。分析日志中的「使用常驻模型」表示本次会话复用了面板模型。缺少编译缓存时，模型进程可通过 Core ML Tools 加载原模型。模型文件更新或常驻模型不可用时，会话使用本地加载流程。
+
+本地离线双视角分析关闭录像时，如果 Standard 的七点影子模型仍在加载，窗口先显示球、球拍和人体主链路的首帧结果。该帧的七点诊断按同一源帧编号补齐后写入记录，后续帧照常显示诊断叠画。
+
 ```bash
 cd /Users/krum5539/Documents/tennis_analyzer
 venv_yolo26/bin/python local_control_panel.py --port 8766 --open

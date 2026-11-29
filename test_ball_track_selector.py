@@ -110,10 +110,7 @@ class BallTrackSelectorTests(unittest.TestCase):
         )
         detector.detection_times = deque(maxlen=100)
         detector.config = config
-        detector.ball_history = deque(maxlen=10)
         detector.racket_history = deque(maxlen=10)
-        detector.static_threshold = 6
-        detector.static_ball_filter = StaticBallFilter(config)
         detector.ball_track_selector = BallTrackSelector(config)
         detector.last_ball_diagnostics = {}
 
@@ -136,34 +133,26 @@ class BallTrackSelectorTests(unittest.TestCase):
                 }.issubset(diagnostics)
             )
 
-    def test_reacquires_only_after_the_eight_frame_window_expires(self) -> None:
-        """Keep trajectory support for eight misses, then reacquire."""
-        retained = BallTrackSelector({"active_ball_reacquisition_frames": 8})
-        retained.select([{"position": [100.0, 300.0], "confidence": 0.90}])
-        for _ in range(8):
-            retained.select([])
-        within_window = retained.select(
-            [
-                {"position": [110.0, 300.0], "confidence": 0.30},
-                {"position": [650.0, 300.0], "confidence": 0.50},
-            ]
-        )
-
-        expired = BallTrackSelector({"active_ball_reacquisition_frames": 8})
-        expired.select([{"position": [100.0, 300.0], "confidence": 0.90}])
-        for _ in range(9):
-            expired.select([])
-        after_window = expired.select(
-            [
-                {"position": [110.0, 300.0], "confidence": 0.30},
-                {"position": [650.0, 300.0], "confidence": 0.50},
-            ]
-        )
-
-        self.assertEqual(within_window.active_ball["position"], [110.0, 300.0])
-        self.assertTrue(within_window.diagnostics["continuity_enabled"])
-        self.assertEqual(after_window.active_ball["position"], [650.0, 300.0])
-        self.assertFalse(after_window.diagnostics["continuity_enabled"])
+    def test_reacquires_only_when_the_configured_miss_window_expires(self) -> None:
+        for window in (0, 1, 3, 8, 13):
+            for misses in sorted({max(0, window - 1), window, window + 1, window + 4}):
+                with self.subTest(window=window, misses=misses):
+                    selector = BallTrackSelector({"active_ball_reacquisition_frames": window})
+                    selector.select([{"position": [100.0, 300.0], "confidence": 0.90}])
+                    for _ in range(misses):
+                        selector.select([])
+                    result = selector.select(
+                        [
+                            {"position": [110.0, 300.0], "confidence": 0.30},
+                            {"position": [650.0, 300.0], "confidence": 0.50},
+                        ]
+                    )
+                    within_window = misses <= window
+                    self.assertEqual(result.diagnostics["continuity_enabled"], within_window)
+                    self.assertEqual(
+                        result.active_ball["position"],
+                        [110.0 if within_window else 650.0, 300.0],
+                    )
 
     def test_trajectory_support_bypasses_a_static_hard_mask(self) -> None:
         """Never hard-mask a candidate with Trajectory Support."""

@@ -237,7 +237,7 @@
       if (event.target?.id === 'auto-calibrate-llm') return;
       const card = event.target?.closest('[data-annotation-card]');
       if (card || annotationWorkspace.contains(event.target)) {
-        if (card) card.dataset.annotationOrigin = 'human';
+        if (card?.dataset) card.dataset.annotationOrigin = 'human';
         importedReviewPayload = null;
         evaluateImportedReview.disabled = true;
         saveAnnotations();

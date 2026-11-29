@@ -33,6 +33,21 @@ class FakeCv2:
 
 
 class ProcessedVideoDisplayTests(unittest.TestCase):
+    def test_windowed_start_pumps_the_first_frame_without_fullscreen_waits(self):
+        for origin in ((0, 0), (1512, 40), (-800, 0)):
+            for key in (0, 27, ord("q")):
+                with self.subTest(origin=origin, key=key):
+                    cv2 = FakeCv2(key)
+                    display = ProcessedVideoDisplay(cv2, origin=origin, fullscreen=False, window_name="preview")
+                    self.assertEqual(display.show("first analyzed frame"), key != 0)
+                    self.assertEqual(cv2.calls, [
+                        ("namedWindow", "preview", cv2.WINDOW_NORMAL),
+                        ("imshow", "preview", "first analyzed frame"),
+                        ("waitKey", 1),
+                        ("moveWindow", "preview", *origin),
+                        ("waitKey", 1),
+                    ])
+
     def test_opens_fullscreen_at_requested_origin_and_reuses_window(self):
         cv2 = FakeCv2()
         display = ProcessedVideoDisplay(cv2, origin=(1512, 0))
