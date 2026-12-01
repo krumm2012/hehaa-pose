@@ -9,6 +9,8 @@ description: >-
 
 # Batch Swing Event JSON Exporter (`batch-swing-json`)
 
+[命令行指南](../../../docs/BATCH_SWING_JSON_CLI.md)
+
 Runs `main_pipe.py` in offline headless ANE-accelerated mode (`--algo2-dual-view --processing-mode offline --headless --racket-pose-mode legacy --pose-model yolo26n-pose.mlpackage --analyze-swings`) across all videos in a target directory and places `<video_stem>_swing_events.json` alongside each source video.
 
 ## Procedure
