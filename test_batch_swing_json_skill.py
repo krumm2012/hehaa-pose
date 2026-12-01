@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import importlib.util
 import json
 import subprocess
@@ -9,6 +10,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
+
+from ball_observation_contract import selected_ball_observation
 
 SKILL_DIR = Path(__file__).resolve().parent / ".agents" / "skills" / "batch-swing-json"
 SKILL_MD = SKILL_DIR / "SKILL.md"
@@ -24,6 +29,43 @@ def _load_skill_module():
 
 
 batch_mod = _load_skill_module()
+
+
+def _contact_runs():
+    positions = {0: 150, 1: 115, 4: 65, 5: 120, 6: 170}
+    features = []
+    for fid in range(9):
+        row = {
+            "frame_id": fid,
+            "source_time": {
+                "schema_version": "tennis.source-time.v1", "source_kind": "video_file",
+                "source_frame_id": fid, "timestamp_seconds": fid * .04,
+                "basis": "media_pts", "quality": "reported",
+            },
+            "racket_center_source": "detected",
+            "racket_center": [0, 100],
+        }
+        if fid in positions:
+            row["ball_observation"] = selected_ball_observation({
+                "position": [positions[fid], 100], "observed": True, "source_frame_id": fid,
+                "source": "model_detection", "model_confidence": .60,
+            }, fid)
+        features.append(row)
+    event = {"event_id": 1, "start_frame": 0, "end_frame": 8, "peak_frame": 5,
+             "contact_status": "unknown", "contact_frame": 7, "stroke_type": "Forehand"}
+    trial_event = dict(event, contact_frame=4, contact_status="candidate")
+    insufficient = dict(event, event_id=2)
+    primary = dict(event, event_id=3, contact_status="candidate")
+    return (
+        {"events": [event, insufficient, primary], "features": features, "summary": {"swing_event_count": 3}},
+        {"events": [trial_event, insufficient, primary], "features": deepcopy(features)},
+    )
+
+
+def _write_run(cmd, analysis):
+    output = Path(cmd[cmd.index("--swing-output-json") + 1])
+    output.write_text(json.dumps(analysis), encoding="utf-8")
+    return subprocess.CompletedProcess(cmd, 0)
 
 
 class TestBatchSwingJsonSkill(unittest.TestCase):
@@ -146,6 +188,77 @@ class TestBatchSwingJsonSkill(unittest.TestCase):
             self.assertIn("boom", res_fail.error)
             self.assertFalse((root / "bad_swing_events.json").exists())
 
+    def test_recheck_supplements_only_a_supported_candidate_and_keeps_original_frames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / "clip.mp4"
+            config = root / "primary.yaml"
+            settings = {"unified_detection": {"ball_confidence_threshold": .620, "racket_confidence_threshold": .524}}
+            config.write_text(yaml.safe_dump(settings), encoding="utf-8")
+            baseline, trial = _contact_runs()
+            commands = []
+
+            def runner(cmd, **kwargs):
+                commands.append(cmd)
+                used_config = Path(cmd[cmd.index("--config") + 1])
+                used_settings = yaml.safe_load(used_config.read_text())
+                expected = deepcopy(settings)
+                if len(commands) == 2:
+                    expected["unified_detection"]["ball_confidence_threshold"] = .550
+                self.assertEqual(used_settings, expected)
+                return _write_run(cmd, baseline if len(commands) == 1 else trial)
+
+            result = batch_mod.process_video(video, config_path=str(config), runner=runner)
+            self.assertEqual(result.status, "ok", result.error)
+            self.assertEqual(len(commands), 2)
+            self.assertEqual(yaml.safe_load(config.read_text()), settings)
+            output = json.loads(result.target_json.read_text())
+            self.assertEqual(output["summary"]["swing_event_count"], 3)
+            summary = output["summary"]["contact_recheck"]
+            self.assertEqual(summary["counts"], {"candidate": 2, "insufficient": 1})
+            self.assertEqual(summary["supplemented_candidates"], 1)
+            results = [event.pop("contact_recheck") for event in output["events"]]
+            self.assertEqual(output["events"], baseline["events"])
+            self.assertEqual(results[0]["suggested_frame"], 4)
+            self.assertEqual(results[0]["ball_sample_frame_ids"], [0, 1, 4, 5, 6])
+            self.assertEqual(results[1]["status"], "insufficient")
+            self.assertEqual(results[2]["reason"], "primary_contact")
+
+    def test_isolated_near_ball_does_not_become_a_candidate(self):
+        baseline, trial = _contact_runs()
+        for frame in trial["features"]:
+            if frame["frame_id"] != 4:
+                frame.pop("ball_observation", None)
+        batch_mod.annotate_contact_recheck(baseline, batch_mod.pending_anchors(baseline), trial)
+        self.assertEqual(baseline["summary"]["contact_recheck"]["counts"], {"candidate": 1, "insufficient": 2})
+        self.assertEqual(baseline["events"][0]["contact_recheck"], {
+            "status": "insufficient", "reason": "insufficient_trajectory",
+        })
+
+    def test_failed_or_time_mismatched_recheck_preserves_existing_export(self):
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                video = root / "clip.mp4"
+                config = root / "primary.yaml"
+                config.write_text("unified_detection: {ball_confidence_threshold: 0.620}\n", encoding="utf-8")
+                destination = root / "clip_swing_events.json"
+                previous = b'{"events":[{"event_id":99}]}'
+                destination.write_bytes(previous)
+                baseline, trial = _contact_runs()
+                trial["features"][4]["source_time"]["timestamp_seconds"] += .001
+
+                def runner(cmd, **kwargs):
+                    if cmd[cmd.index("--config") + 1] == str(config):
+                        return _write_run(cmd, baseline)
+                    if mismatch:
+                        return _write_run(cmd, trial)
+                    return subprocess.CompletedProcess(cmd, 9, stdout="recheck failed")
+
+                result = batch_mod.process_video(video, config_path=str(config), force=True, runner=runner)
+                self.assertEqual(result.status, "failed")
+                self.assertIn("do not match" if mismatch else "recheck failed", result.error)
+                self.assertEqual(destination.read_bytes(), previous)
 
 if __name__ == "__main__":
     unittest.main()

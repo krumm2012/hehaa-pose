@@ -26,6 +26,8 @@ Runs `main_pipe.py` in offline headless ANE-accelerated mode (`--algo2-dual-view
    - Videos run one at a time. See `--det-workers` below for the number of detector processes used within each video.
 3. **Verify outputs**:
    - Confirm `<video_stem>_swing_events.json` exists in each video's directory, parses cleanly, and contains `events` (e.g., `jq '.events | length'`).
+   - Read `summary.contact_recheck.counts` for the final contact candidate and insufficient-evidence counts. A low-threshold recheck runs once per video that has an uncertain contact with a source-media timestamp and a primary ball threshold above `0.550`. The recheck uses the same inference settings with a temporary `0.550` ball threshold. It needs measured ball samples approaching and leaving the detected racket near the original anchor.
+   - An event with insufficient contact evidence remains in `events`. Count contact candidates using `events[].contact_recheck.status`. When the recheck supports a candidate, it adds `suggested_frame`, `suggested_timestamp_seconds`, and the supporting source frame IDs under `contact_recheck`. The original `contact_frame` and metrics are preserved. A failed analysis or recheck leaves any previous export in place.
    - No `.mp4`, `.jpg`, `.html`, `.csv`, or `_diagnostics.json` sidecars are written into the target video directory (intermediate files are staged in a temporary directory and removed).
 
 ## Common Options
