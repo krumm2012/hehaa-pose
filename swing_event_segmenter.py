@@ -49,7 +49,7 @@ def _smooth(values: List[float], window: int = 3, times=None) -> List[float]:
     return out
 
 
-def _motion_energy(feature: Dict) -> float:
+def _kinematic_energy(feature: Dict) -> float:
     signal = feature.get('candidate_motion')
     if isinstance(signal, dict):
         wrist = float(signal.get('wrist_rate') or 0.)
@@ -59,13 +59,18 @@ def _motion_energy(feature: Dict) -> float:
         wrist = float(feature.get("wrist_speed") or 0.0)
         racket = float(feature.get("racket_speed") or 0.0)
         accel = max(0.0, float(feature.get("wrist_accel") or 0.0))
+    return max(wrist, racket * 0.75, accel * 0.6)
+
+
+def _motion_energy(feature: Dict) -> float:
     contact = float(feature.get("contact_score") or 0.0) * 10.0
-    return max(wrist, racket * 0.75, accel * 0.6, contact)
+    return max(_kinematic_energy(feature), contact)
 
 
-def _smoothed_motion_energy(features, timing):
+def _smoothed_motion_energy(features, timing, *, include_contact=True):
     times = [row['timestamp'] for row in features] if timing['source_time_qualified'] else None
-    return _smooth([_motion_energy(row) for row in features], window=3, times=times)
+    energy = _motion_energy if include_contact else _kinematic_energy
+    return _smooth([energy(row) for row in features], window=3, times=times)
 
 
 def motion_energy_by_frame(features):
@@ -815,6 +820,7 @@ def _classify_impact_event(
 def _segment_by_peaks(
     features: List[Dict],
     energy: List[float],
+    active_motion: List[bool],
     min_peak_energy: float,
     active_energy: float,
     min_event_frames: int,
@@ -883,7 +889,7 @@ def _segment_by_peaks(
         if (end_idx - start_idx + 1) < min_event_frames:
             continue
         peak_energy = max(energy[start_idx : end_idx + 1])
-        if peak_energy < min_peak_energy:
+        if peak_energy < min_peak_energy or not any(active_motion[start_idx : end_idx + 1]):
             continue
         if min_wrist_sweep > 0.0 or min_arm_extension_range > 0.0:
             sweep, arm_range = _evaluate_swing_kinematic_bounds(
@@ -1005,11 +1011,17 @@ def segment_swing_events(
     source_timed = timing['source_time_qualified']
     times = [f['timestamp'] for f in features]
     energy = _smoothed_motion_energy(features, timing)
+    # Require independent wrist or racket motion within each candidate range.
+    active_motion = [
+        value >= active_energy
+        for value in _smoothed_motion_energy(features, timing, include_contact=False)
+    ]
     fps = _estimate_fps(features)
     if fps:
         peak_result = _segment_by_peaks(
             features,
             energy,
+            active_motion,
             min_peak_energy,
             active_energy,
             min_event_frames,
@@ -1064,7 +1076,11 @@ def segment_swing_events(
     for start_idx, end_idx in merged:
         segment_energy = energy[start_idx : end_idx + 1]
         peak_energy = max(segment_energy) if segment_energy else 0.0
-        if (end_idx - start_idx + 1) < min_event_frames or peak_energy < min_peak_energy:
+        if (
+            (end_idx - start_idx + 1) < min_event_frames
+            or peak_energy < min_peak_energy
+            or not any(active_motion[start_idx : end_idx + 1])
+        ):
             continue
         if min_wrist_sweep > 0.0 or min_arm_extension_range > 0.0:
             sweep, arm_range = _evaluate_swing_kinematic_bounds(
