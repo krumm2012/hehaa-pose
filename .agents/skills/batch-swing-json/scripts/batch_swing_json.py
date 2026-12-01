@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,12 +14,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
 
+import yaml
+
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
 REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_PYTHON = REPO_ROOT / "venv_yolo26" / "bin" / "python"
 DEFAULT_CONFIG = "configs/yolo26_tennis_config.yaml"
 DEFAULT_POSE_MODEL = "yolo26n-pose.mlpackage"
 DEFAULT_RACKET_POSE_MODE = "legacy"
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from batch_contact_recheck import RECHECK_THRESHOLD, annotate_contact_recheck, pending_anchors
 
 
 @dataclass
@@ -63,8 +68,7 @@ def discover_videos(target: Path, recursive: bool = True) -> List[Path]:
     return sorted(videos)
 
 
-def read_swing_events_count(path: Path) -> Optional[int]:
-    """Return event count if `path` is a valid non-empty swing events JSON dict, else None."""
+def read_swing_analysis(path: Path) -> Optional[dict]:
     try:
         if not path.is_file() or path.stat().st_size == 0:
             return None
@@ -77,7 +81,12 @@ def read_swing_events_count(path: Path) -> Optional[int]:
     events = data.get("events")
     if not isinstance(events, list):
         return None
-    return len(events)
+    return data if all(isinstance(event, dict) for event in events) else None
+
+
+def read_swing_events_count(path: Path) -> Optional[int]:
+    analysis = read_swing_analysis(path)
+    return len(analysis["events"]) if analysis is not None else None
 
 
 def is_valid_swing_json(path: Path) -> bool:
@@ -144,6 +153,30 @@ def build_main_pipe_command(
     return cmd
 
 
+def _run_analysis(command, runner, run_kwargs, stage):
+    proc = runner(command, **run_kwargs)
+    if proc.returncode:
+        tail = "\n".join(str(proc.stdout or "").splitlines()[-10:])
+        raise ValueError(f"{stage} exited with code {proc.returncode}" + (f": {tail}" if tail else ""))
+    output_path = Path(command[command.index("--swing-output-json") + 1])
+    analysis = read_swing_analysis(output_path)
+    if analysis is None:
+        raise ValueError(f"{stage} produced invalid or missing swing JSON")
+    return analysis
+
+
+def _write_recheck_config(config_path, repo_root, destination):
+    with (repo_root / config_path).open(encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+    detector = config.get("unified_detection") or {}
+    threshold = detector.get("ball_confidence_threshold")
+    if type(threshold) not in (int, float) or not RECHECK_THRESHOLD < threshold <= 1:
+        return False
+    detector["ball_confidence_threshold"] = RECHECK_THRESHOLD
+    destination.write_text(yaml.safe_dump(config, allow_unicode=True), encoding="utf-8")
+    return True
+
+
 def process_video(
     video: Path,
     *,
@@ -161,7 +194,7 @@ def process_video(
     quiet: bool = False,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
 ) -> VideoProcessResult:
-    """Analyze a single video in a temp dir and atomically copy `<stem>_swing_events.json`."""
+    """Analyze recheck candidates and atomically publish `<stem>_swing_events.json`."""
     target_json = video.parent / f"{video.stem}_swing_events.json"
     existing_count = read_swing_events_count(target_json)
     if not force and existing_count is not None:
@@ -182,7 +215,6 @@ def process_video(
     started = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="tennis_swing_") as tmp_str:
         tmp_dir = Path(tmp_str)
-        tmp_swing_json = tmp_dir / f"{video.stem}_swing_events.json"
         cmd = build_main_pipe_command(
             video,
             tmp_dir,
@@ -204,54 +236,41 @@ def process_video(
             run_kwargs["stdout"] = subprocess.PIPE
             run_kwargs["stderr"] = subprocess.STDOUT
             run_kwargs["text"] = True
-        proc = exec_fn(cmd, **run_kwargs)
-        elapsed_s = time.perf_counter() - started
-        if proc.returncode != 0:
-            err_msg = f"main_pipe exited with code {proc.returncode}"
-            if quiet and getattr(proc, "stdout", None):
-                tail = "\n".join(str(proc.stdout).splitlines()[-10:])
-                err_msg = f"{err_msg}: {tail}"
-            return VideoProcessResult(
-                video=video,
-                target_json=target_json,
-                status="failed",
-                elapsed_s=elapsed_s,
-                error=err_msg,
-            )
-
-        events_count = read_swing_events_count(tmp_swing_json)
-        if events_count is None:
-            return VideoProcessResult(
-                video=video,
-                target_json=target_json,
-                status="failed",
-                elapsed_s=elapsed_s,
-                error=f"Invalid or missing swing JSON produced at {tmp_swing_json}",
-            )
-
-        staged_tmp = video.parent / f".{video.stem}_swing_events.json.tmp.{os.getpid()}"
+        staged_tmp = None
         try:
-            shutil.copyfile(tmp_swing_json, staged_tmp)
+            analysis = _run_analysis(cmd, exec_fn, run_kwargs, "main_pipe")
+            pending = pending_anchors(analysis)
+            trial = None
+            trial_config = tmp_dir / "contact-recheck.yaml"
+            if pending and _write_recheck_config(config_path, repo_root, trial_config):
+                recheck_cmd = list(cmd)
+                recheck_cmd[cmd.index("--config") + 1] = str(trial_config)
+                recheck_cmd[cmd.index("--output") + 1] = str(tmp_dir / "recheck.mp4")
+                recheck_cmd[cmd.index("--swing-output-json") + 1] = str(tmp_dir / "recheck-events.json")
+                trial = _run_analysis(recheck_cmd, exec_fn, run_kwargs, "contact recheck")
+            annotate_contact_recheck(analysis, pending, trial)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=video.parent,
+                                             prefix=f".{target_json.name}.", suffix=".tmp", delete=False) as file:
+                staged_tmp = Path(file.name)
+                json.dump(analysis, file, ensure_ascii=False, separators=(",", ":"))
             os.replace(staged_tmp, target_json)
-        except Exception as exc:
-            try:
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
+            if staged_tmp is not None:
                 staged_tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             return VideoProcessResult(
                 video=video,
                 target_json=target_json,
                 status="failed",
-                elapsed_s=elapsed_s,
-                error=f"Failed writing {target_json}: {exc}",
+                elapsed_s=time.perf_counter() - started,
+                error=str(exc),
             )
 
     return VideoProcessResult(
         video=video,
         target_json=target_json,
         status="ok",
-        events_count=events_count,
-        elapsed_s=elapsed_s,
+        events_count=len(analysis["events"]),
+        elapsed_s=time.perf_counter() - started,
     )
 
 
