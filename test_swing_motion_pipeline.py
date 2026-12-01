@@ -119,6 +119,21 @@ class SwingEventSegmentationTests(unittest.TestCase):
 
         self.assertEqual(selected, [10, 60])
 
+    def test_peak_segmentation_requires_motion_in_each_candidate(self):
+        features = [
+            dict(
+                self._feature(frame, 15.0 if 22 <= frame < 32 else 1.0),
+                timestamp=frame / 25.0,
+                contact_score=1.0 if 90 <= frame < 105 else 0.0,
+            )
+            for frame in range(130)
+        ]
+
+        result = segment_swing_events(features)
+
+        self.assertEqual([event["peak_frame"] for event in result["events"]], [23])
+        self.assertIsNone(result["frame_trace"][92]["event_id"])
+
     def test_peak_segmentation_refines_start_to_preparation_onset(self):
         features = []
         for frame in range(100):
@@ -397,6 +412,46 @@ class SwingEventClassifierTests(unittest.TestCase):
 
 
 class SwingEventAnalyzerTests(unittest.TestCase):
+    def test_short_recording_requires_wrist_or_racket_motion_to_publish_swing(self):
+        stationary = [0] * 24
+        rolling = list(range(96, -96, -8))
+        swing = [0, 0, 0, 10, 25, 45, 65, 80, 90, 95] + [95] * 14
+        incoming = [320] * 4 + list(range(320, 79, -30)) + list(range(30, -355, -35))
+        cases = (
+            ("stationary ball", stationary, stationary, []),
+            ("rolling ball", stationary, rolling, []),
+            ("rolling ball with detection jitter", [0, 1] * 12, rolling, []),
+            ("short swing", swing, incoming, [11]),
+        )
+        for case, racket_positions, ball_positions, expected_contact_frames in cases:
+            with self.subTest(case=case):
+                frames = [
+                    {
+                        "frame_id": i,
+                        "timestamp": i / 25.0,
+                        "source_time": {
+                            "schema_version": "tennis.source-time.v1",
+                            "source_kind": "video_file",
+                            "source_frame_id": i,
+                            "timestamp_seconds": i / 25.0,
+                            "basis": "media_pts",
+                            "quality": "reported",
+                        },
+                        "swing_type": "Forehand",
+                        "ball": [ball_x, 100],
+                        "rackets": [{"box": [x - 8, 90, x + 8, 110], "confidence": 0.9}],
+                        "pose": {"right_wrist": [x, 100], "left_wrist": [-80, 100]},
+                    }
+                    for i, (x, ball_x) in enumerate(zip(racket_positions, ball_positions))
+                ]
+
+                analysis = analyze_frame_records(frames)
+
+                self.assertEqual(
+                    [event["contact_frame"] for event in analysis["events"]],
+                    expected_contact_frames,
+                )
+
     def test_analyzes_frames_with_auditable_outputs(self):
         frames = []
         for idx, x in enumerate([10, 20, 35, 50, 65, 80, 88, 92]):
