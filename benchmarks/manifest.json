@@ -1,0 +1,143 @@
+{
+  "schema": "tennis.benchmark-manifest.v1",
+  "created_at": "2026-12-09T08:49:52+00:00",
+  "git_head": "4b3a141dc7f97f512e675633df2af6cabffad6b4",
+  "configs_dirty_vs_head": true,
+  "config_sha256": {
+    "configs/yolo26_tennis_config.yaml": "33ea855b840660134373bfebe970bd1f0a3deec9796f92025b64acd354b08da0",
+    "configs/dual_view_config.yaml": "efd9e510a4d20714e669f4876bcc305d879d407b2c2f79b0a58d78584983094b",
+    "configs/roi_config.yaml": "adc235de740ed992d71266cdd3c3be88c402983685b3170de479ca5db52eb9a4"
+  },
+  "videos": [
+    {
+      "id": "court01-main_04.39",
+      "path": "/Users/krum5539/Desktop/学员12月/04.39.mp4",
+      "stream_id": "court01-main",
+      "sha256": "f93c2c29c9a4652668b6a55bfe8aa445d301079d8aa817a563cef0e5ed00c8cd",
+      "size_bytes": 7518847,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.1,
+      "nb_frames": 250,
+      "duration_seconds": 9.96,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_05.09",
+      "path": "/Users/krum5539/Desktop/学员12月/05.09.mp4",
+      "stream_id": "court01-main",
+      "sha256": "6c1b6b5a6efaeb85d9dbfa39eae089e6745f853d619fcbc84d7fa75f653ec1db",
+      "size_bytes": 7360857,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.123,
+      "nb_frames": 250,
+      "duration_seconds": 9.951,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_05.39",
+      "path": "/Users/krum5539/Desktop/学员12月/05.39.mp4",
+      "stream_id": "court01-main",
+      "sha256": "c78ac9e5ef2c1844ad52ac500ea1beb8547f4415aaffa04fd2dae4287fe87b24",
+      "size_bytes": 7402743,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.022,
+      "nb_frames": 250,
+      "duration_seconds": 9.991,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_06.09",
+      "path": "/Users/krum5539/Desktop/学员12月/06.09.mp4",
+      "stream_id": "court01-main",
+      "sha256": "6e7b6649cb41851464d0d4fa19d1f72cc0c60b229a844d8a01addf8d24fc2691",
+      "size_bytes": 7606230,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.054,
+      "nb_frames": 250,
+      "duration_seconds": 9.979,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_23.40",
+      "path": "/Users/krum5539/Desktop/学员12月/23.40.mp4",
+      "stream_id": "court01-main",
+      "sha256": "34cbb12b1bf940e962296fa2c03236490d91cf39d93edb296854760966b057f7",
+      "size_bytes": 7413744,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.072,
+      "nb_frames": 250,
+      "duration_seconds": 9.971,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_24.10",
+      "path": "/Users/krum5539/Desktop/学员12月/24.10.mp4",
+      "stream_id": "court01-main",
+      "sha256": "13753765d3998dac82b58f349b022ee4b1383270741e94a75c5b9d2b2f4277a5",
+      "size_bytes": 7448213,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.07,
+      "nb_frames": 250,
+      "duration_seconds": 9.972,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_24.40",
+      "path": "/Users/krum5539/Desktop/学员12月/24.40.mp4",
+      "stream_id": "court01-main",
+      "sha256": "933ad72a09058c774499d9db71c08ec5d3a6e91e7c3fd926b2184bd2e8afb03f",
+      "size_bytes": 7448619,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.058,
+      "nb_frames": 250,
+      "duration_seconds": 9.977,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_25.10",
+      "path": "/Users/krum5539/Desktop/学员12月/25.10.mp4",
+      "stream_id": "court01-main",
+      "sha256": "54c4c18036120d8428f57700e0524b628b9fb2e3f89d962d227696d76ab97202",
+      "size_bytes": 7433397,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.168,
+      "nb_frames": 250,
+      "duration_seconds": 9.933,
+      "expected_events": null
+    },
+    {
+      "id": "court01-main_16.10",
+      "path": "/Users/krum5539/Documents/tennis_analyzer/data/16.10.mp4",
+      "stream_id": "court01-main",
+      "sha256": "0039c8c30a4a328fba805bf035c2ac7d179caa3c85cb7111c7310eb111401ee9",
+      "size_bytes": 7508610,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.139,
+      "nb_frames": 250,
+      "duration_seconds": 9.945,
+      "expected_events": null
+    },
+    {
+      "id": "court02-main_input_video_court02",
+      "path": "/Users/krum5539/Documents/tennis_analyzer/data/input_video_court02.mp4",
+      "stream_id": "court02-main",
+      "sha256": "e68209c06537062818f8d2375ff121611ed7031a4885bd5af035a953b0daa9cf",
+      "size_bytes": 7478349,
+      "width": 2560,
+      "height": 1440,
+      "fps": 25.044,
+      "nb_frames": 250,
+      "duration_seconds": 9.983,
+      "expected_events": null
+    }
+  ]
+}

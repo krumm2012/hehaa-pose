@@ -119,6 +119,11 @@ def test_current_hybrid():
     print("🧪 测试当前混合方案")
     print("=" * 60)
     
+    import sys as _sys
+    from pathlib import Path as _Path
+    _legacy = str(_Path(__file__).resolve().parent / "legacy")
+    if _legacy not in _sys.path:
+        _sys.path.insert(0, _legacy)  # ball_tracker was archived to legacy/
     from ball_tracker import BallTracker
     from racket_detector import RacketDetector
     import yaml

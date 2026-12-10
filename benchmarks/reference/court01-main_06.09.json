@@ -1,0 +1,79 @@
+{
+  "built_from_run": "baseline-20261209",
+  "claim": "agreement_and_drift_only_not_accuracy",
+  "effective_config_sha256": "9035c8329a8adcaed5f147b00185bb68bbd757f937c8bd83acbc0063ab04a075",
+  "events": [
+    {
+      "confidence": 0.9303,
+      "contact_frame": 87,
+      "contact_status": "unknown",
+      "contact_ts": 3.4592187500000007,
+      "end_frame": 118,
+      "event_id": 1,
+      "metrics": {
+        "arm_extension": 128.4503,
+        "balance_drift": 0.2102,
+        "contact_lateral_distance": 2.9272,
+        "hip_shoulder_separation": 7.7516,
+        "peak_energy": 60.6592,
+        "preparation_knee_flexion": 16.8636,
+        "racket_max_speed": 2021.974,
+        "scapular_retraction": 0.7181,
+        "shoulder_turn": 33.67,
+        "shoulder_turn_change": 20.114,
+        "stance": 32.0,
+        "takeback_depth": 2.5,
+        "weight_transfer": 2.9893
+      },
+      "recheck_status": "insufficient",
+      "recheck_suggested_frame": null,
+      "reference_contact_frame": 87,
+      "reference_contact_ts": 3.4592187500000007,
+      "start_frame": 63,
+      "stroke_type": "Forehand",
+      "tier": "frozen_output",
+      "validity": "needs_review"
+    },
+    {
+      "confidence": 1.0,
+      "contact_frame": 191,
+      "contact_status": "unknown",
+      "contact_ts": 7.615234375,
+      "end_frame": 222,
+      "event_id": 2,
+      "metrics": {
+        "arm_extension": 170.2728,
+        "balance_drift": 0.1415,
+        "hip_shoulder_separation": 0.9467,
+        "peak_energy": 224.5477,
+        "preparation_knee_flexion": 10.1948,
+        "racket_head_speed": 7484.922,
+        "racket_max_speed": 7484.922,
+        "scapular_retraction": 1.1089,
+        "shoulder_turn": 36.8,
+        "shoulder_turn_change": 11.7645,
+        "stance": 1.2,
+        "takeback_depth": 1.6097,
+        "weight_transfer": 2.0039
+      },
+      "recheck_status": "insufficient",
+      "recheck_suggested_frame": null,
+      "reference_contact_frame": 191,
+      "reference_contact_ts": 7.615234375,
+      "start_frame": 166,
+      "stroke_type": "Forehand",
+      "tier": "frozen_output",
+      "validity": "needs_review"
+    }
+  ],
+  "fps_avg": 25.054,
+  "schema": "tennis.benchmark-reference.v1",
+  "source_sha256": "6e7b6649cb41851464d0d4fa19d1f72cc0c60b229a844d8a01addf8d24fc2691",
+  "stream_id": "court01-main",
+  "tier_counts": {
+    "frozen_output": 2,
+    "human": 0,
+    "llm_assisted": 0
+  },
+  "video_id": "court01-main_06.09"
+}

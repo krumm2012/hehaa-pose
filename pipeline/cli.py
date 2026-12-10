@@ -10,6 +10,12 @@ def build_argument_parser():
     parser = argparse.ArgumentParser(description='网球分析多进程流水线')
     parser.add_argument('--config', '-c', default='configs/yolo26_tennis_config.yaml',
                         help='配置文件路径')
+    parser.add_argument('--config-overlay', action='append', default=[], metavar='YAML',
+                        help='叠加配置层(可重复,后者覆盖前者),与基础配置深度合并')
+    parser.add_argument('--set', dest='config_set', action='append', default=[], metavar='KEY=VALUE',
+                        help='点号路径覆盖,如 unified_detection.ball_confidence_threshold=0.62(可重复)')
+    parser.add_argument('--effective-config-out', default=None, metavar='JSON',
+                        help='写出 effective_config.json;默认写在 --swing-output-json 同目录')
     parser.add_argument('--input', '-i', default=None, help='输入视频路径，覆盖配置文件')
     parser.add_argument('--output', '-o', default=None, help='输出视频路径，覆盖配置文件')
     parser.add_argument('--inference-schedule', choices=('barrier','interframe'), default=None,
@@ -206,8 +212,41 @@ def build_argument_parser():
     return parser
 
 
+def _prepare_effective_config(args, argv):
+    """Merge overlays/--set into a temp YAML when requested and persist an effective-config record."""
+    from pathlib import Path
+    from pipeline import effective_config as ec
+
+    config_path = args.config
+    overlays = list(args.config_overlay or [])
+    overrides = list(args.config_set or [])
+    record_path = args.effective_config_out
+    if not record_path and args.swing_output_json:
+        record_path = str(Path(args.swing_output_json).expanduser().parent / 'effective_config.json')
+    if not (overlays or overrides or record_path):
+        return config_path
+
+    config = ec.apply_overrides(ec.load_effective(config_path, overlays), overrides)
+    if overlays or overrides:
+        import atexit
+        import shutil
+        import tempfile
+        tmp_dir = tempfile.mkdtemp(prefix='tennis_effective_cfg_')
+        atexit.register(shutil.rmtree, tmp_dir, ignore_errors=True)
+        config_path = str(ec.write_effective_yaml(config, Path(tmp_dir) / Path(args.config).name))
+    if record_path:
+        ec.write_record(
+            record_path,
+            ec.build_record(config, base_path=args.config, overlays=overlays, overrides=overrides,
+                            argv=argv, repo_root=Path(__file__).resolve().parents[1]),
+        )
+    return config_path
+
+
 def main_cli(argv=None, pipeline_cls=None):
+    import sys
     args = build_argument_parser().parse_args(argv)
+    config_path = _prepare_effective_config(args, list(argv) if argv is not None else sys.argv[1:])
 
     # 如果没有指定输入且配置文件里也没有，给个默认值
     if not args.input:
@@ -220,7 +259,7 @@ def main_cli(argv=None, pipeline_cls=None):
     if pipeline_cls is None:
         from main_pipe import MultiprocessPipeline as pipeline_cls
     pipeline_cls(
-        args.config,
+        config_path,
         input_path=args.input,
         output_path=args.output,
         max_frames=args.max_frames,

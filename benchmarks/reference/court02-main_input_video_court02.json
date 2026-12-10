@@ -1,0 +1,16 @@
+{
+  "built_from_run": "baseline-20261209",
+  "claim": "agreement_and_drift_only_not_accuracy",
+  "effective_config_sha256": "9035c8329a8adcaed5f147b00185bb68bbd757f937c8bd83acbc0063ab04a075",
+  "events": [],
+  "fps_avg": 25.044,
+  "schema": "tennis.benchmark-reference.v1",
+  "source_sha256": "e68209c06537062818f8d2375ff121611ed7031a4885bd5af035a953b0daa9cf",
+  "stream_id": "court02-main",
+  "tier_counts": {
+    "frozen_output": 0,
+    "human": 0,
+    "llm_assisted": 0
+  },
+  "video_id": "court02-main_input_video_court02"
+}

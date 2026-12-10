@@ -1,0 +1,22 @@
+{
+  "schema": "tennis.benchmark-gates.v1",
+  "hard": {
+    "contract_violations_max": 0,
+    "all_videos_ok": true,
+    "source_sha256_must_match": true,
+    "event_count_delta_max": 0,
+    "unmatched_events_max": 0,
+    "contact_tolerance_ms": 80,
+    "match_window_s": 0.5
+  },
+  "soft": {
+    "metric_rel_drift": 0.15,
+    "metric_abs_floor": 1.0,
+    "metric_overrides": {
+      "peak_energy": {"rel": 0.25, "abs": 50.0}
+    },
+    "stroke_flip_max": 0,
+    "validity_flip_max": 1
+  },
+  "notes": "hard gates block; soft gates warn and write diff. Contact tolerance is judged on source PTS (ms), not frame index, because source fps is ~25.0-25.2 and not constant."
+}

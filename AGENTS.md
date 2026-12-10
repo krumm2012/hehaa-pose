@@ -53,3 +53,4 @@
 | 关键架构决策记录（时间/缓冲/共享内存） | `docs/adr/` |
 | 挥拍生物力学指标与计算契约 | `docs/METRIC_CALCULATION_CONTRACT.md` |
 | 功能需求快照与验收基线 | `docs/REQUIREMENTS_BASELINE.md` |
+| 参数/算法改动的基准回归（`scripts/bench.sh`） | `docs/BENCHMARK_LOOP.md` |

@@ -52,7 +52,7 @@ unified_detection:
   racket_class_id: 1                           # 两类微调模型 tennis_racket
   coreml_detection_output: "var_1440"          # exp-004 Core ML 端到端输出
   preprocess_mode: "letterbox"                 # 与 Ultralytics 960 训练/验证预处理保持一致
-  ball_confidence_threshold: 0.692             # exp-004 val: P>=0.90 工作点
+  ball_confidence_threshold: 0.620             # Court 01 离线视频回归验证值
   racket_confidence_threshold: 0.524           # exp-004 val: P>=0.90 工作点
   compute_units: "ANE"                         # 锁定在 ANE (Neural Engine)
   racket_temporal_recovery_enabled: true
@@ -129,7 +129,8 @@ pipeline_perf:
 # ==================== 🎾 实时挥拍事件闭环 ====================
 manual_review:
   llm:
-    provider: deepseek                        # deepseek 或 openai，页面勾选后才调用
+    provider: openai                          # deepseek 或 openai，页面勾选后才调用
+    model: gpt-6.1-terra
     timeout_seconds: 12
 
 realtime_swing:

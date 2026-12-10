@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence
@@ -22,10 +24,21 @@ DEFAULT_PYTHON = REPO_ROOT / "venv_yolo26" / "bin" / "python"
 DEFAULT_CONFIG = "configs/yolo26_tennis_config.yaml"
 DEFAULT_POSE_MODEL = "yolo26n-pose.mlpackage"
 DEFAULT_RACKET_POSE_MODE = "legacy"
+VALIDITY_POLICY = "batch_swing_validity_v2"
+INCOMING_BALL_POLICY = {
+    "lookback_seconds": 0.40,
+    "contact_window_seconds": 0.12,
+    "max_sample_interval_seconds": 0.10,
+    "max_step_px": 140,
+    "min_approach_px": 12,
+    "max_racket_distance_px": 180,
+}
 
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from ball_observation_contract import measurement_ball
 from batch_contact_recheck import RECHECK_THRESHOLD, annotate_contact_recheck, pending_anchors
+from image_motion_measurements import source_timestamp
 
 
 @dataclass
@@ -89,13 +102,148 @@ def read_swing_events_count(path: Path) -> Optional[int]:
     return len(analysis["events"]) if analysis is not None else None
 
 
+def incoming_ball_evidence(event: dict, features: dict) -> dict:
+    policy = INCOMING_BALL_POLICY
+    contact_time, basis = source_timestamp(features.get(event["contact_frame"], {}))
+    evidence = {"status": "source_time_unavailable", "accuracy_validated": False, "sample_count": 0}
+    if basis != "media_pts" or contact_time is None:
+        return evidence
+
+    samples = []
+    for frame_id, row in features.items():
+        if not event["start_frame"] <= frame_id <= event["end_frame"]:
+            continue
+        timestamp, basis = source_timestamp(row)
+        if (basis != "media_pts" or timestamp is None
+                or not contact_time - policy["lookback_seconds"] <= timestamp <= contact_time + policy["contact_window_seconds"]):
+            continue
+        position, provenance = measurement_ball(row)
+        if provenance == "fresh_model_observation":
+            samples.append((frame_id, timestamp, position, row))
+
+    evidence["sample_count"] = len(samples)
+    if len(samples) < 3:
+        evidence["status"] = "insufficient_observations"
+        return evidence
+
+    moving = []
+    approaches = []
+    for first, middle, last in zip(samples, samples[1:], samples[2:]):
+        if middle[0] != first[0] + 1 or last[0] != middle[0] + 1 or middle[1] > contact_time:
+            continue
+        if not all(0 < b[1] - a[1] <= policy["max_sample_interval_seconds"] for a, b in ((first, middle), (middle, last))):
+            continue
+        points = [first[2], middle[2], last[2]]
+        if (not all(0 < math.dist(a, b) <= policy["max_step_px"] for a, b in zip(points, points[1:]))
+                or math.dist(points[0], points[-1]) < policy["min_approach_px"]):
+            continue
+        if sum((b - a) * (c - b) for a, b, c in zip(*points)) < 0:
+            continue
+        segment = {
+            "frame_ids": [first[0], middle[0], last[0]],
+            "timestamps_seconds": [first[1], middle[1], last[1]],
+            "ball_positions_px": points,
+        }
+        offset = abs(last[1] - contact_time)
+        moving.append((offset, segment))
+        racket = last[3].get("racket_center")
+        if (offset > policy["contact_window_seconds"] or last[3].get("racket_center_source") != "detected"
+                or not isinstance(racket, (list, tuple)) or len(racket) != 2
+                or not all(type(value) in (float, int) and math.isfinite(value) for value in racket)):
+            continue
+        d0, d1, d2 = (math.dist(point, racket) for point in points)
+        if d0 > d1 > d2 and d0 - d2 >= policy["min_approach_px"] and d2 <= policy["max_racket_distance_px"]:
+            segment = {
+                **segment, "racket_reference_frame": last[0], "racket_reference_px": racket,
+                "approach_distance_px": round(d0 - d2, 2), "end_distance_to_racket_px": round(d2, 2),
+            }
+            approaches.append((offset, d2, segment))
+
+    if approaches:
+        evidence.update(min(approaches, key=lambda item: item[:2])[2], status="supported")
+    elif moving:
+        evidence.update(min(moving, key=lambda item: item[0])[1], status="moving_no_approach")
+    else:
+        evidence["status"] = "motion_unresolved"
+    return evidence
+
+
+def annotate_swing_validity(analysis: dict) -> None:
+    summary = analysis.setdefault("summary", {})
+    minimum_frames = (summary.get("thresholds") or {}).get("min_event_frames")
+    frame_ids = {row["frame"] for row in analysis.get("frame_trace", []) if type(row.get("frame")) is int}
+    first_frame = min(frame_ids, default=None)
+    last_frame = max(frame_ids, default=None)
+    counts = dict.fromkeys(("candidate", "needs_review", "invalid"), 0)
+    features = {row["frame_id"]: row for row in analysis.get("features", []) if type(row.get("frame_id")) is int}
+    features = dict(sorted(features.items()))
+    incoming_counts = Counter()
+
+    for event in analysis["events"]:
+        start, contact, peak, end = (event.get(key) for key in (
+            "start_frame", "contact_frame", "peak_frame", "end_frame",
+        ))
+        timing = event.get("phase_timing") or {}
+        tracked_duration = timing.get("duration_seconds")
+        reported_time = timing.get("status") == "reported_media_time"
+        duration_frames = event.get("duration_frames")
+        invalid = []
+        if event.get("is_shadow_swing") is True:
+            invalid.append("shadow_swing")
+        if (any(type(anchor) is not int or anchor < 0 for anchor in (start, contact, peak, end))
+                or not (start < end and start <= contact <= end and start <= peak <= end)):
+            invalid.append("invalid_event_range")
+        elif frame_ids and not {start, contact, peak, end}.issubset(frame_ids):
+            invalid.append("event_anchor_missing_from_trace")
+        if type(minimum_frames) is int and type(duration_frames) is int and duration_frames < minimum_frames:
+            invalid.append("below_minimum_frames")
+        if reported_time and (
+            type(tracked_duration) not in (int, float)
+            or not math.isfinite(tracked_duration)
+            or tracked_duration <= 0
+        ):
+            invalid.append("invalid_reported_duration")
+        if invalid:
+            event["swing_validity"] = {"status": "invalid", "reasons": invalid}
+            counts["invalid"] += 1
+            continue
+
+        trajectory = incoming_ball_evidence(event, features)
+        event["incoming_ball_evidence"] = trajectory
+        incoming_counts[trajectory["status"]] += 1
+        review = []
+        if event.get("contact_status") not in ("candidate", "confirmed"):
+            review.append("contact_not_supported")
+        if start == first_frame or end == last_frame:
+            review.append("video_boundary")
+        if event.get("stroke_type") in (None, "", "Unknown"):
+            review.append("stroke_type_unknown")
+        if not reported_time:
+            review.append("source_timing_unavailable")
+        if (event.get("quality_flags") or {}).get("review_recommended") is True:
+            review.append("evidence_quality_review")
+        if trajectory["status"] != "supported":
+            review.append("incoming_ball_" + trajectory["status"])
+        status = "needs_review" if review else "candidate"
+        event["swing_validity"] = {"status": status, "reasons": review}
+        counts[status] += 1
+
+    summary["swing_validity"] = {
+        "policy_version": VALIDITY_POLICY, "counts": counts,
+        "incoming_ball_counts": dict(incoming_counts), "incoming_ball_policy": INCOMING_BALL_POLICY,
+    }
+
+
 def is_valid_swing_json(path: Path) -> bool:
     """Return True iff `path` exists, is non-empty, and parses as a valid swing JSON dict."""
     return read_swing_events_count(path) is not None
 
 
 def resolve_python_executable(repo_root: Path = REPO_ROOT) -> Path:
-    """Resolve the repository's `./venv_yolo26/bin/python` interpreter."""
+    """Resolve the interpreter: $TENNIS_PYTHON, else `./venv_yolo26/bin/python` if it runs, else current."""
+    override = os.environ.get("TENNIS_PYTHON")
+    if override and Path(override).exists():
+        return Path(override)
     preferred = repo_root / "venv_yolo26" / "bin" / "python"
     if preferred.exists():
         return preferred
@@ -192,10 +340,11 @@ def process_video(
     shm_slots: Optional[int] = None,
     max_frames: Optional[int] = None,
     quiet: bool = False,
+    output_dir: Optional[Path] = None,
     runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
 ) -> VideoProcessResult:
     """Analyze recheck candidates and atomically publish `<stem>_swing_events.json`."""
-    target_json = video.parent / f"{video.stem}_swing_events.json"
+    target_json = (Path(output_dir) if output_dir else video.parent) / f"{video.stem}_swing_events.json"
     existing_count = read_swing_events_count(target_json)
     if not force and existing_count is not None:
         return VideoProcessResult(
@@ -249,10 +398,12 @@ def process_video(
                 recheck_cmd[cmd.index("--swing-output-json") + 1] = str(tmp_dir / "recheck-events.json")
                 trial = _run_analysis(recheck_cmd, exec_fn, run_kwargs, "contact recheck")
             annotate_contact_recheck(analysis, pending, trial)
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=video.parent,
+            annotate_swing_validity(analysis)
+            target_json.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=target_json.parent,
                                              prefix=f".{target_json.name}.", suffix=".tmp", delete=False) as file:
                 staged_tmp = Path(file.name)
-                json.dump(analysis, file, ensure_ascii=False, separators=(",", ":"))
+                json.dump(analysis, file, ensure_ascii=False, indent=2)
             os.replace(staged_tmp, target_json)
         except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError) as exc:
             if staged_tmp is not None:
@@ -301,6 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--shm-slots", type=int, default=None, help="覆盖共享内存缓冲槽数")
     parser.add_argument("--max-frames", type=int, default=None, help="每个视频最多处理帧数")
     parser.add_argument("--quiet", action="store_true", help="静默子进程日志，仅输出批处理进度与汇总")
+    parser.add_argument("--output-dir", default=None, help="JSON 输出目录；默认写在各视频同目录")
+    parser.add_argument("--python", dest="python_executable", default=None, help="指定解释器；默认 $TENNIS_PYTHON 或 venv_yolo26")
     return parser
 
 
@@ -333,6 +486,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             shm_slots=args.shm_slots,
             max_frames=args.max_frames,
             quiet=args.quiet,
+            output_dir=Path(args.output_dir) if args.output_dir else None,
+            python_executable=Path(args.python_executable) if args.python_executable else None,
         )
         results.append(res)
         if res.status == "ok":
