@@ -251,8 +251,8 @@ def main_cli(argv=None, pipeline_cls=None):
     # 如果没有指定输入且配置文件里也没有，给个默认值
     if not args.input:
         # 尝试从配置加载看有没有
-        with open(args.config, 'r') as f:
-            tmp_cfg = yaml.safe_load(f)
+        with open(config_path, 'r', encoding='utf-8') as f:
+            tmp_cfg = yaml.safe_load(f) or {}
             if 'video_input_path' not in tmp_cfg:
                 args.input = "data/16.10.mp4"
 

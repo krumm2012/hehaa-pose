@@ -57,6 +57,8 @@ def run_benchmark(args) -> dict:
     (run_dir / "events").mkdir(parents=True, exist_ok=True)
 
     config = ec.apply_overrides(ec.load_effective(args.config, args.overlay), args.set)
+    configured_max_frames = (config.get("video_processing") or {}).get("max_frames", 0)
+    max_frames = max(0, int(configured_max_frames if args.max_frames is None else args.max_frames))
     effective_yaml = ec.write_effective_yaml(config, run_dir / "effective_config.yaml")
     record = ec.build_record(config, base_path=args.config, overlays=args.overlay, overrides=args.set,
                              argv=sys.argv[1:], repo_root=ROOT)
@@ -115,7 +117,7 @@ def run_benchmark(args) -> dict:
         "overlays": list(args.overlay), "overrides": list(args.set),
         "git_head": record["git_head"],
         "python": str(python_executable),
-        "max_frames": args.max_frames,
+        "max_frames": max_frames or None,
         "pose_model": args.pose_model,
         "racket_pose_mode": args.racket_pose_mode,
         "results": results,

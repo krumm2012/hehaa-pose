@@ -46,6 +46,24 @@ class EffectiveConfigTests(unittest.TestCase):
 
 
 class CliEffectiveConfigTests(unittest.TestCase):
+    def test_cli_uses_effective_input_when_base_config_omits_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "base.yaml"
+            base.write_text("{}\n", encoding="utf-8")
+            overlay = Path(tmp) / "overlay.yaml"
+            overlay.write_text("video_input_path: overlay.mp4\n", encoding="utf-8")
+            cases = [([], "data/16.10.mp4"),
+                     (["--config-overlay", str(overlay)], "overlay.mp4"),
+                     (["--set", "video_input_path=override.mp4"], "override.mp4"),
+                     (["--config-overlay", str(overlay), "--input", "explicit.mp4"], "explicit.mp4")]
+            for cli_args, expected in cases:
+                with self.subTest(cli_args=cli_args):
+                    pipeline_class = mock.Mock()
+                    main_cli(["--config", str(base), *cli_args], pipeline_cls=pipeline_class)
+                    args, kwargs = pipeline_class.call_args
+                    config = ec.load_yaml(args[0])
+                    self.assertEqual(kwargs["input_path"] or config["video_input_path"], expected)
+
     @mock.patch("main_pipe.MultiprocessPipeline")
     def test_cli_merges_overlay_and_writes_record(self, pipeline_class):
         with tempfile.TemporaryDirectory() as tmp:

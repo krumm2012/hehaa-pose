@@ -29,18 +29,21 @@ def metric_threshold(key: str, soft: dict) -> tuple:
     return override.get("rel", soft["metric_rel_drift"]), override.get("abs", soft["metric_abs_floor"])
 
 
-def compare_video(entry: dict, ref: dict, analysis: dict, gates: dict, manifest_video: dict) -> dict:
+def compare_video(entry: dict, ref: dict, analysis: dict, gates: dict) -> dict:
     hard_cfg, soft_cfg = gates["hard"], gates["soft"]
-    fps = ref.get("fps_avg") or manifest_video.get("fps") or 25.0
     rows = bc.normalize_events(analysis)
     pairs, extra, missing = bc.match_events(
-        rows, ref["events"], fps, hard_cfg["match_window_s"],
+        rows, ref["events"], None, hard_cfg["match_window_s"],
         ref_frame_key="reference_contact_frame", ref_ts_key="reference_contact_ts")
 
     hard, soft, matched = [], [], []
     violations = bc.contract_violations(analysis)
     if len(violations) > hard_cfg["contract_violations_max"]:
         hard.append({"gate": "contract", "detail": violations[:5], "count": len(violations)})
+    missing_pts = [event["event_id"] for event in ref["events"]
+                   if bc.valid_pts(event.get("reference_contact_ts")) is None]
+    if missing_pts:
+        hard.append({"gate": "reference_contact_pts", "events": missing_pts})
     delta = len(rows) - len(ref["events"])
     if abs(delta) > hard_cfg["event_count_delta_max"]:
         hard.append({"gate": "event_count", "candidate": len(rows), "reference": len(ref["events"])})
@@ -51,8 +54,7 @@ def compare_video(entry: dict, ref: dict, analysis: dict, gates: dict, manifest_
 
     stroke_flips = validity_flips = 0
     for cand, refrow, gap in pairs:
-        cts, rts = bc.event_time(cand, fps), bc.event_time(refrow, fps, "reference_contact_frame", "reference_contact_ts")
-        gap_ms = abs(cts - rts) * 1000.0
+        gap_ms = gap * 1000.0
         item = {"event_id": cand["event_id"], "tier": refrow["tier"], "contact_gap_ms": round(gap_ms, 1),
                 "candidate_contact_frame": cand["contact_frame"],
                 "reference_contact_frame": refrow["reference_contact_frame"], "metric_drift": {}}
@@ -88,26 +90,38 @@ def compare_video(entry: dict, ref: dict, analysis: dict, gates: dict, manifest_
 
 def compare(run_id: str, gates_path: Path) -> dict:
     run_dir = bc.run_dir(run_id)
-    run = bc.read_json(run_dir / "run.json")
+    run_path = run_dir / "run.json"
+    run = bc.read_json(run_path)
     gates = bc.read_json(gates_path)
     manifest = bc.read_json(run["manifest_path"])
     by_id = {v["id"]: v for v in manifest["videos"]}
     report = {"schema": "tennis.benchmark-diff.v1", "run_id": run_id, "gates_sha256": ec.file_sha256(gates_path),
               "claim": "agreement_and_drift_only_not_accuracy", "videos": [], "hard_failures": 0, "soft_warnings": 0}
-    lock = bc.read_json(bc.REFERENCE_DIR / "reference.lock.json") if (bc.REFERENCE_DIR / "reference.lock.json").exists() else None
-    if lock is None:
+    lock_path = bc.REFERENCE_DIR / "reference.lock.json"
+    if not lock_path.exists():
         raise SystemExit("no frozen reference; run build_reference.py first")
+    lock = bc.read_json(lock_path)
     tampered = [n for n, d in lock["files"].items() if not (bc.REFERENCE_DIR / n).exists()
                 or ec.file_sha256(bc.REFERENCE_DIR / n) != d]
     if tampered:
         raise SystemExit(f"reference files changed since freeze: {tampered}")
 
+    locked_files = lock["files"].keys()
+    manifest_files = {f"{video_id}.json" for video_id in by_id}
+    report["run_hard"] = bc.run_coverage_failures(run, by_id)
+    if manifest_files != locked_files:
+        report["run_hard"].append({"gate": "reference_coverage",
+                                   "missing_from_manifest": sorted(locked_files - manifest_files),
+                                   "missing_from_reference": sorted(manifest_files - locked_files)})
+
     for result in run["results"]:
-        ref_path = bc.REFERENCE_DIR / f"{result['id']}.json"
-        if not ref_path.exists():
+        if result["id"] not in by_id:
+            continue
+        ref_name = f"{result['id']}.json"
+        if ref_name not in locked_files:
             report["videos"].append({"video_id": result["id"], "hard": [{"gate": "no_reference"}], "soft": [], "matched": []})
             continue
-        ref = bc.read_json(ref_path)
+        ref = bc.read_json(bc.REFERENCE_DIR / ref_name)
         if result["status"] != "ok":
             report["videos"].append({"video_id": result["id"], "hard": [
                 {"gate": "video_failed", "detail": result.get("error")}], "soft": [], "matched": []})
@@ -116,10 +130,12 @@ def compare(run_id: str, gates_path: Path) -> dict:
             report["videos"].append({"video_id": result["id"], "hard": [{"gate": "source_sha256"}], "soft": [], "matched": []})
             continue
         analysis = bc.read_json(run_dir / result["events_file"])
-        report["videos"].append(compare_video(result, ref, analysis, gates, by_id[result["id"]]))
-    report["hard_failures"] = sum(len(v["hard"]) for v in report["videos"])
+        report["videos"].append(compare_video(result, ref, analysis, gates))
+    report["hard_failures"] = len(report["run_hard"]) + sum(len(v["hard"]) for v in report["videos"])
     report["soft_warnings"] = sum(len(v["soft"]) for v in report["videos"])
     report["effective_config_sha256"] = run["effective_config_sha256"]
+    report["run_sha256"] = ec.file_sha256(run_path)
+    report["reference_lock_sha256"] = ec.file_sha256(lock_path)
     report["overrides"] = run.get("overrides", [])
     report["overlays"] = run.get("overlays", [])
     report["verdict"] = "BLOCK" if report["hard_failures"] else ("WARN" if report["soft_warnings"] else "PASS")
@@ -138,7 +154,7 @@ def render_html(report: dict) -> str:
         rows.append(f"<tr class='{status}'><td>{esc(video['video_id'])}</td><td>{status}</td>"
                     f"<td>{esc(video.get('events', '-'))}/{esc(video.get('reference_events', '-'))}</td>"
                     f"<td>{esc(gates)}</td></tr>")
-    detail = []
+    detail = [f"<li><b>Run</b> {esc(item)}</li>" for item in report.get("run_hard", [])]
     for video in report["videos"]:
         for item in video["hard"] + video["soft"]:
             detail.append(f"<li><b>{esc(video['video_id'])}</b> {esc(item)}</li>")

@@ -46,7 +46,7 @@ scripts/bench.sh sweep --name ball-thr --param unified_detection.ball_confidence
 
 | 级别 | 规则 | 结果 |
 | --- | --- | --- |
-| 硬 | 契约违规=0；所有视频成功；源 SHA-256 一致；事件数一致；无未匹配事件；触球时间偏差 ≤ 80 ms（按源 PTS，不按帧号） | `BLOCK`，退出码 2 |
+| 硬 | 清单与参考锁的视频一致，每段视频完整运行一次且成功。源 SHA-256 一致，契约违规为 0，事件数一致且全部匹配。候选与参考的触球均须有有效源 PTS，偏差 ≤ 80 ms。 | `BLOCK`，退出码 2 |
 | 软 | 指标相对漂移 >15% 且绝对差 >1（`peak_energy` 另设）；正反手标签翻转；有效性标签翻转 >1 | `WARN`，退出码 0（`--strict-soft` 为 3） |
 
 学员视频平均帧率约 25.0–25.2 fps 且并非恒定，所以容差用毫秒。比对时事件按最近触球时间做一对一匹配（窗口 0.5 s）。
@@ -57,12 +57,12 @@ scripts/bench.sh sweep --name ball-thr --param unified_detection.ball_confidence
 scripts/bench.sh accept <run-id> --reason "原因" --confirm
 ```
 
-要求该 run 已有 `diff.json` 且硬门禁无失败；会保留已匹配事件的 `human` / `llm_assisted` 档位，并写 `CHANGELOG.jsonl` 与 `ACCEPTED.jsonl`。
-先看 `diff.html` 再确认。
+先运行 `compare` 并查看 `diff.html`。接受操作要求硬门禁无失败，且报告对应当前 `run.json` 和参考锁。旧报告或任一输入变化后，重新比较并确认。
+接受时会保留已匹配事件的 `human` / `llm_assisted` 档位，并写入 `CHANGELOG.jsonl` 和 `ACCEPTED.jsonl`。
 
 ## 补充人工/LLM 参考
 
-- 人工：准备 `{video_id: {event_id: contact_frame}}` 的 JSON，`scripts/bench.sh ref <run> --force --human-anchors file.json --reason ...`。
+- 人工标注使用带源 PTS 的触球帧。准备 `{video_id: {event_id: contact_frame}}` 的 JSON，再运行 `scripts/bench.sh ref <run> --force --human-anchors file.json --reason ...`。本次显式人工锚点优先于旧参考。
 - LLM：`--llm-review` 调用 `manual_review_llm`（按 `manual_review.llm` 配置与环境变量中的 key），只发送数值事实，不发送画面、路径或密钥。
   它只对"有重检候选帧"的事件起作用；当前基线没有此类事件，所以首次冻结没有产生 `llm_assisted` 事件。
 

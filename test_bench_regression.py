@@ -3,13 +3,17 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts" / "bench"))
 
+import accept_baseline  # noqa: E402
 import bench_common as bc  # noqa: E402
+import build_reference  # noqa: E402
 import compare_runs  # noqa: E402
 import sweep  # noqa: E402
+from pipeline import effective_config as ec  # noqa: E402
 
 GATES = bc.read_json(ROOT / "benchmarks" / "gates.json")
 
@@ -68,7 +72,7 @@ class ContractTests(unittest.TestCase):
     def test_reported_time_without_timestamp_is_reported(self):
         event = make_event(1, 40, 1.6)
         event["phase_timing"]["anchors"] = {}
-        self.assertTrue(any("without contact timestamp" in p for p in bc.contract_violations(analysis_of(event))))
+        self.assertTrue(any("missing qualified source PTS" in p for p in bc.contract_violations(analysis_of(event))))
 
 
 class GateTests(unittest.TestCase):
@@ -76,10 +80,9 @@ class GateTests(unittest.TestCase):
         self.base = analysis_of(make_event(1, 40, 1.60), make_event(2, 120, 4.80))
         self.ref = reference_of(self.base)
         self.entry = {"id": "v1"}
-        self.video = {"fps": 25.0}
 
     def run_gate(self, analysis):
-        return compare_runs.compare_video(self.entry, self.ref, analysis, GATES, self.video)
+        return compare_runs.compare_video(self.entry, self.ref, analysis, GATES)
 
     def test_identical_run_passes(self):
         result = self.run_gate(copy.deepcopy(self.base))
@@ -96,6 +99,23 @@ class GateTests(unittest.TestCase):
         shifted = copy.deepcopy(self.base)
         shifted["events"][0]["phase_timing"]["anchors"]["contact_frame"]["timestamp_seconds"] += 0.04
         self.assertEqual(self.run_gate(shifted)["hard"], [])
+
+    def test_missing_or_unqualified_candidate_pts_blocks(self):
+        for timing in ({}, {"status": "unavailable"}, {"basis": "nominal_fps"}):
+            with self.subTest(timing=timing):
+                changed = copy.deepcopy(self.base)
+                changed["events"][0]["phase_timing"] = timing
+                result = self.run_gate(changed)
+                self.assertIn("contract", [gate["gate"] for gate in result["hard"]])
+                self.assertEqual([item["event_id"] for item in result["matched"]], [2])
+
+    def test_invalid_reference_pts_blocks(self):
+        for timestamp in (None, -1.0, float("nan"), True):
+            with self.subTest(timestamp=timestamp):
+                self.ref["events"][0]["reference_contact_ts"] = timestamp
+                result = self.run_gate(self.base)
+                self.assertTrue(result["hard"])
+                self.assertEqual([item["event_id"] for item in result["matched"]], [2])
 
     def test_dropped_event_blocks_on_count_and_unmatched(self):
         gates = {h["gate"] for h in self.run_gate(analysis_of(self.base["events"][0]))["hard"]}
@@ -145,6 +165,99 @@ class ReferenceLockTests(unittest.TestCase):
                 self.assertEqual(br.verify_lock(), ["v1.json"])
             finally:
                 bc.REFERENCE_DIR = original
+
+
+class BenchmarkWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        paths = mock.patch.multiple(bc, RUNS_DIR=root / "runs", REFERENCE_DIR=root / "ref",
+                                    BASELINE_DIR=root / "baseline")
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.run_dir = bc.RUNS_DIR / "test-run"
+        self.manifest = {"videos": [{"id": vid, "sha256": vid, "stream_id": vid, "fps": 25.0}
+                                    for vid in ("v1", "v2")]}
+        self.manifest_path = bc.write_json(root / "manifest.json", self.manifest)
+        analysis = analysis_of(make_event(1, 40, 1.6), make_event(2, 120, 4.8), make_event(3, 200, 8.0))
+        analysis["features"] = [
+            {"frame_id": frame, "source_time": {
+                "schema_version": "tennis.source-time.v1", "source_frame_id": frame,
+                "source_kind": "video_file", "basis": "media_pts", "quality": "reported",
+                "timestamp_seconds": ts,
+            }}
+            for frame, ts in ((41, 1.64), (121, 4.84))
+        ]
+        results = []
+        for vid, payload in (("v1", analysis), ("v2", analysis_of())):
+            events_path = Path("events") / f"{vid}.json"
+            bc.write_json(self.run_dir / events_path, payload)
+            results.append({"id": vid, "status": "ok", "events_file": str(events_path)})
+        self.run_data = {"run_id": "test-run", "manifest_path": str(self.manifest_path),
+                         "manifest_sha256": ec.file_sha256(self.manifest_path),
+                         "effective_config_sha256": "test-config", "results": results}
+        self.write_run()
+        build_reference.main(["--run-id", "test-run"])
+        self.lock_path = bc.REFERENCE_DIR / "reference.lock.json"
+
+    def write_run(self, **changes):
+        bc.write_json(self.run_dir / "run.json", {**self.run_data, **changes})
+
+    def compare_run(self):
+        return compare_runs.compare("test-run", compare_runs.DEFAULT_GATES)
+
+    def test_compare_blocks_empty_partial_duplicate_and_truncated_runs(self):
+        first = self.run_data["results"][0]
+        for changes in ({"results": []}, {"results": [first]}, {"results": [first, first]}, {"max_frames": 60}):
+            with self.subTest(changes=changes):
+                self.write_run(**changes)
+                self.assertEqual(self.compare_run()["verdict"], "BLOCK")
+
+    def test_compare_requires_videos_in_the_frozen_reference(self):
+        bc.write_json(self.manifest_path, {"videos": self.manifest["videos"][:1]})
+        self.write_run(results=self.run_data["results"][:1], manifest_sha256=ec.file_sha256(self.manifest_path))
+        self.assertEqual(self.compare_run()["verdict"], "BLOCK")
+
+    def test_accept_blocks_incomplete_run_even_with_a_saved_pass(self):
+        self.assertEqual(self.compare_run()["verdict"], "PASS")
+        before = self.lock_path.read_bytes()
+        self.write_run(results=[])
+        with self.assertRaises(SystemExit):
+            accept_baseline.main(["--run-id", "test-run", "--reason", "reviewed", "--confirm"])
+        self.assertEqual(self.lock_path.read_bytes(), before)
+        self.assertFalse((bc.BASELINE_DIR / "ACCEPTED.jsonl").exists())
+
+    def test_accept_writes_audit_for_full_run(self):
+        self.assertEqual(self.compare_run()["verdict"], "PASS")
+        self.assertEqual(accept_baseline.main(["--run-id", "test-run", "--reason", "reviewed", "--confirm"]), 0)
+        audit = bc.read_json(bc.BASELINE_DIR / "ACCEPTED.jsonl")
+        self.assertEqual(audit["run_id"], "test-run")
+        self.assertEqual(build_reference.verify_lock(), [])
+
+    def test_reference_rebuild_blocks_partial_or_failed_runs_before_writing(self):
+        paths = [self.lock_path, bc.REFERENCE_DIR / "v1.json", bc.REFERENCE_DIR / "CHANGELOG.jsonl"]
+        before = [path.read_bytes() for path in paths]
+        first, last = self.run_data["results"]
+        for results in ([first], [first, {**last, "status": "failed"}]):
+            with self.subTest(results=results):
+                self.write_run(results=results)
+                with self.assertRaises(SystemExit):
+                    build_reference.main(["--run-id", "test-run", "--force"])
+                self.assertEqual([path.read_bytes() for path in paths], before)
+
+    def test_explicit_human_anchors_replace_old_tiers_and_keep_unedited_anchors(self):
+        anchors = self.run_dir / "human.json"
+        bc.write_json(anchors, {"v1": {"1": 40, "3": 200}})
+        rebuild = ["--run-id", "test-run", "--force", "--human-anchors", str(anchors)]
+        with mock.patch.object(build_reference, "llm_select_contacts", return_value={"chosen": {2: 120}}):
+            build_reference.main([*rebuild, "--llm-review"])
+
+        bc.write_json(anchors, {"v1": {"1": 41, "2": 121}})
+        build_reference.main(rebuild)
+        events = bc.read_json(bc.REFERENCE_DIR / "v1.json")["events"]
+        self.assertEqual([(e["tier"], e["reference_contact_frame"], e["reference_contact_ts"]) for e in events],
+                         [("human", 41, 1.64), ("human", 121, 4.84), ("human", 200, 8.0)])
 
 
 if __name__ == "__main__":

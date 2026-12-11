@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import bench_common as bc  # noqa: E402
 import build_reference  # noqa: E402
+from pipeline import effective_config as ec  # noqa: E402
 
 
 def main(argv=None) -> int:
@@ -28,12 +29,18 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     if not args.confirm:
         raise SystemExit("refusing without --confirm (review benchmarks/runs/<run>/diff.html first)")
-    diff_path = bc.run_dir(args.run_id) / "diff.json"
+    run_dir = bc.run_dir(args.run_id)
+    diff_path = run_dir / "diff.json"
     if not diff_path.exists():
         raise SystemExit("run has no diff.json; run compare_runs.py first")
     diff = bc.read_json(diff_path)
     if diff["hard_failures"]:
         raise SystemExit(f"run has {diff['hard_failures']} hard-gate failures; fix them instead of accepting")
+    lock_path = bc.REFERENCE_DIR / "reference.lock.json"
+    if (diff.get("run_sha256") != ec.file_sha256(run_dir / "run.json")
+            or not lock_path.exists()
+            or diff.get("reference_lock_sha256") != ec.file_sha256(lock_path)):
+        raise SystemExit("comparison is out of date; run compare and review the new diff.html before accepting")
 
     rc = build_reference.main(["--run-id", args.run_id, "--force", "--reason", args.reason])
     if rc == 0:

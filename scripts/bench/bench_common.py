@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH_DIR = ROOT / "benchmarks"
@@ -37,10 +38,17 @@ def _finite(value) -> Optional[float]:
 def contact_timestamp(event: Dict[str, Any]) -> Optional[float]:
     """Source-media contact time (PTS seconds) from phase_timing anchors; None if unavailable."""
     timing = event.get("phase_timing") or {}
-    if timing.get("basis") != "media_pts":
+    if (timing.get("basis"), timing.get("status")) != ("media_pts", "reported_media_time"):
         return None
     anchor = (timing.get("anchors") or {}).get("contact_frame") or {}
-    return _finite(anchor.get("timestamp_seconds"))
+    if anchor.get("source_frame_id") != event.get("contact_frame"):
+        return None
+    return valid_pts(anchor.get("timestamp_seconds"))
+
+
+def valid_pts(value) -> Optional[float]:
+    seconds = _finite(value)
+    return seconds if seconds is not None and seconds >= 0 else None
 
 
 def event_metrics(event: Dict[str, Any]) -> Dict[str, float]:
@@ -97,9 +105,8 @@ def contract_violations(analysis: Dict[str, Any]) -> List[str]:
             problems.append(f"event {eid}: anchors out of order")
         if frames and not {start, contact, peak, end} <= frames:
             problems.append(f"event {eid}: anchor not in frame_trace")
-        timing = event.get("phase_timing") or {}
-        if timing.get("status") == "reported_media_time" and contact_timestamp(event) is None:
-            problems.append(f"event {eid}: reported_media_time without contact timestamp")
+        if contact_timestamp(event) is None:
+            problems.append(f"event {eid}: missing qualified source PTS for contact")
         if not isinstance(event.get("stroke_type"), str):
             problems.append(f"event {eid}: stroke_type missing")
     return problems
@@ -112,17 +119,32 @@ def run_dir(run_id: str) -> Path:
     return path
 
 
-def event_time(row: Dict[str, Any], fps: float, frame_key: str = "contact_frame",
+def run_coverage_failures(run: dict, expected_ids: Iterable[str]) -> List[dict]:
+    expected = set(expected_ids)
+    counts = Counter(result["id"] for result in run["results"])
+    missing = sorted(expected - counts.keys())
+    unexpected = sorted(counts.keys() - expected)
+    duplicates = sorted(video_id for video_id, count in counts.items() if count > 1)
+    hard = []
+    if not expected or missing or unexpected or duplicates:
+        hard.append({"gate": "video_coverage", "expected_count": len(expected), "missing": missing,
+                     "unexpected": unexpected, "duplicates": duplicates})
+    if (run.get("max_frames") or 0) > 0:
+        hard.append({"gate": "frame_limit", "max_frames": run["max_frames"]})
+    return hard
+
+
+def event_time(row: Dict[str, Any], fps: Optional[float], frame_key: str = "contact_frame",
                ts_key: str = "contact_ts") -> Optional[float]:
-    """Seconds on the source timeline: PTS when reported, else frame/fps estimate."""
-    ts = row.get(ts_key)
-    if isinstance(ts, (int, float)):
-        return float(ts)
+    """Use source PTS, with a frame/fps estimate only when fps is supplied."""
+    ts = valid_pts(row.get(ts_key))
+    if ts is not None:
+        return ts
     frame = row.get(frame_key)
     return frame / fps if type(frame) is int and fps else None
 
 
-def match_events(candidate: List[Dict[str, Any]], reference: List[Dict[str, Any]], fps: float,
+def match_events(candidate: List[Dict[str, Any]], reference: List[Dict[str, Any]], fps: Optional[float],
                  max_gap_s: float = 0.5, ref_frame_key: str = "contact_frame", ref_ts_key: str = "contact_ts"):
     """Greedy one-to-one match by nearest contact time.
 

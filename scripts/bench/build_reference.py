@@ -80,16 +80,18 @@ def build(args) -> int:
     lock_path = out_dir / "reference.lock.json"
     if lock_path.exists() and not args.force:
         raise SystemExit(f"reference already frozen ({lock_path}); use --force to rebuild (will be logged)")
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     manifest = bc.read_json(run["manifest_path"])
     by_id = {v["id"]: v for v in manifest["videos"]}
+    coverage = bc.run_coverage_failures(run, by_id)
+    failed = [result["id"] for result in run["results"] if result["status"] != "ok"]
+    if coverage or failed:
+        raise SystemExit(f"reference requires a complete successful run: coverage={coverage}, failed={failed}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     files = {}
     llm_log = {}
     for result in run["results"]:
-        if result["status"] != "ok":
-            print(f"skip {result['id']}: run status {result['status']}")
-            continue
         analysis = bc.read_json(run_dir / result["events_file"])
         rows = bc.normalize_events(analysis)
         features = {r.get("frame_id"): r for r in analysis.get("features") or [] if type(r.get("frame_id")) is int}
@@ -117,6 +119,8 @@ def build(args) -> int:
             pairs, _, _ = bc.match_events(rows, [e for e in old["events"] if e["tier"] != "frozen_output"], fps,
                                           0.25, "reference_contact_frame", "reference_contact_ts")
             for new_row, old_row, _ in pairs:
+                if new_row["tier"] == "human" or (new_row["tier"] == "llm_assisted" and old_row["tier"] == "llm_assisted"):
+                    continue
                 new_row["tier"] = old_row["tier"]
                 new_row["reference_contact_frame"] = old_row["reference_contact_frame"]
                 new_row["reference_contact_ts"] = old_row["reference_contact_ts"]
