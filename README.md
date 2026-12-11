@@ -703,6 +703,42 @@ python3 -m unittest -v \
 上传文件仅存储在本机 `data/control_uploads/`，已排除 Git；不会自动清理，可在分析结束后手动删除。
 刷新页面后需重新选择文件；摄像头及自定义码流入口保留不变。
 
+## 离线 CLI 导出 Swing 事件 JSON
+
+离线无渲染批量导出挥拍事件 JSON（`<video_stem>_swing_events.json`）时，优先使用专用批量脚本；`main_pipe.py` 的 `--input` 仅支持单个视频文件或 RTSP 流，不遍历目录。
+
+> 若本机 `./venv_yolo26/bin/python` 因 Xcode 路径变更失效，将下列命令中的解释器替换为 `~/.venvs/tennis_yolo26/bin/python`。
+
+### 1. 目录批量导出（推荐）
+
+自动扫描目录内视频、在各视频同目录输出 `<video_stem>_swing_events.json`，并自动执行低阈值触球重检与有效性审计：
+
+```bash
+./venv_yolo26/bin/python .agents/skills/batch-swing-json/scripts/batch_swing_json.py \
+  '/path/to/recordings/camera_04' \
+  --stream-id court01-main
+```
+
+- 预览待处理文件：追加 `--dry-run`；重跑已存在 JSON：追加 `--force`；不递归子目录：追加 `--no-recursive`。
+- 常用 `--stream-id` 对应表：`court01-main`（Court 01）、`court02-main`（Court 02）、`court03-main`（Court 03）、`camera04-main`（Camera 04）。未指定或无法匹配时默认回退到 `court01-main`。
+
+### 2. 单文件导出（`main_pipe.py`）
+
+离线纯 JSON 导出请使用 `--algo2-dual-view --analyze-swings --swing-output-json`（不要用面向实时流的 `--realtime-swing-events`）：
+
+```bash
+./venv_yolo26/bin/python main_pipe.py \
+  --config configs/yolo26_tennis_config.yaml \
+  --input '/path/to/recordings/camera_04/<video>.mp4' \
+  --stream-id court01-main \
+  --algo2-dual-view \
+  --processing-mode offline \
+  --racket-pose-mode legacy \
+  --headless \
+  --analyze-swings \
+  --swing-output-json '/path/to/recordings/camera_04/<video>_swing_events.json'
+```
+
 ## 两阶段跨帧与共享源帧实验（2026-10-18，历史配置）
 
 本节保留早期模型/配置实验；正式640 Shadow后来以`barrier + shared_memory`通过验收，见页首正式版本。不能将本节旧吞吐或`interframe`实验当作正式配置。
