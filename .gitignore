@@ -118,3 +118,6 @@ graphify-out/
 
 # Local runtime SQLite database
 data/tennis_sessions.db*
+
+# benchmark run outputs (manifest.json stays tracked)
+benchmarks/runs/

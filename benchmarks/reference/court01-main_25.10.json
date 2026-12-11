@@ -1,0 +1,48 @@
+{
+  "built_from_run": "baseline-20261209",
+  "claim": "agreement_and_drift_only_not_accuracy",
+  "effective_config_sha256": "9035c8329a8adcaed5f147b00185bb68bbd757f937c8bd83acbc0063ab04a075",
+  "events": [
+    {
+      "confidence": 0.9929,
+      "contact_frame": 71,
+      "contact_status": "candidate",
+      "contact_ts": 2.778828125,
+      "end_frame": 123,
+      "event_id": 1,
+      "metrics": {
+        "arm_extension": 170.8947,
+        "balance_drift": 0.2059,
+        "contact_lateral_distance": 2.1398,
+        "hip_shoulder_separation": 1.807,
+        "peak_energy": 2493.0403,
+        "preparation_knee_flexion": 7.5368,
+        "racket_max_speed": 83101.345,
+        "scapular_retraction": 0.7524,
+        "shoulder_turn": 35.715,
+        "shoulder_turn_change": 3.9902,
+        "stance": 42.4,
+        "takeback_depth": 1.1036,
+        "weight_transfer": 0.1451
+      },
+      "recheck_status": "candidate",
+      "recheck_suggested_frame": null,
+      "reference_contact_frame": 71,
+      "reference_contact_ts": 2.778828125,
+      "start_frame": 67,
+      "stroke_type": "Forehand",
+      "tier": "frozen_output",
+      "validity": "needs_review"
+    }
+  ],
+  "fps_avg": 25.168,
+  "schema": "tennis.benchmark-reference.v1",
+  "source_sha256": "54c4c18036120d8428f57700e0524b628b9fb2e3f89d962d227696d76ab97202",
+  "stream_id": "court01-main",
+  "tier_counts": {
+    "frozen_output": 1,
+    "human": 0,
+    "llm_assisted": 0
+  },
+  "video_id": "court01-main_25.10"
+}

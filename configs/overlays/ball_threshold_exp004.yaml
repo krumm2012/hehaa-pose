@@ -1,0 +1,3 @@
+# Overlay 示例：球检测阈值回归到 exp-004 工作点
+unified_detection:
+  ball_confidence_threshold: 0.692

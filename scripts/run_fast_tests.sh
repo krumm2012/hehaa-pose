@@ -50,6 +50,14 @@ echo "[3/3] Running fast Python unit tests..."
   test_realtime_swing_runtime.py \
   test_processed_video_display.py \
   test_queued_video_display.py \
-  test_pipeline_performance_controls.py
+  test_pipeline_performance_controls.py \
+  test_effective_config.py \
+  test_bench_regression.py
+
+if [[ "${1:-}" == "--bench" ]]; then
+  echo "[bench] Reference integrity + full benchmark vs frozen reference (hard gates block)..."
+  TENNIS_PYTHON="$PYTHON_BIN" ./scripts/bench.sh check
+  TENNIS_PYTHON="$PYTHON_BIN" ./scripts/bench.sh full "fast-$(date +%Y%m%d-%H%M%S)"
+fi
 
 echo "All fast tests passed."

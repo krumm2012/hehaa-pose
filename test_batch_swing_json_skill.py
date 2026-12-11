@@ -68,7 +68,114 @@ def _write_run(cmd, analysis):
     return subprocess.CompletedProcess(cmd, 0)
 
 
+def tracked_ball_frame(frame_id, ball, racket=(100, 0), observed=True):
+    return {
+        "frame_id": frame_id,
+        "source_time": {
+            "schema_version": "tennis.source-time.v1", "source_kind": "video_file",
+            "source_frame_id": frame_id, "timestamp_seconds": frame_id * 0.04,
+            "basis": "media_pts", "quality": "reported",
+        },
+        "ball_observation": {
+            "schema_version": "tennis.ball-observation.v1", "source": "model_detection",
+            "source_frame_id": frame_id, "coordinate_space": "original_source_pixels",
+            "position": ball, "observed": observed, "measurement_eligible": observed,
+            "model_confidence": 0.9,
+        },
+        "racket_center": racket,
+        "racket_center_source": "detected" if racket else "missing",
+    }
+
+
 class TestBatchSwingJsonSkill(unittest.TestCase):
+    def test_incoming_track_distinguishes_approach_from_static_away_or_unobserved_ball(self):
+        event = {
+            "event_id": 1, "start_frame": 4, "contact_frame": 8, "peak_frame": 8, "end_frame": 15,
+            "stroke_type": "Forehand", "contact_status": "candidate",
+            "phase_timing": {"status": "reported_media_time", "duration_seconds": 0.44},
+        }
+        cases = [
+            ("toward", [(6, (200, 0)), (7, (150, 0)), (8, (100, 0))], "supported", "candidate"),
+            ("stationary", [(6, (100, 0)), (7, (100, 0)), (8, (100, 0))], "motion_unresolved", "needs_review"),
+            ("away", [(6, (100, 0)), (7, (150, 0)), (8, (200, 0))], "moving_no_approach", "needs_review"),
+            ("far", [(6, (500, 0)), (7, (450, 0)), (8, (400, 0))], "moving_no_approach", "needs_review"),
+            ("jump", [(6, (450, 0)), (7, (200, 0)), (8, (100, 0))], "motion_unresolved", "needs_review"),
+            ("gap", [(5, (200, 0)), (7, (150, 0)), (8, (100, 0))], "motion_unresolved", "needs_review"),
+            ("post_only", [(8, (200, 0)), (9, (150, 0)), (10, (100, 0))], "motion_unresolved", "needs_review"),
+            ("recovered", [(6, (200, 0)), (7, (150, 0)), (8, (100, 0))], "insufficient_observations", "needs_review"),
+            ("missing_racket", [(6, (200, 0)), (7, (150, 0)), (8, (100, 0))], "moving_no_approach", "needs_review"),
+        ]
+        for case, positions, expected_evidence, expected_validity in cases:
+            with self.subTest(case=case):
+                features = [
+                    tracked_ball_frame(fid, ball, racket=None if case == "missing_racket" else (100, 0),
+                                       observed=case != "recovered")
+                    for fid, ball in positions
+                ]
+                if 8 not in {frame["frame_id"] for frame in features}:
+                    features.append(tracked_ball_frame(8, (0, 0), observed=False))
+                doc = {"features": features, "events": [dict(event)],
+                       "frame_trace": [{"frame": fid} for fid in range(30)]}
+                batch_mod.annotate_swing_validity(doc)
+                result = doc["events"][0]
+                self.assertEqual(result["incoming_ball_evidence"]["status"], expected_evidence)
+                self.assertEqual(result["swing_validity"]["status"], expected_validity)
+                self.assertEqual(result["contact_frame"], 8)
+                if expected_evidence == "supported":
+                    self.assertEqual(result["incoming_ball_evidence"]["frame_ids"], [6, 7, 8])
+                    self.assertEqual(result["incoming_ball_evidence"]["approach_distance_px"], 100)
+
+    def test_export_validity_keeps_events_and_records_reasoned_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "match.mp4"
+            video.write_bytes(b"video")
+            base = {
+                "start_frame": 4, "contact_frame": 8, "peak_frame": 8, "end_frame": 15,
+                "duration_frames": 12, "stroke_type": "Forehand", "contact_status": "candidate",
+                "phase_timing": {"status": "reported_media_time", "duration_seconds": 0.44},
+            }
+            events = [
+                dict(base, event_id=1),
+                dict(base, event_id=2, contact_status="unknown"),
+                dict(base, event_id=3, end_frame=29),
+                dict(base, event_id=4, contact_frame=20),
+                dict(base, event_id=5, is_shadow_swing=True),
+                dict(base, event_id=6, quality_flags={"review_recommended": True}),
+                dict(base, event_id=7, duration_frames=6),
+            ]
+            def analyze(cmd, **kwargs):
+                dest = Path(cmd[cmd.index("--swing-output-json") + 1])
+                dest.write_text(json.dumps({
+                    "events": events,
+                    "features": [tracked_ball_frame(6, (200, 0)), tracked_ball_frame(7, (150, 0)),
+                                 tracked_ball_frame(8, (100, 0)), tracked_ball_frame(20, (0, 0), observed=False)],
+                    "frame_trace": [{"frame": index} for index in range(30)],
+                    "summary": {"thresholds": {"min_event_frames": 8}, "swing_event_count": 7},
+                }))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            config = Path(tmp) / "config.yaml"
+            config.write_text("unified_detection: {ball_confidence_threshold: 0.550}\n")
+            result = batch_mod.process_video(video, config_path=str(config), runner=analyze)
+            self.assertEqual(result.events_count, 7)
+            exported = json.loads(result.target_json.read_text())
+            self.assertEqual(
+                exported["summary"]["swing_validity"]["counts"],
+                {"candidate": 1, "needs_review": 3, "invalid": 3},
+            )
+            self.assertEqual(
+                [(row["swing_validity"]["status"], row["swing_validity"]["reasons"]) for row in exported["events"]],
+                [("candidate", []), ("needs_review", ["contact_not_supported"]),
+                 ("needs_review", ["video_boundary"]), ("invalid", ["invalid_event_range"]),
+                 ("invalid", ["shadow_swing"]), ("needs_review", ["evidence_quality_review"]),
+                 ("invalid", ["below_minimum_frames"])],
+            )
+            self.assertEqual(
+                [{k: v for k, v in row.items() if k not in ("swing_validity", "incoming_ball_evidence", "contact_recheck")}
+                 for row in exported["events"]], events,
+            )
+            self.assertEqual(exported["summary"]["swing_event_count"], 7)
+
     def test_skill_markdown_frontmatter_and_layout(self):
         self.assertTrue(SKILL_MD.is_file(), f"Missing {SKILL_MD}")
         self.assertTrue(SCRIPT_PATH.is_file(), f"Missing {SCRIPT_PATH}")
@@ -218,7 +325,11 @@ class TestBatchSwingJsonSkill(unittest.TestCase):
             self.assertEqual(summary["counts"], {"candidate": 2, "insufficient": 1})
             self.assertEqual(summary["supplemented_candidates"], 1)
             results = [event.pop("contact_recheck") for event in output["events"]]
-            self.assertEqual(output["events"], baseline["events"])
+            primary_events = [
+                {key: value for key, value in event.items() if key not in ("swing_validity", "incoming_ball_evidence")}
+                for event in output["events"]
+            ]
+            self.assertEqual(primary_events, baseline["events"])
             self.assertEqual(results[0]["suggested_frame"], 4)
             self.assertEqual(results[0]["ball_sample_frame_ids"], [0, 1, 4, 5, 6])
             self.assertEqual(results[1]["status"], "insufficient")

@@ -2,16 +2,20 @@
 
 ## 设计、需求与运维文档
 
+- [工程指南与核心约束](AGENTS.md)：活跃入口、虚拟环境、Core ML 计算单元铁律与文档索引。
 - [系统设计与算法流程](docs/SYSTEM_DESIGN.md)：进程架构、模型、事件与 Coach 算法、虚实双视角融合、前后端接口及数据闭环。
-- [算法 2.0 设计与进度文档](docs/ALGO_2.0_DESIGN_AND_PROGRESS.md)：虚实双机位自适应追踪、双向仿射姿态自愈、双反动作识别与 2D 生物力学指标。
+- [基准回归闭环](docs/BENCHMARK_LOOP.md)：参数覆盖层、`effective_config.json` 指纹、分档门禁、参数扫描与结构重构保护规则。
+- [本机启动指南](docs/LOCAL_STARTUP_GUIDE.md)：Python 3.9 虚拟环境恢复、控制面板与批量分析日常操作。
+- [批量导出安装指南](docs/BATCH_SWING_JSON_INSTALL_GUIDE.md)：`batch-swing-json` 离线无渲染导出与自动触球补检说明。
+- [Core ML 工程心得](docs/agents/pose-coreml-lessons.md)：Apple Silicon 双视角姿态、拼图单次推理与背面防反转实践。
 - [需求与验收基线](docs/REQUIREMENTS_BASELINE.md)：现有功能、验收边界和待优化事项。
 - [本地运行与运维手册](docs/OPERATIONS.md)：启动、停止、校准、故障排查、证据重放和回退。
 - [七点球拍集成指南](docs/YOLO26_RACKET_POSE_INTEGRATION_GUIDE.md)：正式 640 入口、接口与历史实验边界。
 - [2D 联合复核工具文档](docs/JOINT_RACKET_2D_REVIEW.md)：不可变数据集、双机位同屏拼接与人工触球收据。
 
-当前入口文档同步于 **2026-11-15**；后文带日期的旧实验数据保留为历史记录。
+当前入口文档同步于 **2026-12-10**；后文带日期的旧实验数据保留为历史记录。
 
-`tennis_analyzer` 是面向 Apple Silicon Mac 的本地网球训练分析系统。系统依托室内单机位与后墙镜面反射，实时构建**虚实双机位（Side-by-Side Dual-View）**，从视频中并行提取正反两路人体姿态、网球轨迹、7 点球拍关键点、跨视角自愈肢体、挥拍事件和即时 Coach 证据，并支持历史会话自由回溯、行内/全屏慢动作逐帧复盘及离线不可变人工复核。当前开发主分支为 `algo-2.0`。
+`tennis_analyzer` 是面向 Apple Silicon Mac 的本地网球训练分析系统。系统依托室内单机位与后墙镜面反射，实时构建**虚实双机位（Side-by-Side Dual-View）**，从视频中并行提取正反两路人体姿态、网球轨迹、7 点球拍关键点、跨视角自愈肢体、挥拍事件和即时 Coach 证据，并支持历史会话自由回溯、行内/全屏慢动作逐帧复盘、离线不可变人工复核及**可复现基准回归闭环**。当前主分支为 `main`（特性分支按 `codex/<topic>` 协作）。
 
 ## 当前正式架构：Algo 2.0 虚实双视角融合 + 640 Shadow
 
@@ -98,6 +102,8 @@ flowchart LR
 - `swing_event_video_renderer.py`：生成统一 OSD 的 swing annotated 视频。
 - `swing_report_builder.py`：生成本地 HTML 报告，展示视频、事件卡片、质量警告、JSON 摘要和人工标注控件。
 - `swing_evaluation.py`：对比模型事件和人工标注，输出挥拍类型准确率、contact frame 准确率、误检/漏检/复核事件。
+- `scripts/bench.sh` & `pipeline/effective_config.py`：可复现基准回归闭环与配置覆盖层（`--config-overlay` / `--set`），每次运行落盘 `effective_config.json` 并按源 PTS 毫秒差执行硬/软分档门禁对比，支持参数网格扫描与发布说明骨架生成。
+- **模块化收敛与归档**：将 `db_store.py`（拆出 `db_common.py`、`db_analytics.py`）、`local_control_panel.py`（拆出 `player_review.py`、`command_builder.py`、`roi_preview.py`）、`main_pipe.py`（拆出 `pipeline/reader_worker.py`）和 `dual_pose_estimator.py`（拆出 `dual_pose_front_candidates.py`）中的职责解耦；14 份零引用旧配置归档至 `configs/legacy/`，早期 HSV 球追踪入口及专属测试归档至 `legacy/`。
 
 ## 推荐工作流
 
@@ -641,9 +647,25 @@ configs/yolo26_tennis_config.yaml
 - 静止锚点同帧重复框只计一次；启用运动过滤后，持续位置漂移会重置静止计数。阈值为原图像素/处理帧尺度，跨分辨率与机位仍需验证；不能仅凭单张截图判断真实球的运动轨迹。
 - 轨迹：启用球连续性、速度预测和镜中球弱惩罚。
 
-## 测试
+## 测试与基准回归
 
-推荐先跑 swing 闭环相关测试：
+日常快速回归（JS 语法、CJS 单测与核心 Python 单元测试）：
+
+```bash
+./scripts/run_fast_tests.sh
+```
+
+若本机 `./venv_yolo26/bin/python` 因 Xcode 路径失效，按 [本机启动指南](docs/LOCAL_STARTUP_GUIDE.md) 建立复用依赖的 Python 3.9 环境并通过 `PYTHON_BIN` 指定解释器。
+
+基准回归闭环校验（详参 [基准回归闭环](docs/BENCHMARK_LOOP.md)）：
+
+```bash
+scripts/bench.sh check              # 校验参考集哈希锁与基准单测（不跑模型）
+scripts/bench.sh full               # 运行 10 段固定视频并与冻结参考执行硬/软门禁对比
+./scripts/run_fast_tests.sh --bench # 快测 + 完整基准
+```
+
+历史 swing 闭环单元组合（需在 `PYTHONPATH=.:legacy:legacy/tests` 下包含已归档模块时的旧命令保留）：
 
 ```bash
 python3 -m unittest -v \
@@ -657,17 +679,13 @@ python3 -m unittest -v \
 
 2026-08-26 上述组合验证：54 项测试通过。后续针对运行时、控制面板、校准与旁路的 62 项回归记录见 [需求基线](docs/REQUIREMENTS_BASELINE.md)，两者测试集合不同。
 
-## Git 状态说明
+## Git 状态与分支约定
 
-- 当前工作分支：`new`
-- 当前远端：`origin-paused`
-- `new` 与 `origin-paused/new` 已同步。
-- `origin-paused/main` 有一个独立清理提交；它会删除/移动大量调试和历史文件，暂未直接合并到 `new`，避免破坏当前 swing 分析闭环。
-- `.gitignore` 全局忽略 `*.mp4`，因此原始视频、标注视频和挥拍片段不应提交到 Git；请通过
-  本地路径、对象存储或可重放证据清单共享视频。
-- 可提交的分析快照包括配置、事件/评估 JSON、CSV、HTML 报告、模型 manifest 与兼容性报告。
+- 远端仓库：`origin-paused`（`https://github.com/krumm2012/hehaa-pose.git`）
+- 主干分支：`main`；日常迭代在 `codex/<topic>` 分支开发，通过 [PR 模板](.github/pull_request_template.md) 附带基准对比摘要合并。
+- 早期历史分支 `new` 与 `algo-2.0` 仅作历史保留；`benchmarks/runs/`、`*.mp4` 与 `*_coach_audio/` 为本机运行产物，已由 `.gitignore` 忽略。
+- 可提交的基准资产包括 `benchmarks/manifest.json`、`benchmarks/gates.json`、`benchmarks/reference/`（含哈希锁）、`configs/overlays/` 与 `docs/experiments/EXP-*.md`。
   新的 Core ML `*.mlpackage` 默认被忽略，但 exp004 和部分 Pose 包已受 Git 跟踪；忽略规则不会移除这些既有文件，部署前需核对实际模型清单。
-- Qwen3-TTS 的下载模型缓存和运行生成的 `*_coach_audio/` WAV 都属于本地运行产物，不应提交。
 
 ## 已知限制
 

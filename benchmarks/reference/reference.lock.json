@@ -1,0 +1,70 @@
+{
+  "built_from_run": "baseline-20261209",
+  "created_at": "2026-12-09T08:58:32+00:00",
+  "files": {
+    "court01-main_04.39.json": "525b6aed307c0890927105623014c6e617364b971cda8f85f9c7b7fb30069e7d",
+    "court01-main_05.09.json": "ac7a6133eaa657c9359024cffb416d3d6c089dcc1dadb8f8934d7d147e681399",
+    "court01-main_05.39.json": "921f996761028a372517c924f74858b2eaaf4d77337747f900b87315e0f015af",
+    "court01-main_06.09.json": "950e68a098fde2733a55eaefd5482d8355d4182458c98edfb11fc1a06c84b0bb",
+    "court01-main_16.10.json": "64ef7a18ee9b3a535f1296968079d5438afa8a50d1e8a6207c4fe5fc438d5a3d",
+    "court01-main_23.40.json": "8130418a50f7bb39c3f5746899cfe2bfc81599c435c6092c8113a97f2d714822",
+    "court01-main_24.10.json": "4d24421fbc25ae16246894b7a9c31fa405e3852cb2d4361df774acd03f3f4899",
+    "court01-main_24.40.json": "291e39b8f7e6cf4efbbb8283f6d8916e5a07ab05411ba1b958f14367a69eb43d",
+    "court01-main_25.10.json": "9e2e1702cc4a26726f6525dfb4b2dedeb78821249421dfbab9098780fc152689",
+    "court02-main_input_video_court02.json": "9d5d05d1c68739b507cceaabf6a6c316f81549e0f2190f84c2b8fb78fe8a83aa"
+  },
+  "llm_review": {
+    "court01-main_04.39": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_05.09": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_05.39": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_06.09": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_16.10": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_23.40": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_24.10": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_24.40": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court01-main_25.10": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    },
+    "court02-main_input_video_court02": {
+      "candidates": 0,
+      "model": null,
+      "status": "no_candidates"
+    }
+  },
+  "manifest_sha256": "695d85c3d1689279019e28da5a1c9c5b9cd0725c95d7180c7c727ce7fca8142f",
+  "schema": "tennis.benchmark-reference-lock.v1"
+}
