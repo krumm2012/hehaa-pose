@@ -200,8 +200,8 @@ def build_argument_parser():
     )
     parser.add_argument(
         '--algo2-config',
-        default='configs/dual_view_config.yaml',
-        help='算法2.0双机位配置文件路径，默认 configs/dual_view_config.yaml',
+        default=None,
+        help='算法2.0双机位配置路径，默认读取主配置或 configs/dual_view_config.yaml',
     )
     parser.add_argument(
         '--stream-id', '--stream-profile',

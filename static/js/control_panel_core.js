@@ -422,11 +422,14 @@
         if (playerSel && playerSel.value) {
           startPayload.player_id = playerSel.value;
         }
+        const astraOnce = document.getElementById("astra-once");
+        if (astraOnce?.checked) startPayload.astra_review = true;
         const response = await api("/api/start", {
           method: "POST",
           body: JSON.stringify(startPayload)
         });
         updateStatus(await response.json());
+        if (astraOnce) astraOnce.checked = false;
         if (sessionInput) {
           lastSubmittedSessionName = startPayload.session_name || sessionInput.value;
           sessionInput.value = ensureUniqueSessionName(sessionInput.value, { forceRefresh: true });
@@ -493,13 +496,6 @@
       const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 42;
       log.textContent = logs;
       if (nearBottom) log.scrollTop = log.scrollHeight;
-      const report = $("report-link");
-      if (status.artifacts?.report_url) {
-        report.href = status.artifacts.report_url;
-        report.hidden = false;
-      } else {
-        report.hidden = true;
-      }
       const evidence = $("evidence-link");
       if (status.artifacts?.evidence_manifest_url) {
         evidence.href = status.artifacts.evidence_manifest_url;

@@ -1,0 +1,184 @@
+"""Bounded, opt-in Astra workers for completed local uploads."""
+from concurrent.futures import ThreadPoolExecutor
+import threading
+from urllib.parse import quote
+
+from astra_evidence import manifest_path, read_session
+from astra_review import (_ratings, camera_view, current_coach, event_version, feedback, matching_drill,
+                          pending_reassessment, reassess, replay_baselines, run_review, snapshot, train)
+from astra_transport import configured
+from manual_review_workflow import _load_json, discover_session_paths
+from control_panel.effective_events import load_effective_event_revision
+from analysis_metric_delivery import event_analysis_metrics
+
+
+def _event_summary(event):
+    row = {k: event.get(k) for k in ('event_id', 'source_event_id', 'start_frame', 'contact_frame', 'end_frame',
+                                     'stroke_type', 'phase_counts', 'contact_status', 'human_contact_review',
+                                     'human_practice_score', 'human_coach_review')}
+    timing = event.get('phase_timing') or {}
+    row['seconds'] = timing.get('duration_seconds') if timing.get('basis') == 'media_pts' else None
+    row['measurements'] = [{k: m.get(k) for k in ('key', 'label', 'value', 'unit', 'method_label', 'sample_count')}
+                           for m in event_analysis_metrics(event) if m.get('coach_eligible') is True
+                           and m.get('display_eligible') is not False and m.get('source_frames')]
+    return row
+
+
+class ReviewCenter:
+    def __init__(self, controller):
+        self.controller = controller
+        self.root = (controller.workspace / 'data/analysis_results/control_panel').resolve()
+        self.jobs = {}
+        self._media = None
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='astra')
+
+    def _directory(self, sid):
+        if not isinstance(sid, str) or not sid or '/' in sid or sid.startswith('.'):
+            raise ValueError('无效会话')
+        path = (self.root / sid).resolve()
+        if (path.parent != self.root or path.name != sid or not path.is_dir()
+                or sid in self.controller.training_history.hidden_session_ids()):
+            raise ValueError('此训练记录不可用')
+        return path
+
+    def _set(self, sid, status, stage):
+        with self.lock:
+            self.jobs[sid] = {'status': status, 'stage': stage}
+
+    def _run(self, sid, revision=None):
+        try:
+            path = self._directory(sid)
+            self._set(sid, 'running', '检查原片及逐帧证据')
+            def progress(stage):
+                self._directory(sid)
+                self._set(sid, 'running', stage)
+            if revision:
+                reassess(path, revision, progress)
+            else:
+                run_review(path, progress)
+            self.controller.list_sessions()
+        except (ValueError, RuntimeError) as exc:
+            self._set(sid, 'failed', str(exc)[:180])
+        except Exception:
+            self._set(sid, 'failed', '证据读取或模型响应异常，原有记录已保留')
+        else:
+            self._set(sid, 'completed', '修订重评完成' if revision else '三轮复核完成')
+        self.controller._notify_change()
+
+    def start(self, sid, revision=None):
+        directory = self._directory(sid)
+        if revision is not None:
+            previous = snapshot(directory)
+            if not previous or previous['revision_id'] != revision:
+                raise ValueError('审核版本已变化，请刷新')
+            if not any(map(pending_reassessment, previous['items'])):
+                raise ValueError('没有待重评的人工修订')
+        if not configured():
+            raise ValueError('本机未配置 OPENAI_API_KEY')
+        with self.lock:
+            if self.jobs.get(sid, {}).get('status') in ('running', 'queued'):
+                return self.jobs[sid]
+            self.jobs[sid] = {'status': 'queued', 'stage': '排队中'}
+            self.pool.submit(self._run, sid, revision)
+            return self.jobs[sid]
+
+    def state(self, sid):
+        directory = self._directory(sid)
+        paths = discover_session_paths(directory)
+        with self.lock:
+            job = self.jobs.get(sid, {})
+        result = {'job': job, 'configured': configured(), 'session_id': sid,
+                  'manual': paths['state'].exists() or paths['annotations'].exists(),
+                  'report': '/artifacts/' + quote(str(paths['report'].relative_to(self.controller.workspace)))}
+        doc = _load_json(paths['events'])
+        revision = load_effective_event_revision(paths['events'])
+        source = revision['revision_source'] if revision else 'raw'
+        finalized = source == 'manual'
+        result.update(source=source, camera_view=camera_view(doc), stream_id=doc.get('session', {}).get('stream_id'),
+                      manual_status='finalized' if finalized else ('draft' if result['manual'] else 'none'),
+                      event_revision_id=revision['revision_id'] if revision else None,
+                      events=[_event_summary(e) for e in (revision or doc)['events']],
+                      pending=[], has_media=any(directory.glob('*_evidence_manifest.json')))
+        if finalized:
+            return result
+        state = snapshot(directory, doc)
+        if state:
+            if not revision or event_version(state) != revision['revision_id']:
+                raise ValueError('复核版本已变化，请刷新')
+            result.update({k: state[k] for k in ('revision_id', 'items', 'calls', 'updated_at')})
+            if not result['manual']:
+                result['pending'] = [r['case']['case'] for r in state['items'] if pending_reassessment(r)]
+            players = None
+            replays = replay_baselines(directory,state)
+            result['legacy_geometry'] = state['geometry'].startswith('legacy-')
+            for row in result['items']:
+                if row['advice_active']:
+                    for replay in sorted(replays.values(),key=lambda r:r['updated_at'],reverse=True):
+                        if matching_drill(replay,row):
+                            entry = next(i for i in replay['items'] if i['case']['case']==row['case']['case'])
+                            row['replay_option'] = dict(revision_id=replay['revision_id'],check=current_coach(entry)['check'])
+                            break
+                task = row.get('training')
+                if task:
+                    if players is None:
+                        players = {s['session_id']: s['player_id'] for s in self.controller.list_sessions()}
+                    origin = replays.get(task['baseline_replay']) if task.get('baseline_replay') else state
+                    task['stale'] = (result['manual'] or players.get(sid) != task['player_id'] or not origin
+                                     or _ratings(origin, task['stroke'], task['focus']) != task['baseline'])
+                    for comparison in task['results']:
+                        try:
+                            other = self._directory(comparison['session_id'])
+                            newer = snapshot(other)
+                            other_paths = discover_session_paths(other)
+                            comparison['stale'] = (task['stale'] or not newer or event_version(newer) != comparison['revision_id']
+                                                   or players.get(other.name) != task['player_id']
+                                                   or other_paths['state'].exists() or other_paths['annotations'].exists())
+                        except (ValueError, OSError):
+                            comparison['stale'] = True
+        return result
+
+    def request(self, payload):
+        sid = payload.get('session_id')
+        action = payload.get('operation')
+        if action == 'state':
+            return self.state(sid)
+        directory = self._directory(sid)
+        if action == 'start' and payload.get('send_frames') is True:
+            return self.start(sid)
+        if action == 'reassess' and payload.get('send_frames') is True:
+            if not payload.get('revision_id'):
+                raise ValueError('请刷新并选择需要重评的修订')
+            return self.start(sid, payload['revision_id'])
+        if action == 'feedback':
+            feedback(directory, payload)
+        elif action in ('plan', 'retest'):
+            sessions = {s['session_id']: s for s in self.controller.list_sessions()}
+            target = None
+            if action == 'retest':
+                self._directory(payload.get('target'))
+                target = sessions.get(payload['target'])
+                if not target:
+                    raise ValueError('复测场次不存在')
+            if sid not in sessions:
+                raise ValueError('未找到基线场次')
+            train(directory, payload, sessions[sid], target)
+        else:
+            raise ValueError('请确认仅向 OpenAI 发送所选训练的动作帧和数值证据')
+        self.controller.list_sessions()
+        self.controller._notify_change()
+        return self.state(sid)
+
+    def source(self, sid):
+        directory = self._directory(sid)
+        paths = discover_session_paths(directory)
+        def stamp(video):
+            return tuple(self.controller._file_stamp(p) for p in
+                         (video, paths['events'], paths['frames'], manifest_path(directory)))
+        # Browser seeking issues repeated Range requests. Reuse only a validated, unchanged source.
+        cached = self._media
+        if cached and cached[0] == sid and stamp(cached[1]) == cached[3]:
+            return cached[1], cached[2]
+        _, _, _, _, times, video = read_session(directory)
+        self._media = (sid, video, times, stamp(video))
+        return video, times

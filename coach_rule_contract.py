@@ -3,11 +3,13 @@
 Observation eligibility, a model confidence, historical labels, and manual
 scores cannot approve an automatic rule. Keep capture/review guidance available.
 """
+from observation_policy import finite_number
+
 POLICY_VERSION = 'automatic_coach_v2_validated_rules_only'
 EXCLUSION_REASON = 'automatic_technique_rule_not_independently_validated'
 VALIDATED_TECHNIQUE_RULES = frozenset()
+DIAGNOSTICS_VERSION = 'observable_2d_dual_view_v2_reference_only'
 
-# Pure 2D image-plane & dual-view observable rules (7-point racket + shoulder-spine ratio)
 OBSERVABLE_2D_TECHNIQUE_RULES = frozenset({
     'contact_too_close',
     'limited_arm_extension',
@@ -20,7 +22,6 @@ OBSERVABLE_2D_TECHNIQUE_RULES = frozenset({
 
 OBSERVABLE_2D_THRESHOLDS = {
     'min_arm_extension_deg': 135.0,
-    'good_arm_extension_deg': 148.0,
     'min_brush_angle_deg': 14.0,
     'min_drop_depth_ratio': 0.25,
     'min_contact_lateral_bw': 0.55,
@@ -45,95 +46,97 @@ def automatic_coach_policy(enable_2d_observable=False):
             'accuracy_validated': False}
 
 
+def _observation(summary, key, maximum=None):
+    value = finite_number(summary.get(key))
+    if value is None or value < 0 or (maximum is not None and value > maximum):
+        return None
+    return value
+
+
+def _label(value, spec, unit):
+    return f'{value:{spec}}{unit}' if value is not None else '—'
+
+
 def evaluate_2d_observable_diagnostics(summary):
-    """Evaluate the 5 pure 2D observable biomechanical rules on a swing event summary."""
+    """Compare available 2D observations with review references."""
     t = OBSERVABLE_2D_THRESHOLDS
     rules = []
 
-    # 1. Arm extension at contact (2D elbow angle)
-    elbow_deg = summary.get('contact_elbow_deg')
-    if elbow_deg is not None:
-        ok = elbow_deg >= t['min_arm_extension_deg']
-        good = elbow_deg >= t['good_arm_extension_deg']
+    def add(rule_id, title, observations, value, target, within_reference, note):
+        available = sum(observation is not None for observation in observations)
+        if available == 0:
+            return
+        complete = available == len(observations)
+        if not complete:
+            status = 'insufficient_evidence'
+        else:
+            status = 'within_reference' if within_reference else 'review_reference'
         rules.append({
-            'rule_id': 'limited_arm_extension',
-            'title': '触球持拍臂延展度',
-            'status': 'pass' if good else ('ok' if ok else 'warn'),
-            'value': round(float(elbow_deg), 1),
-            'unit': '°',
-            'target': f"≥{t['min_arm_extension_deg']:.0f}°",
-            'cue': '触球手臂舒展充分' if ok else '挥拍触球时手臂再舒展',
+            'rule_id': rule_id,
+            'title': title,
+            'status': status,
+            'value': value,
+            'target': target,
+            'cue': note if complete else '仅有部分观测，可补看缺失项',
         })
 
-    # 2. 7-point sweet_spot low-to-high brush angle & drop depth
-    brush_deg = summary.get('brush_angle_deg')
-    drop_ratio = summary.get('drop_depth_ratio')
-    if brush_deg is not None or drop_ratio is not None:
-        ok_b = brush_deg is not None and brush_deg >= t['min_brush_angle_deg']
-        ok_d = drop_ratio is not None and drop_ratio >= t['min_drop_depth_ratio']
-        ok = ok_b or ok_d
-        rules.append({
-            'rule_id': 'limited_brush_drop',
-            'title': '7点甜区掉拍头与刷球角',
-            'status': 'pass' if (ok_b and ok_d) else ('ok' if ok else 'warn'),
-            'value': f"{brush_deg or 0:.1f}° / {drop_ratio or 0:.2f}x",
-            'unit': 'deg/肩宽',
-            'target': f"≥{t['min_brush_angle_deg']:.0f}° 或 ≥{t['min_drop_depth_ratio']:.2f}x",
-            'cue': '由下向上掉拍头刷球充分' if ok else '击球前拍头下潜刷球',
-        })
+    elbow = _observation(summary, 'contact_elbow_deg', 180)
+    add('limited_arm_extension', '触球锚点附近的像面肘夹角', [elbow], _label(elbow, '.1f', '°'),
+        f"≥{t['min_arm_extension_deg']:.0f}°",
+        elbow is not None and elbow >= t['min_arm_extension_deg'], '结合原片查看肘、腕和肩是否清晰')
 
-    # 3. Contact lateral distance (7-point sweet_spot / ball vs torso center)
-    lat_bw = summary.get('contact_lateral_bw')
-    if lat_bw is not None:
-        ok = lat_bw >= t['min_contact_lateral_bw']
-        rules.append({
-            'rule_id': 'contact_too_close',
-            'title': '触球横向身前空间',
-            'status': 'pass' if lat_bw >= 0.75 else ('ok' if ok else 'warn'),
-            'value': round(float(lat_bw), 2),
-            'unit': '倍肩宽',
-            'target': f"≥{t['min_contact_lateral_bw']:.2f}x",
-            'cue': '身前横向击球空间充裕' if ok else '击球点离身体远些',
-        })
+    brush = _observation(summary, 'brush_angle_deg', 90)
+    drop = _observation(summary, 'drop_depth_ratio')
+    add('limited_brush_drop', '七点甜区像面轨迹倾角与上升比', [brush, drop],
+        f"{_label(brush, '.1f', '°')} / {_label(drop, '.2f', '×')}",
+        f"≥{t['min_brush_angle_deg']:.0f}° 或 ≥{t['min_drop_depth_ratio']:.2f}×",
+        (brush is not None and brush >= t['min_brush_angle_deg'])
+        or (drop is not None and drop >= t['min_drop_depth_ratio']),
+        '回看甜区轨迹与触球锚点')
 
-    # 4. 2D Shoulder-to-Spine contraction ratio & dual-view turn span
-    rho_delta = summary.get('shoulder_spine_contraction_delta')
-    turn_span = summary.get('dual_view_turn_span_deg')
-    if rho_delta is not None or turn_span is not None:
-        ok_r = rho_delta is not None and rho_delta >= t['min_shoulder_spine_delta']
-        ok_t = turn_span is not None and turn_span >= t['min_dual_view_turn_span_deg']
-        ok = ok_r or ok_t
-        rules.append({
-            'rule_id': 'limited_shoulder_turn',
-            'title': '肩宽/脊柱收缩比与双视图转肩',
-            'status': 'pass' if (ok_r and ok_t) else ('ok' if ok else 'warn'),
-            'value': f"Δρ={rho_delta or 0:.2f} / Δθ={turn_span or 0:.1f}°",
-            'unit': 'ratio/°',
-            'target': f"Δρ≥{t['min_shoulder_spine_delta']:.2f} 或 Δθ≥{t['min_dual_view_turn_span_deg']:.0f}°",
-            'cue': '侧身蓄力与转肩释放充分' if ok else '提前侧身转肩充分引拍',
-        })
+    lateral = _observation(summary, 'contact_lateral_bw')
+    add('contact_too_close', '甜区与躯干中心的像面横向间距', [lateral], _label(lateral, '.2f', '×'),
+        f"≥{t['min_contact_lateral_bw']:.2f}×",
+        lateral is not None and lateral >= t['min_contact_lateral_bw'], '从相同视角复核横向间距')
 
-    # 5. 7-point sweet_spot / wrist whip amplification & sequence
-    whip = summary.get('whip_amplification_ratio')
-    seq_ok = summary.get('wrist_to_racket_sequential')
-    if whip is not None:
-        ok = whip >= t['min_whip_amplification_ratio'] and (seq_ok is not False)
-        rules.append({
-            'rule_id': 'insufficient_whip_release',
-            'title': '甜区/手腕鞭打加速比',
-            'status': 'pass' if (whip >= 2.8 and seq_ok) else ('ok' if ok else 'warn'),
-            'value': f"{whip:.2f}x",
-            'unit': '倍腕速',
-            'target': f"≥{t['min_whip_amplification_ratio']:.1f}x",
-            'cue': '手腕制动释放拍头鞭打极佳' if ok else '放松手腕释放拍头鞭打加速',
-        })
+    shoulder_delta = _observation(summary, 'shoulder_spine_contraction_delta')
+    turn_span = _observation(summary, 'dual_view_turn_span_deg', 90)
+    add('limited_shoulder_turn', '肩宽/躯干长比与双视角肩宽角代理', [shoulder_delta, turn_span],
+        f"Δρ={_label(shoulder_delta, '.2f', '')} / Δθ={_label(turn_span, '.1f', '°')}",
+        f"Δρ≥{t['min_shoulder_spine_delta']:.2f} 或 Δθ≥{t['min_dual_view_turn_span_deg']:.0f}°",
+        (shoulder_delta is not None and shoulder_delta >= t['min_shoulder_spine_delta'])
+        or (turn_span is not None and turn_span >= t['min_dual_view_turn_span_deg']),
+        '回看正面与镜面中肩部关键点')
 
-    warnings = [r for r in rules if r['status'] == 'warn']
+    ratio = _observation(summary, 'whip_amplification_ratio')
+    sequence = summary.get('wrist_to_racket_sequential')
+    sequence = sequence if type(sequence) is bool else None
+    sequence_label = {True: '腕峰未晚于甜区峰一帧以上', False: '腕峰晚于甜区峰一帧以上', None: '—'}
+    add('insufficient_whip_release', '甜区与手腕的像面峰速比及峰序', [ratio, sequence],
+        f"{_label(ratio, '.2f', '×')} / {sequence_label[sequence]}",
+        f"≥{t['min_whip_amplification_ratio']:.1f}×，且腕峰未晚于甜区峰一帧以上",
+        ratio is not None and ratio >= t['min_whip_amplification_ratio'] and sequence is True,
+        '检查速度曲线覆盖和峰值位置')
+
+    complete = [rule for rule in rules if rule['status'] != 'insufficient_evidence']
+    outside = [rule for rule in complete if rule['status'] == 'review_reference']
+    total_rules = 5
+    if not rules:
+        status, cue = 'insufficient_evidence', '本拍证据不足'
+    elif len(complete) < total_rules:
+        status, cue = 'partial_evidence', f'本拍 {len(complete)}/{total_rules} 项参考有完整观测'
+    elif outside:
+        status, cue = 'review_reference', f'{len(outside)} 项偏离二维参考线，可回看原片'
+    else:
+        status, cue = 'within_reference', '所列观测值均在二维参考范围内'
     return {
-        'policy_version': 'observable_2d_dual_view_v1',
-        'approved_rule_count': len(OBSERVABLE_2D_TECHNIQUE_RULES),
+        'policy_version': DIAGNOSTICS_VERSION,
+        'approved_rule_count': len(VALIDATED_TECHNIQUE_RULES),
+        'configured_rule_count': total_rules,
+        'observed_rule_count': len(rules),
+        'complete_rule_count': len(complete),
         'evaluated_rules': rules,
-        'primary_cue': warnings[0]['cue'] if warnings else '本拍2D核心生物力学指标全部达标',
-        'overall_status': 'needs_adjustment' if warnings else 'good',
+        'primary_cue': cue,
+        'overall_status': status,
+        'accuracy_validated': False,
     }
-

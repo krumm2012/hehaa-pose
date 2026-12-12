@@ -1090,6 +1090,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                 thread.join(timeout=2)
 
     def test_backhand_filter_batch_assign_global_profile_and_review(self):
+        from metric_contracts import metric_contract
+
         with TemporaryDirectory() as directory:
             root = Path(directory)
             base = root / "data" / "analysis_results" / "control_panel"
@@ -1099,6 +1101,15 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
             ], start=1):
                 s_dir = base / sid
                 s_dir.mkdir(parents=True)
+                arm = {
+                    "value": 150., "unit": "deg_2d", "observability": "contact_window_2d",
+                    "coach_eligible": True, "source_frames": [19, 20], "sample_count": 2,
+                    "window_evidence": {
+                        "basis": "media_pts", "source_time_qualified": True,
+                        "source_frame_ids": [19, 20], "requested_window": {"anchor_frame_id": 20},
+                    },
+                }
+                arm["contract"] = metric_contract("arm_extension", arm)
                 (s_dir / "test_swing_events.json").write_text(
                     json.dumps({
                         "events": [
@@ -1109,6 +1120,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                                 "start_frame": 10,
                                 "end_frame": 30,
                                 "contact_frame": 20,
+                                "contact_status": "confirmed",
+                                "biomechanics": {"metrics": {"arm_extension": arm}},
                                 "extended_biomechanics": {"racket_head_speed": {"contact_px_s": spd_fh, "max_px_s": spd_fh}},
                                 "analysis_metrics": [
                                     {"key": "shoulder_turn_change", "label": "转肩角度变化", "unit": "deg_2d", "value": turn_fh},
@@ -1182,9 +1195,14 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertEqual(gp["forehand"]["video_presets"]["best"]["session_id"], "session_20261116T100000Z_g2")
 
                 # 4. Verify POST /api/players/global-review (single stroke_side) with mocked transport
+                selection = {
+                    "metric_id": "arm_extension", "reference_labels": ["S0001", "S0002"],
+                    "next_step": "review_frames",
+                }
+                model_choice = [{"message": {"content": json.dumps(selection)}}]
                 with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}), patch(
                     "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-                    return_value={"model": "deepseek-chat", "choices": [{"message": {"content": "【正手评估】测试总评"}}]},
+                    return_value={"model": "deepseek-chat", "choices": model_choice},
                 ):
                     rev_req = urllib.request.Request(
                         f"{base_url}/api/players/global-review",
@@ -1195,7 +1213,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     with urllib.request.urlopen(rev_req) as resp:
                         self.assertEqual(resp.status, 200)
                         rev_data = json.loads(resp.read().decode("utf-8"))
-                        self.assertIn("【正手评估】", rev_data["review_text"])
+                        self.assertIn("S0001 150", rev_data["review_text"])
+                        self.assertEqual(rev_data["evidence_packet"]["metrics"]["arm_extension"]["sample_count"], 2)
                         self.assertEqual(rev_data["stroke_side"], "forehand")
                         self.assertEqual(rev_data["provider"], "deepseek")
                         self.assertEqual(rev_data["model"], "deepseek-chat")
@@ -1214,7 +1233,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertGreaterEqual(len(saved_revs), 1)
                     self.assertEqual(saved_revs[0]["player_id"], pid)
                     self.assertEqual(saved_revs[0]["stroke_side"], "forehand")
-                    self.assertIn("【正手评估】", saved_revs[0]["review_text"])
+                    self.assertEqual(saved_revs[0]["review_text"], rev_data["review_text"])
+                    self.assertEqual(saved_revs[0]["swing_refs"], rev_data["swing_refs"])
                     self.assertIsInstance(saved_revs[0]["session_ids"], list)
                     self.assertIsInstance(saved_revs[0]["evidence_packet"], dict)
 
@@ -1224,7 +1244,7 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     {"OPENAI_API_KEY": "sk-test-openai", "OPENAI_BASE_URL": "https://api.openai.com/v1"},
                 ), patch(
                     "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-                    return_value={"model": "gpt-4o", "choices": [{"message": {"content": "【GPT正手总评】测试"}}]},
+                    return_value={"model": "gpt-4o", "choices": model_choice},
                 ) as mock_gpt:
                     gpt_req = urllib.request.Request(
                         f"{base_url}/api/players/global-review",
@@ -1242,7 +1262,7 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                         gpt_data = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(gpt_data["provider"], "openai")
                         self.assertEqual(gpt_data["model"], "gpt-4o")
-                        self.assertIn("【GPT正手总评】", gpt_data["review_text"])
+                        self.assertIn("S0002 150", gpt_data["review_text"])
                     self.assertEqual(mock_gpt.call_args.kwargs["base_url"], "https://api.openai.com/v1")
                     self.assertEqual(mock_gpt.call_args.kwargs["api_key"], "sk-test-openai")
             finally:

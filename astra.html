@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练复盘 · Tennis Analyzer</title>
+<link rel="stylesheet" href="/static/css/astra.css">
+<script src="/static/js/growth.js" defer></script>
+<script src="/static/js/astra.js" defer></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <a href="/">← 控制台</a><strong>训练复盘</strong>
+  <div class="session-field"><label for="session">训练场次</label><select id="session"></select></div>
+  <button id="reload">刷新</button>
+</div></header>
+<main class="wrap">
+<p id="error" role="alert" hidden></p>
+<div id="overview" hidden>
+  <nav aria-label="复盘视图" class="tabs">
+    <button data-view="review" aria-pressed="true">本场复盘</button>
+    <button data-view="growth" aria-pressed="false">学员成长</button>
+    <details id="tools"><summary>更多工具</summary><div>
+      <button data-view="editor" aria-pressed="false">整段核查与评分</button>
+      <button data-view="snapshot" aria-pressed="false">原始分析快照</button>
+    </div></details>
+    <a id="report" target="_blank" rel="noopener" hidden>独立打开 ↗</a>
+  </nav>
+  <section id="summary" aria-label="当前采用的复盘结果"></section>
+</div>
+<section id="growth" hidden aria-label="学员成长记录"></section>
+<section id="advanced" hidden>
+  <p id="context"></p>
+  <iframe title="整段核查与原始分析" id="legacy"></iframe>
+</section>
+<section id="review">
+<div id="review-start" class="block" hidden><h2>GPT-6.3 Astra 视频复核</h2>
+<p>向 OpenAI 发送本场裁剪动作帧和数值进行动作校订、五维暂评和质检。画面仍可能识别个人，按 API 用量计费。</p>
+<button class="primary" id="run">发送本场动作帧并开始复核</button></div>
+<div id="reassess-panel" class="rerun" hidden><div><b id="reassess-title"></b>
+<small>保留人工帧号和动作，只重新评估与质检。向 OpenAI 发送相关裁剪帧和数值，画面可能识别个人，按 API 用量计费。</small></div>
+<button class="primary" id="reassess">按修订重新评估</button></div>
+<div class="flex notice-row"><button id="drill-link" hidden></button><p id="notice" role="status"></p></div>
+<div id="workspace" hidden>
+<div class="cols">
+<div class="left">
+<section class="media">
+<video controls playsinline id="video" preload="metadata"></video>
+<p id="media-error" hidden></p>
+<div id="transport">
+<div class="controls"><button id="prev" aria-label="上一帧">−1 帧</button><strong id="time"></strong><button id="next" aria-label="下一帧">+1 帧</button></div>
+<div id="anchors" class="flex"></div>
+<details id="evidence"><summary>查看证据帧</summary><div id="frames" class="flex"></div></details>
+</div></section>
+<div class="queue-head"><h2>动作列表</h2><select id="filter" aria-label="筛选拍次">
+<option value="all">全部拍次</option><option value="required">必须复核</option><option value="recommended">建议复核</option>
+<option value="sample">抽查</option><option value="automatic">自动完成</option><option value="reviewed">已人工处理</option>
+<option value="pending">待重评</option><option value="conflict">重评存疑</option></select></div>
+<div id="queue"></div>
+</div>
+<article id="detail"></article>
+</div>
+<div id="usage"></div>
+</div>
+</section>
+</main>
+</body></html>

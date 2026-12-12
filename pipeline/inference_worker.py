@@ -97,13 +97,9 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
         dual_pose_estimator = None
 
         if pipeline.algo2_dual_view:
-            from dual_view_manager import DualViewManager
             from dual_pose_estimator import DualPoseEstimator
 
-            dual_view_mgr = DualViewManager(
-                config_path=pipeline.algo2_config_path,
-                stream_profile=pipeline.roi_profile,
-            )
+            dual_view_mgr = pipeline.dual_view_manager
             dual_pose_estimator = DualPoseEstimator(
                 model_path=pipeline.config.get('yolo_pose_model_path'),
                 dominant_hand=pipeline.swing_analysis_options.get('dominant_hand', 'right'),

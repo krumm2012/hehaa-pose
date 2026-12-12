@@ -52,6 +52,11 @@ echo "[3/3] Running fast Python unit tests..."
   test_queued_video_display.py \
   test_pipeline_performance_controls.py \
   test_effective_config.py \
+  test_astra_review.py \
+  test_effective_swing_events.py \
+  test_player_review_evidence.py \
+  test_benchmark_camera_geometry.py \
+  test_ground_camera_profiles.py \
   test_bench_regression.py
 
 if [[ "${1:-}" == "--bench" ]]; then

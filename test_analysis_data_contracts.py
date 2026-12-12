@@ -15,7 +15,7 @@ class AnalysisDataContractTests(unittest.TestCase):
     def setUp(self):
         self.session = build_session_metadata(
             session_id="court01-test",
-            source="rtsp://admin:secret@192.168.1.191:554/camera",
+            source="rtsp://admin:secret@192.168.1.191:554/camera?token=query-secret#fragment-secret",
             stream_id="court01-main",
             started_at_unix_ns=1_700_000_000_000_000_000,
             config={"threshold": 0.5},

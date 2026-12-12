@@ -21,7 +21,7 @@
           🪞 镜面与人像遮挡标定
         </a>
         <a id="header-player-compare-link" href="/player-compare" target="_blank" rel="noopener" class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(74,222,128,0.12);border:1px solid rgba(74,222,128,0.55);color:var(--text);font-weight:600;">
-          📊 学员挥拍对比 ↗
+          学员成长 ↗
         </a>
         <button id="toggle-sidebar-btn" class="button sidebar-toggle-btn" type="button" aria-controls="settings-sidebar" aria-expanded="true" title="收起或展开右侧参数设置栏">隐藏侧边栏</button>
         <span id="sse-status-badge" class="sse-badge connecting" title="实时事件流推送通道状态">🟡 连接中…</span>
@@ -106,7 +106,7 @@
                     <option value="default">默认球员</option>
                   </select>
                   <button id="add-player-btn" class="toolbar-btn toolbar-btn-icon" type="button" title="新增球员档案">+</button>
-                  <button id="toggle-player-compare-btn" class="toolbar-btn" type="button" title="在新页面打开同人跨会话挥拍趋势对比">历史对比 ↗</button>
+                  <a class="toolbar-btn" id="astra-center" href="/astra" target="_blank" rel="noopener">训练复盘 ↗</a>
                 </div>
               </div>
               <div class="swings-toolbar-group">
@@ -416,6 +416,9 @@
                 </span>
               </div>
               <input id="output_dir" type="hidden" value="data/analysis_results/control_panel">
+              <label class="field wide"><span><input type="checkbox" id="astra-once" autocomplete="off"> 本次录像结束后自动进行 Astra 三轮复核</span>
+                <small>限已绑定机位的本地录像。向 OpenAI 发送裁剪动作帧和数值，按 API 用量计费。在训练复盘页查看结果。</small>
+              </label>
             </div>
           </div>
         </form>
@@ -428,7 +431,6 @@
             </div>
             <div class="actions">
               <a id="evidence-link" class="button ghost" target="_blank" hidden>打开证据清单</a>
-              <a id="report-link" class="button ghost" target="_blank" hidden>打开 Swing 页面</a>
             </div>
           </div>
           <div class="run-summary">

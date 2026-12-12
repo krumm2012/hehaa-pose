@@ -121,3 +121,6 @@ data/tennis_sessions.db*
 
 # benchmark run outputs (manifest.json stays tracked)
 benchmarks/runs/
+
+# Isolated reanalysis evidence, never counted as a new training session
+/data/analysis_results/reprocess/

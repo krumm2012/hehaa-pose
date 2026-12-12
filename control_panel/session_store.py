@@ -21,7 +21,9 @@ from control_panel.db_store import (
     normalize_stroke_side,
     SessionDatabase,
 )
+from control_panel.effective_events import effective_review_signature, load_effective_event_revision
 from control_panel.player_history import PlayerHistoryWorkflow
+from control_panel.training_ledger import TrainingLedger
 from control_panel.settings import _session_capture_time
 from control_panel.trajectory_refiner import SessionTrajectoryCache, refine_swing_trajectory
 from manual_review_workflow import (
@@ -45,12 +47,13 @@ class SessionStore:
         self._state_lock = state_lock
         self._artifacts_provider = artifacts_provider
         self._cache_lock = threading.Lock()
-        self._session_events_cache: Dict[str, Tuple[Tuple[int, int], Dict[str, Any]]] = {}
+        self._session_events_cache: Dict[str, Tuple[tuple, Dict[str, Any]]] = {}
         self._session_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._file_hash_cache: Dict[Tuple[str, int, int], str] = {}
         self._trajectory_cache = SessionTrajectoryCache()
         self.db = SessionDatabase(self.workspace / "data" / "tennis_sessions.db")
         self.history = PlayerHistoryWorkflow(self.workspace, self.db)
+        self.ledger = TrainingLedger(self.db, self.workspace)
 
     def _file_sha256(self, raw_source: str) -> Optional[str]:
         """Compute cached SHA-256 of a local video source if it exists on disk."""
@@ -232,14 +235,17 @@ class SessionStore:
         try:
             st = target_file.stat()
             file_sig = (int(st.st_mtime_ns), int(st.st_size))
+            file_ctime = st.st_ctime_ns
         except OSError:
-            file_sig = None
+            file_sig = file_ctime = None
 
+        review_sig = effective_review_signature(target_file)
+        cache_sig = (file_sig, file_ctime, review_sig)
         cache_key = f"{target_file}::{resolved_sid or ''}"
         if file_sig is not None:
             with self._cache_lock:
                 cached = self._session_events_cache.get(cache_key)
-                if cached is not None and cached[0] == file_sig:
+                if cached is not None and cached[0] == cache_sig:
                     return dict(cached[1])
 
         try:
@@ -254,9 +260,11 @@ class SessionStore:
             }
 
         raw_events = data.get("events", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        revision = load_effective_event_revision(target_file, signature=review_sig)
+        effective_events = revision["events"] if revision is not None else raw_events
         processed_events = []
-        for ev in raw_events:
-            event_item = normalize_swing_event_for_delivery(ev)
+        for ev in effective_events:
+            event_item = dict(ev) if revision is not None else normalize_swing_event_for_delivery(ev)
             clip_rel = ev.get("clip_path")
             if clip_rel and session_dir:
                 clip_path = (session_dir / clip_rel) if not Path(clip_rel).is_absolute() else Path(clip_rel)
@@ -282,13 +290,15 @@ class SessionStore:
             "session_id": resolved_sid,
             "events": processed_events,
             "total_events": len(processed_events),
+            "event_revision_id": revision["revision_id"] if revision is not None else None,
+            "event_revision_source": revision["revision_source"] if revision is not None else "raw",
             "summary": summary,
         }
         if file_sig is not None:
             with self._cache_lock:
                 if len(self._session_events_cache) >= 32:
                     self._session_events_cache.pop(next(iter(self._session_events_cache)))
-                self._session_events_cache[cache_key] = (file_sig, result)
+                self._session_events_cache[cache_key] = (cache_sig, result)
             if resolved_sid and not read_only_history:
                 try:
                     ts = _session_capture_time(session_dir) if session_dir else target_file.stat().st_mtime
@@ -297,7 +307,7 @@ class SessionStore:
                         session_id=resolved_sid,
                         display_time=disp,
                         timestamp=ts,
-                        events=processed_events,
+                        events=raw_events,
                         json_mtime_ns=file_sig[0],
                         json_size=file_sig[1],
                         session_dir=str(session_dir) if session_dir else None,
@@ -331,11 +341,12 @@ class SessionStore:
             events_files = list(d.glob("*_swing_events.json"))
             manifest_files = list(d.glob("*_evidence_manifest.json"))
 
-            ev_sig = None
+            ev_sig = ev_ctime = None
             if events_files:
                 try:
                     ev_st = events_files[0].stat()
                     ev_sig = (int(ev_st.st_mtime_ns), int(ev_st.st_size))
+                    ev_ctime = ev_st.st_ctime_ns
                 except OSError:
                     ev_sig = None
 
@@ -347,7 +358,8 @@ class SessionStore:
                 except OSError:
                     mf_sig = None
 
-            meta_sig = (ev_sig, mf_sig)
+            review_sig = effective_review_signature(events_files[0]) if events_files else None
+            meta_sig = (ev_sig, ev_ctime, mf_sig, review_sig)
             with self._cache_lock:
                 cached_meta = self._session_meta_cache.get(d.name)
             if cached_meta is not None and cached_meta.get("sig") == meta_sig:
@@ -424,6 +436,11 @@ class SessionStore:
                     except Exception:
                         pass
 
+            if events_files and ev_list is not None:
+                revision = load_effective_event_revision(events_files[0], signature=review_sig)
+                if revision is not None:
+                    event_count = len(revision["events"])
+
             meta_data = {
                 "session_id": d.name,
                 "display_time": display_time,
@@ -474,7 +491,11 @@ class SessionStore:
                 del self._session_meta_cache[k]
 
         sessions.sort(key=lambda s: s["timestamp"], reverse=True)
+        self.ledger.sync(sessions)
         return sessions
+
+    def growth(self, player_id, session_id=None):
+        return self.ledger.timeline(player_id, self.list_sessions(), session_id)
 
     def list_players(self) -> List[Dict[str, Any]]:
         return self.db.list_players(exclude_session_ids=self.history.hidden_session_ids())
@@ -565,12 +586,20 @@ class SessionStore:
         frames_by_sid: Dict[str, Dict[int, Dict[str, Any]]] = {}
         items: List[Dict[str, Any]] = []
         tier_counts = {"A": 0, "B": 0, "C": 0}
+        requested: Dict[str, set] = {}
+        for sw in swings:
+            requested.setdefault(sw["session_id"], set()).add(sw["event_id"])
+        records = self.db.get_swing_event_records(requested)
         for sw in swings:
             sid = str(sw["session_id"])
             eid = int(sw["event_id"])
-            rec = self.db.get_swing_event_record(sid, eid)
+            rec = records.get((sid, eid))
             if rec is None:
                 continue
+            payload = json.loads(rec["payload_json"])
+            if payload.get("event_revision_id") != sw.get("event_revision_id"):
+                continue
+            rec["payload"] = payload
             if sid not in frames_by_sid:
                 s_dir = self._resolve_session_dir(sid, rec.get("session_dir"))
                 frames_by_sid[sid] = self._trajectory_cache.load_frames_index(s_dir)
@@ -648,7 +677,9 @@ class SessionStore:
         with self._cache_lock:
             for sid in moved_or_deleted:
                 self._session_meta_cache.pop(sid, None)
-                self._session_events_cache.pop(sid, None)
+            for key, (_, events) in list(self._session_events_cache.items()):
+                if events.get("session_id") in moved_or_deleted:
+                    self._session_events_cache.pop(key)
 
         return {
             "ok": True,

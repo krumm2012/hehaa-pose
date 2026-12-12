@@ -8,6 +8,8 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from control_panel.effective_events import event_reference
+
 import numpy as np
 
 try:
@@ -266,6 +268,11 @@ def refine_swing_trajectory(
             payload = {}
     payload = payload or {}
 
+    event_refs = event_reference(payload)
+    published = event_refs["event_revision_id"] is not None
+    contact_anchor = (payload.get("manual_anchor_evidence") or {}).get("anchors", {}).get("contact_frame", {})
+    unavailable_anchor = published and (cf not in frames_index or contact_anchor.get("status") in ("missing", "ambiguous"))
+
     raw_metrics = {
         m["key"]: m.get("value")
         for m in (payload.get("analysis_metrics") or [])
@@ -284,10 +291,12 @@ def refine_swing_trajectory(
     fids = [fid for fid in range(w_start, w_end + 1) if fid in frames_index]
     n = len(fids)
 
-    if n < 3:
+    if n < 3 or unavailable_anchor:
         return {
             "available": False,
-            "reason": "该会话缺少逐帧轨迹文件 (*_frames.jsonl) 或帧数不足",
+            "reason": ("定稿的触球帧缺少可定位的逐帧观测" if unavailable_anchor
+                       else "该会话缺少逐帧轨迹文件 (*_frames.jsonl) 或帧数不足"),
+            **event_refs,
             "event_id": eid,
             "session_id": event_row.get("session_id"),
             "stroke_type": stroke_type,
@@ -459,7 +468,10 @@ def refine_swing_trajectory(
     wr_slice = wr_spd[search_lo : search_hi + 1]
     wr_peak_idx = int(search_lo + int(np.nanargmax(wr_slice))) if np.isfinite(wr_slice).any() else cf_idx
 
-    if best_ball_idx is not None:
+    if published:
+        refined_cf_idx = cf_idx
+        anchor_cue = "published_review"
+    elif best_ball_idx is not None:
         # Arm-extension guard: do not drag an already-aligned arm-extension peak into follow-through fold
         arm_at_orig = sm_arm[cf_idx]
         arm_at_cand = sm_arm[best_ball_idx]
@@ -520,6 +532,7 @@ def refine_swing_trajectory(
         "tier": tier,
         "weight": weight,
         "anchor_cue": anchor_cue,
+        **event_refs,
         "old_contact_frame": cf,
         "refined_contact_frame": refined_cf,
         "shift_frames": int(refined_cf - cf),

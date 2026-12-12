@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import unquote, urlsplit
 
 from control_panel.settings import MAX_REQUEST_BYTES, MAX_VIDEO_BYTES, VIDEO_SUFFIXES
+from control_panel.report_workbench import archive_view, report_mode, report_session, workbench_url
 from manual_review_workflow import MAX_ANNOTATION_BYTES, llm_review_request_is_local
 
 if TYPE_CHECKING:
@@ -159,6 +160,19 @@ def create_handler(controller: LocalPipelineController):
                         self._handle_sse()
                 elif path == "/":
                     self._send_file(controller.frontend_path, "text/html", head_only=head_only)
+                elif path == "/astra":
+                    self._send_file(controller.workspace / "astra.html", "text/html", no_cache=True, head_only=head_only)
+                elif path in ("/api/astra/video", "/api/astra/timeline"):
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        self.send_error(HTTPStatus.FORBIDDEN)
+                        return
+                    from urllib.parse import parse_qs, urlsplit
+                    sid = parse_qs(urlsplit(self.path).query).get("session_id", [""])[0]
+                    video, times = controller.review_center.source(sid)
+                    if path.endswith("/video"):
+                        self._send_file(video, no_cache=True, head_only=head_only)
+                    else:
+                        self._send_json(times, head_only=head_only)
                 elif path == "/ground-calibration":
                     self._send_file(controller.workspace / 'ground_calibration.html', 'text/html', head_only=head_only)
                 elif path == '/api/ground/lane2-reference':
@@ -220,6 +234,12 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.list_duplicate_sessions(player_id=p_id), head_only=head_only)
                 elif path == "/api/players":
                     self._send_json({"players": controller.list_players()}, head_only=head_only)
+                elif path == "/api/players/growth":
+                    from urllib.parse import parse_qs, urlsplit
+                    query = parse_qs(urlsplit(self.path).query)
+                    self._send_json(controller.player_growth(query.get("player_id", [""])[0],
+                                                             query.get("session_id", [None])[0]),
+                                    head_only=head_only)
                 elif path == "/api/players/compare":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
@@ -349,17 +369,26 @@ def create_handler(controller: LocalPipelineController):
                     artifact = controller.artifact_path(
                         path[len("/artifacts/") :]
                     )
+                    mode = report_mode(self.path)
+                    report_sid = report_session(controller, artifact, mode) if artifact.suffix.lower() == ".html" else None
+                    if report_sid and mode not in ("snapshot", "editor"):
+                        self.send_response(HTTPStatus.FOUND)
+                        self.send_header("Location", workbench_url(report_sid))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
                     if (
                         artifact.is_file()
                         and artifact.suffix.lower() == ".html"
-                        and artifact.stat().st_size <= _MAX_INJECTED_HTML_BYTES
+                        and (report_sid or artifact.stat().st_size <= _MAX_INJECTED_HTML_BYTES)
                     ):
                         try:
                             raw_html = artifact.read_text(encoding="utf-8")
                         except UnicodeDecodeError:
                             self._send_file(artifact, head_only=head_only)
                         else:
-                            rendered = _inject_workbench_back_link(raw_html)
+                            rendered = (archive_view(raw_html, report_sid, mode) if report_sid
+                                        else _inject_workbench_back_link(raw_html))
                             self._send_bytes(
                                 rendered.encode("utf-8"),
                                 "text/html; charset=utf-8",
@@ -396,6 +425,7 @@ def create_handler(controller: LocalPipelineController):
                 return
 
             allowed_paths = {
+                "/api/astra",
                 "/api/preview",
                 "/api/start",
                 "/api/prepare",
@@ -445,7 +475,12 @@ def create_handler(controller: LocalPipelineController):
                         else MAX_REQUEST_BYTES
                     )
                 )
-                if path == "/api/preview":
+                if (path == "/api/astra" or (path == "/api/start" and payload.get("astra_review") is True)) and not llm_review_request_is_local(self.headers):
+                    self._send_json({"error": "llm_requires_local_json_request"}, status=HTTPStatus.FORBIDDEN)
+                    return
+                if path == "/api/astra":
+                    self._send_json(controller.review_center.request(payload))
+                elif path == "/api/preview":
                     image = controller.preview(payload)
                     self._send_bytes(
                         image,

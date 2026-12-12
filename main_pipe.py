@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 from motion_time_contract import REFERENCE_HZ, POLICY_VERSION as MOTION_TIME_POLICY
 
+from camera_geometry import applied_camera_geometry
 from analysis_data_contracts import (
     SOURCE_TIME_SCHEMA_VERSION,
     build_session_metadata,
@@ -557,6 +558,14 @@ class MultiprocessPipeline:
                 f"⚠️ [ROI] 未启用裁剪: {self.roi_profile.reason}"
                 f" | {self.roi_profile.source}"
             )
+        self.dual_view_manager = None
+        if self.algo2_dual_view:
+            from dual_view_manager import DualViewManager
+
+            self.dual_view_manager = DualViewManager(
+                config_path=self.algo2_config_path,
+                stream_profile=self.roi_profile,
+            )
         racket_model_metadata = {}
         if self.racket_pose_config['mode'] != 'legacy':
             from racket_pose_detector import model_digest
@@ -603,6 +612,10 @@ class MultiprocessPipeline:
             self.session_metadata['ground_calibration'] = self.ground_reference.calibration
             if ground.get('application'):
                 self.session_metadata['ground_calibration_application'] = ground['application']
+        self.session_metadata['camera_geometry'] = applied_camera_geometry(
+            self.roi_profile, self.config, self.dual_view_manager, self.ground_reference,
+            target_stream_id=self.stream_id,
+        )
         print(
             f"🗂️ [Session] {self.session_id}"
             + (

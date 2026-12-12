@@ -12,7 +12,6 @@
     const gridFocusX = { 0: 76, 1: 76, 2: 76, 3: 76 };
 
     let latestCompareSessions = [];
-    let latestPersonalAttribution = null;
     let selectedCompareSessionA = "";
     let selectedCompareSessionB = "";
     let compareCropMode = "front_focus"; // "front_focus" | "back_focus" | "raw"
@@ -31,6 +30,8 @@
     let activeTrajectoryIndex = -1;
     let selectedRadarSwingKey = ""; // "" = global overview, or "${session_id}#${event_id}"
     let selectedGlobalAiChoice = "deepseek::deepseek-chat";
+    let pendingGlobalAiReview = null;
+    const GLOBAL_REVIEW_LABEL = "生成 AI 历史复盘";
 
     const COMPARE_STROKES = Object.freeze({
       forehand: { label: "正手", prefix: "正", accent: "#38bdf8" },
@@ -49,8 +50,8 @@
       { key: "preparation_knee_flexion", label: "准备期屈膝角", unit: "°", refMax: 175, higherBetter: false },
       { key: "arm_extension", label: "持拍侧肘伸展", unit: "°", refMax: 170, higherBetter: true },
       { key: "contact_lateral_distance", label: "触球离体距离", unit: "bw", refMax: 1.5, higherBetter: true },
-      { key: "weight_transfer", label: "躯干重心横移", unit: "bw", refMax: 0.8, higherBetter: true },
-      { key: "balance_drift", label: "回位期重心漂移", unit: "bw", refMax: 0.6, higherBetter: false },
+      { key: "weight_transfer", label: "躯干中心像面位移", unit: "bw", refMax: 0.8, higherBetter: true },
+      { key: "balance_drift", label: "回位段躯干中心像面位移", unit: "bw", refMax: 0.6, higherBetter: false },
       { key: "racket_max_speed", label: "拍框峰值速度", unit: "px/s", refMax: 1800, higherBetter: true },
     ];
 
@@ -60,8 +61,8 @@
       { key: "arm_extension", label: "持拍侧肘伸展", unit: "°" },
       { key: "preparation_knee_flexion", label: "准备期屈膝角", unit: "°" },
       { key: "contact_lateral_distance", label: "触球离体距离", unit: "bw" },
-      { key: "weight_transfer", label: "躯干重心横移", unit: "bw" },
-      { key: "balance_drift", label: "回位期重心漂移", unit: "bw" },
+      { key: "weight_transfer", label: "躯干中心像面位移", unit: "bw" },
+      { key: "balance_drift", label: "回位段躯干中心像面位移", unit: "bw" },
       { key: "racket_max_speed", label: "拍框峰值速度", unit: "px/s" },
       { key: "consistency_index", label: "动作定型度", unit: "%" },
     ];
@@ -326,23 +327,17 @@
       }
 
       if (preset === "best_worst_4") {
-        const withMedia = pool.filter(sw => sw.clip_url || sw.impact_freeze_url);
-        const src = withMedia.length ? withMedia : pool;
-        const ranked = [...src].sort((a, b) => {
-          const sa = a.racket_max_speed_px_s ?? ((a.arm_extension || 0) + (a.shoulder_turn_change || 0));
-          const sb = b.racket_max_speed_px_s ?? ((b.arm_extension || 0) + (b.shoulder_turn_change || 0));
-          return sa - sb;
+        const ranked = pool.filter(sw => Number.isFinite(sw.racket_max_speed_px_s))
+          .sort((a, b) => a.racket_max_speed_px_s - b.racket_max_speed_px_s);
+        const samples = [ranked.at(-1), ranked.at(-2), ranked[0], ranked[1]];
+        const titles = ["峰值较高", "较高对照", "峰值较低", "较低对照"];
+        return titles.map((title, i) => {
+          const sw = samples[i];
+          return {
+            label: `${sideName} · ${sw ? title + " · " + Math.round(sw.racket_max_speed_px_s) + " px/s" : "暂无拍框峰值对照"}`,
+            side: sideKey, sessionId: sw?.session_id || "", eventId: sw?.event_id ?? 0,
+          };
         });
-        const best1 = ranked[ranked.length - 1] || null;
-        const best2 = ranked[Math.max(0, ranked.length - 2)] || best1;
-        const worst1 = ranked[0] || null;
-        const worst2 = ranked[Math.min(ranked.length - 1, 1)] || worst1;
-        return [
-          mkSlot(`${sideName} · 最佳发力 #1`, best1),
-          mkSlot(`${sideName} · 次佳对照 #2`, best2),
-          mkSlot(`${sideName} · 最弱待改 #1`, worst1),
-          mkSlot(`${sideName} · 偏弱对照 #2`, worst2),
-        ];
       }
 
       // Default: "conflict_4" — cross-session discrepancy across same stroke side
@@ -364,60 +359,6 @@
         globalSlots = buildDefaultGlobalSlots(sideKey, preset === "custom_2x2" ? "conflict_4" : preset);
       }
       renderSingleStrokeDashboard(sideKey);
-    }
-
-    function jumpGridToConflictSessions(minSid, maxSid, metricKey, metricLabel) {
-      const sideKey = activeStrokeSide();
-      const sideData = globalProfileData?.[sideKey] || {};
-      const pool = sideData.swings || [];
-      if (!pool.length) return;
-
-      const pickRepInSession = (sid) => {
-        const group = pool.filter(sw => sw.session_id === sid);
-        if (!group.length) return null;
-        const withMedia = group.filter(sw => sw.clip_url || sw.impact_freeze_url);
-        const src = withMedia.length ? withMedia : group;
-        const vals = src.map(sw => sw[metricKey]).filter(v => v != null);
-        if (!vals.length) return src[0];
-        vals.sort((a, b) => a - b);
-        const med = vals[Math.floor(vals.length / 2)];
-        return src.reduce((best, cur) => (
-          Math.abs((cur[metricKey] ?? med) - med) < Math.abs((best[metricKey] ?? med) - med) ? cur : best
-        ), src[0]);
-      };
-
-      const minSw = pickRepInSession(minSid);
-      const maxSw = pickRepInSession(maxSid);
-      const otherSids = [];
-      (sideData.trend_series || []).forEach(pt => {
-        if (pt.session_id !== minSid && pt.session_id !== maxSid) otherSids.push(pt.session_id);
-      });
-      const midSw1 = otherSids.length ? pickRepInSession(otherSids[0]) : minSw;
-      const midSw2 = otherSids.length > 1 ? pickRepInSession(otherSids[otherSids.length - 1]) : maxSw;
-
-      const picked = [minSw, midSw1, midSw2, maxSw];
-      const labels = [
-        `最低 ${metricLabel} 场`,
-        `中间对照 A`,
-        `中间对照 B`,
-        `最高 ${metricLabel} 场`,
-      ];
-      globalGridPreset = "custom_2x2";
-      if (TREND_METRIC_OPTIONS.some(m => m.key === metricKey)) {
-        globalTrendMetricKey = metricKey;
-      }
-      globalSlots = [0, 1, 2, 3].map(i => {
-        const sw = picked[i];
-        return {
-          label: labels[i],
-          side: sideKey,
-          sessionId: sw?.session_id || "",
-          eventId: sw?.event_id || 0,
-        };
-      });
-      renderSingleStrokeDashboard(sideKey);
-      const sec = document.getElementById("grid-2x2-section");
-      if (sec?.scrollIntoView) sec.scrollIntoView({ behavior: "smooth", block: "start" });
     }
 
     function setGlobalCropMode(mode) {
@@ -598,11 +539,13 @@
           </div>
           <div style="display:flex; flex-direction:column; font-size:11px; color:var(--muted); margin-top:6px; gap:2px; line-height:1.4;">
             <div style="display:flex; justify-content:space-between; align-items:center; gap:4px;">
-              <span>${escapeHtml(sw.display_time)} · 触球 ${sw.contact_frame ?? "—"}F</span>
+              <span>${escapeHtml(sw.display_time)} · 触球${sw.contact_status === "confirmed" ? "" : "候选"} ${sw.contact_frame ?? "—"}F</span>
               <button type="button" class="button" style="min-height:22px; padding:0 7px; font-size:10.5px;" onclick="openTrajectoryModal('${escapeHtml(sw.session_id)}', ${sw.event_id})" title="查看本拍逐帧平滑拟合曲线与异常剔除明细">📈 拟合曲线</button>
             </div>
             <span>转肩 ${turnVal} · 分离 ${sepVal} · 肘角 ${extVal}</span>
             <span>屈膝 ${kneeVal} · 拍速 ${spdVal}</span>
+            ${sw.astra_status ? `<a href="/astra?session_id=${encodeURIComponent(sw.session_id)}&case=${Number(sw.astra_case || sw.event_id)}" target="_blank" rel="noopener">${sw.review_action ? "人工已审核" : sw.astra_status === "uncertain" ? "待人工复核" : "Astra 暂定"} · 查看证据 ↗</a>` : ""}
+            ${sw.review_suggestion ? `<span>${escapeHtml(sw.review_suggestion)}</span>` : ""}
           </div>
         </div>
       `;
@@ -703,154 +646,6 @@
       renderSingleStrokeDashboard(sideKey);
       const sec = document.getElementById("grid-2x2-section");
       if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
-
-    function computeFittedPersonalAttribution(sideKey, sideData) {
-      const swings = sideData?.swings || [];
-      const trajMap = buildTrajMapForSide(sideKey);
-      const hasFitted = trajMap.size > 0;
-      if (!hasFitted) {
-        return { ...(sideData.personal_attribution || {}), fitted: false };
-      }
-      const valid = [];
-      swings.forEach(sw => {
-        const key = `${sw.session_id}#${sw.event_id}`;
-        const diag = trajMap.get(key) || null;
-        if (diag && diag.tier === "C") return;
-        const vals = getSwingRadarValues(sw, diag);
-        if (vals.racket_max_speed != null && Number.isFinite(vals.racket_max_speed)) {
-          valid.push({ sw, vals });
-        }
-      });
-      if (valid.length < 4) {
-        return { ...(sideData.personal_attribution || {}), fitted: false };
-      }
-      valid.sort((a, b) => b.vals.racket_max_speed - a.vals.racket_max_speed);
-      const k = Math.max(2, Math.floor(valid.length * 0.25));
-      const topGrp = valid.slice(0, k);
-      const botGrp = valid.slice(valid.length - k);
-      const topSpd = medianOfNums(topGrp.map(x => x.vals.racket_max_speed));
-      const botSpd = medianOfNums(botGrp.map(x => x.vals.racket_max_speed));
-
-      const specs = [
-        { key: "shoulder_turn_change", label: "转肩角度变化", unit: "°" },
-        { key: "preparation_knee_flexion", label: "准备期屈膝角", unit: "°" },
-        { key: "arm_extension", label: "持拍侧肘伸展", unit: "°" },
-        { key: "hip_shoulder_separation", label: "肩髋分离角", unit: "°" },
-        { key: "weight_transfer", label: "躯干重心横移", unit: "bw" },
-        { key: "takeback_depth", label: "镜面引拍深度", unit: "" },
-      ];
-      const factors = [];
-      specs.forEach(sp => {
-        const allV = valid.map(x => x.vals[sp.key]).filter(v => v != null && Number.isFinite(v)).sort((a, b) => a - b);
-        const tV = topGrp.map(x => x.vals[sp.key]).filter(v => v != null && Number.isFinite(v));
-        const bV = botGrp.map(x => x.vals[sp.key]).filter(v => v != null && Number.isFinite(v));
-        if (allV.length < 4 || !tV.length || !bV.length) return;
-        const tMed = medianOfNums(tV);
-        const bMed = medianOfNums(bV);
-        const q1 = allV[Math.floor(allV.length * 0.25)];
-        const q3 = allV[Math.floor(allV.length * 0.75)];
-        const spread = Math.max(q3 - q1, Math.abs(medianOfNums(allV)) * 0.08, 1e-3);
-        const delta = tMed - bMed;
-        const effect = Math.abs(delta) / spread;
-        factors.push({
-          key: sp.key,
-          label: sp.label,
-          unit: sp.unit,
-          top_median: Number(tMed.toFixed(2)),
-          bottom_median: Number(bMed.toFixed(2)),
-          delta: Number(delta.toFixed(2)),
-          effect_ratio: Number(effect.toFixed(2)),
-        });
-      });
-      factors.sort((a, b) => b.effect_ratio - a.effect_ratio);
-      const top2 = factors.slice(0, 2);
-      const top2Str = top2.map(f => {
-        const sign = f.delta >= 0 ? "+" : "";
-        return `【${f.label}】（好球 ${f.top_median}${f.unit} vs 弱球 ${f.bottom_median}${f.unit}，差异 ${sign}${f.delta}${f.unit}）`;
-      }).join(" 与 ");
-      return {
-        available: true,
-        fitted: true,
-        sample_count: valid.length,
-        insight: `基于拟合修复后的 ${valid.length} 拍有效样本（已剔除 Tier C 误切）：前 25% 高质球（拍速中位 ${Math.round(topSpd)} px/s）相比后 25% 弱球（${Math.round(botSpd)} px/s），差异最显著的发力开关是 ${top2Str || "各维度较接近"}。`,
-        factors,
-      };
-    }
-
-    function buildBiomechanicalFlaws(sideKey, sideData) {
-      const swings = sideData?.swings || [];
-      const trajMap = buildTrajMapForSide(sideKey);
-      const valid = [];
-      swings.forEach(sw => {
-        const key = `${sw.session_id}#${sw.event_id}`;
-        const diag = trajMap.get(key) || null;
-        if (diag && diag.tier === "C") return;
-        const vals = getSwingRadarValues(sw, diag);
-        valid.push({ sw, vals });
-      });
-      const n = valid.length;
-      if (!n) return { total: 0, flaws: [] };
-      const mid = Math.floor(n / 2);
-
-      const rules = [
-        {
-          id: "low_sep",
-          label: "肩髋分离不足 (< 10° · 缺少髋先肩后蓄力)",
-          check: ({ vals }) => vals.hip_shoulder_separation != null && vals.hip_shoulder_separation < 10.0,
-        },
-        {
-          id: "low_turn",
-          label: "转肩幅度偏小 (< 30° · 侧身蓄力不够充分)",
-          check: ({ vals }) => vals.shoulder_turn_change != null && vals.shoulder_turn_change < 30.0,
-        },
-        {
-          id: "shallow_knee",
-          label: "准备期屈膝偏浅 (< 35° · 下肢蹬转不足)",
-          check: ({ vals }) => vals.preparation_knee_flexion != null && vals.preparation_knee_flexion < 35.0,
-        },
-        {
-          id: "bent_elbow",
-          label: "触球略缩肘 (< 155° · 击球点偏挤)",
-          check: ({ vals }) => vals.arm_extension != null && vals.arm_extension < 155.0,
-        },
-        {
-          id: "high_drift",
-          label: "回位期重心漂移偏大 (> 0.45 bw · 随挥失衡)",
-          check: ({ sw }) => sw.balance_drift != null && Number(sw.balance_drift) > 0.45,
-        },
-        {
-          id: "low_weight",
-          label: "躯干迎前横移偏小 (< 0.40 bw · 重心未压前)",
-          check: ({ vals }) => vals.weight_transfer != null && vals.weight_transfer < 0.40,
-        },
-      ];
-
-      const flaws = [];
-      rules.forEach(r => {
-        const hits = valid.map(x => (r.check(x) ? 1 : 0));
-        const cnt = hits.reduce((a, b) => a + b, 0);
-        if (!cnt) return;
-        const rate = Math.round((cnt / n) * 1000) / 10;
-        let earlyRate = null, recentRate = null, deltaPct = null;
-        if (n >= 4 && mid > 0) {
-          const eCnt = hits.slice(0, mid).reduce((a, b) => a + b, 0);
-          const rCnt = hits.slice(mid).reduce((a, b) => a + b, 0);
-          earlyRate = Math.round((eCnt / mid) * 1000) / 10;
-          recentRate = Math.round((rCnt / (n - mid)) * 1000) / 10;
-          deltaPct = Math.round((recentRate - earlyRate) * 10) / 10;
-        }
-        flaws.push({
-          label: r.label,
-          count: cnt,
-          rate_pct: rate,
-          early_rate_pct: earlyRate,
-          recent_rate_pct: recentRate,
-          delta_pct: deltaPct,
-        });
-      });
-      flaws.sort((a, b) => b.rate_pct - a.rate_pct);
-      return { total: n, flaws };
     }
 
     function buildSingleSideRadarSvg(sideKey, sideData, accentColor) {
@@ -992,8 +787,8 @@
         const diag = trajMap.get(key) || null;
         const vals = getSwingRadarValues(sw, diag);
         const isSel = key === selectedRadarSwingKey;
-        const tier = diag?.tier || "A";
-        const tierColor = tier === "A" ? "#4ade80" : (tier === "B" ? "#fbbf24" : "#f87171");
+        const tier = diag?.tier || null;
+        const tierColor = tier === "A" ? "#4ade80" : (tier === "B" ? "#fbbf24" : (tier === "C" ? "#f87171" : "#94a3b8"));
         const swColor = tier === "C" ? "#f87171" : accentColor;
         const swFill = tier === "C" ? "rgba(248,113,113,0.16)" : (accentColor === "#38bdf8" ? "rgba(56,189,248,0.22)" : "rgba(74,222,128,0.22)");
         const swPoly = RADAR_8_AXES.map((ax, i) => {
@@ -1006,7 +801,7 @@
             <div style="display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:2px; font-size:11px;">
               <strong style="color:${isSel ? accentColor : 'var(--text)'};">${sidePrefix}${idx + 1} <span style="color:var(--muted); font-weight:400;">#${sw.event_id}</span></strong>
               <span style="display:inline-flex; align-items:center; gap:4px;">
-                <span style="font-size:9.5px; padding:0 5px; border-radius:3px; background:${tierColor}22; color:${tierColor};">T${tier}</span>
+                <span style="font-size:9.5px; padding:0 5px; border-radius:3px; background:${tierColor}22; color:${tierColor};">${tier ? `T${tier}` : "未分级"}</span>
                 <button type="button" onclick="event.stopPropagation(); openTrajectoryModal('${escapeHtml(sw.session_id)}', ${sw.event_id})" style="background:rgba(255,255,255,0.06); border:1px solid var(--line); border-radius:4px; color:var(--text); font-size:10px; padding:0 5px; height:18px; cursor:pointer;" title="打开逐帧拟合曲线">📈</button>
               </span>
             </div>
@@ -1207,7 +1002,7 @@
           display_time: sw.display_time,
           raw: rawVal != null && Number.isFinite(Number(rawVal)) ? Number(rawVal) : null,
           refined: refVal != null && Number.isFinite(Number(refVal)) ? Number(refVal) : null,
-          tier: diag?.tier || "A",
+          tier: diag?.tier || null,
           rejected: diag?.rejected_count || 0,
           interp: diag?.interpolated_count || 0,
           shift: diag?.shift_frames || 0,
@@ -1313,9 +1108,9 @@
         const showVal = hasFittedForMetric ? (it.tier === "C" ? it.raw : (it.refined ?? it.raw)) : it.raw;
         if (showVal == null) return "";
         const cy = yOf(showVal).toFixed(1);
-        const tierColor = it.tier === "A" ? "#4ade80" : (it.tier === "B" ? "#fbbf24" : "#f87171");
+        const tierColor = it.tier === "A" ? "#4ade80" : (it.tier === "B" ? "#fbbf24" : (it.tier === "C" ? "#f87171" : "#94a3b8"));
         const tip = `${sidePrefix}${i + 1} (Event #${it.event_id}) [${it.display_time}] | 原始: ${it.raw ?? "—"} ${cfg.unit}` +
-          (hasFittedForMetric ? ` → 拟合: ${it.refined ?? "误切不计入"} ${cfg.unit} | Tier ${it.tier} (剔除${it.rejected}帧/插值${it.interp}帧)` : "") +
+          (hasFittedForMetric ? ` → 拟合: ${it.refined ?? "—"} ${cfg.unit} | ${it.tier ? `Tier ${it.tier}` : "未分级"} (剔除${it.rejected}帧/插值${it.interp}帧)` : "") +
           "（点击查看本拍逐帧拟合曲线）";
         if (hasFittedForMetric && it.tier === "C") {
           return `
@@ -1340,7 +1135,7 @@
 
       const tc = trajData?.tier_counts;
       const tierInfo = tc
-        ? ` · Tier A高置信 ${tc.A}拍 / B插值 ${tc.B}拍 / C误切 ${tc.C}拍`
+        ? ` · Tier A少量修复 ${tc.A}拍 / B插值 ${tc.B}拍 / C轨迹需复核 ${tc.C}拍`
         : (trajData === null ? " · 正在加载每拍拟合曲线..." : "");
 
       return `
@@ -1352,102 +1147,128 @@
           ${dotsHtml}
           ${xTicks}
           <text x="${W / 2}" y="${H - 6}" fill="#8d9caf" font-size="10" text-anchor="middle">
-            仅${sidePrefix}手 共 ${sessSpans.length} 场 ${items.length} 拍 · 黄虚线=各场中位${hasFittedForMetric ? " · 灰虚线=原始值 实线=PCHIP+SG拟合 · 绿=高置信 黄=插值 红×=误切" : ""}${tierInfo}
+            仅${sidePrefix}手 共 ${sessSpans.length} 场 ${items.length} 拍 · 黄虚线=各场中位${hasFittedForMetric ? " · 灰虚线=原始值 实线=PCHIP+SG拟合 · 绿=少量修复 黄=插值 红×=轨迹需复核" : ""}${tierInfo}
           </text>
         </svg>
       `;
     }
 
     const GLOBAL_AI_MODEL_OPTIONS = [
-      // 1. DeepSeek 系列 (V4 Flash 极速 + R1 深度推理)
-      { value: "deepseek::deepseek-flash", label: "DeepSeek · deepseek-flash (V4 Flash 极速/1M上下文/原生多模态)" },
-      { value: "deepseek::deepseek-reasoner", label: "DeepSeek · deepseek-reasoner (R1 深度动力链思维链推演)" },
-      { value: "deepseek::deepseek-chat", label: "DeepSeek · deepseek-chat (V3 通用基座)" },
-
-      // 2. Google Gemini 系列 (对标/超越 V4 Flash 的下一代旗舰)
-      { value: "gemini::gemini-2.5-flash", label: "Google · Gemini 2.5 Flash (全新 Flash Thinking / 1M上下文+动态推理)" },
-      { value: "gemini::gemini-2.5-pro", label: "Google · Gemini 2.5 Pro (顶尖重型推理多模态旗舰)" },
-      { value: "gemini::gemini-2.0-flash", label: "Google · Gemini 2.0 Flash (极速成熟高并发)" },
-
-      // 3. OpenAI 系列 (极速思维链推理 + 最新全能旗舰)
-      { value: "openai::o3-mini", label: "OpenAI · o3-mini (轻快级思维链推理之王 / 运动力学因果链极致)" },
-      { value: "openai::gpt-4.5-preview", label: "OpenAI · GPT-4.5 (超大规模直觉感知旗舰)" },
-      { value: "openai::gpt-4.1", label: "OpenAI · GPT-4.1 (新一代代码与逻辑全能)" },
-      { value: "openai::o1", label: "OpenAI · o1 (深度物理因果推演)" },
-      { value: "openai::gpt-4o", label: "OpenAI · GPT-4o (经典全能多模态主力)" },
-      { value: "openai::gpt-4o-mini", label: "OpenAI · GPT-4o-mini (轻量经济)" },
-
-      // 4. Anthropic Claude (顶尖教练处方设计)
-      { value: "openai::claude-3-7-sonnet", label: "Claude · 3.7 Sonnet (顶尖教练逻辑与分期处方 / 需中转)" },
+      { value: "openai::gpt-6.3-astra", label: "OpenAI · GPT-6.3 Astra" },
+      { value: "deepseek::deepseek-flash", label: "DeepSeek · deepseek-flash" },
+      { value: "deepseek::deepseek-reasoner", label: "DeepSeek · deepseek-reasoner" },
+      { value: "deepseek::deepseek-chat", label: "DeepSeek · deepseek-chat" },
+      { value: "gemini::gemini-2.5-flash", label: "Google · Gemini 2.5 Flash" },
+      { value: "gemini::gemini-2.5-pro", label: "Google · Gemini 2.5 Pro" },
+      { value: "gemini::gemini-2.0-flash", label: "Google · Gemini 2.0 Flash" },
+      { value: "openai::o3-mini", label: "OpenAI · o3-mini" },
+      { value: "openai::gpt-4.5-preview", label: "OpenAI · GPT-4.5 Preview" },
+      { value: "openai::gpt-4.1", label: "OpenAI · GPT-4.1" },
+      { value: "openai::o1", label: "OpenAI · o1" },
+      { value: "openai::gpt-4o", label: "OpenAI · GPT-4o" },
+      { value: "openai::gpt-4o-mini", label: "OpenAI · GPT-4o-mini" },
+      { value: "openai::claude-3-7-sonnet", label: "Claude · 3.7 Sonnet（中转）" },
     ];
 
     function onChangeGlobalAiModel(val) {
       if (val) selectedGlobalAiChoice = val;
     }
 
+    function localReviewMediaLink(raw) {
+      if (!raw) return null;
+      try {
+        const url = new URL(raw, location.href);
+        return url.origin === location.origin ? url.href : null;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function renderGlobalReview(sideData) {
+      const out = document.getElementById("global-ai-review-body");
+      if (!out) return;
+      const review = sideData.current_review_result || sideData.latest_review;
+      out.replaceChildren();
+      if (!review?.review_text) {
+        out.textContent = "当前范围内有合格观测时，所选模型会收到去身份的数值与源帧编号，并选择优先复核的拍次。";
+        return;
+      }
+
+      const archive = document.createElement("p");
+      archive.className = "global-review-meta";
+      if (review.stale) {
+        archive.textContent = "证据已更新 · 此报告为历史存档";
+        out.append(archive);
+      } else if (review.review_id && !review.evidence_version) {
+        archive.textContent = "旧版复盘存档 · 生成时使用旧版证据规则";
+        out.append(archive);
+      }
+      const meta = document.createElement("p");
+      meta.className = "global-review-meta";
+      meta.textContent = [review.model, review.generated_at || review.created_at]
+        .filter(Boolean).join(" · ");
+      if (meta.textContent) out.append(meta);
+      const text = document.createElement("p");
+      text.className = "history-review-text";
+      text.textContent = review.review_text;
+      out.append(text);
+      const refs = document.createElement("ul");
+      refs.className = "global-review-refs";
+      for (const ref of review.swing_refs || []) {
+        if (!ref.reference_label) continue;
+        const row = document.createElement("li");
+        row.append(document.createTextNode(`${ref.reference_label} · 第 ${ref.event_id} 拍`));
+        for (const [value, label] of [[ref.clip_url, "引用视频"], [ref.freeze_url, "引用定格"]]) {
+          const url = localReviewMediaLink(value);
+          if (!url) continue;
+          const link = document.createElement("a");
+          link.href = url;
+          link.target = "_blank";
+          link.rel = "noopener";
+          link.textContent = label;
+          row.append(link);
+        }
+        refs.append(row);
+      }
+      if (refs.childElementCount) out.append(refs);
+    }
+
     async function generateGlobalAiReview() {
-      const btn = document.getElementById("gen-global-ai-btn");
-      const outEl = document.getElementById("global-ai-review-body");
       const playerSel = document.getElementById("compare-player-select");
       const daysSel = document.getElementById("compare-days-select");
-      const modelSel = document.getElementById("global-ai-model-select");
-      if (!btn || !outEl || !playerSel) return;
-      if (modelSel?.value) selectedGlobalAiChoice = modelSel.value;
-      const [provider, model] = String(selectedGlobalAiChoice || "deepseek::deepseek-chat").split("::");
-      const providerLabelMap = {
-        openai: "OpenAI",
-        gemini: "Google Gemini",
-        deepseek: "DeepSeek",
-      };
-      const providerName = `${providerLabelMap[provider] || provider} (${model})`;
-      const sideKey = activeStrokeSide();
-      const sideCn = strokeLabel(sideKey);
+      if (!playerSel || pendingGlobalAiReview) return;
+      const [provider, model] = selectedGlobalAiChoice.split("::");
+      const side = activeStrokeSide();
       const profile = globalProfileData;
       const playerId = playerSel.value;
-      btn.disabled = true;
-      btn.textContent = `⏳ ${providerName} 正在分析全部${sideCn}数据...`;
-      outEl.style.color = "var(--muted)";
-      outEl.textContent = `正在调用 ${providerName} 提炼该学员多次${sideCn}训练的共性特征、跨场次前后矛盾及动作处方...`;
+      const scope = daysSel?.value || "all";
+      const dedup = dedupEnabled;
+      const isCurrent = () => profile === globalProfileData && side === activeStrokeSide();
+      const status = () => document.getElementById("global-ai-review-status");
+      const button = () => document.getElementById("gen-global-ai-btn");
+      const progress = `正在核对合格观测并准备 ${model} 复盘…`;
+      pendingGlobalAiReview = { side, profile, progress };
+      if (button()) button().disabled = true;
+      if (status()) status().textContent = progress;
       try {
-        const res = await api("/api/players/global-review", {
+        const response = await api("/api/players/global-review", {
           method: "POST",
           body: JSON.stringify({
-            player_id: playerId,
-            days: daysSel?.value || "all",
-            stroke_side: sideKey,
-            dedup: dedupEnabled,
-            provider: provider || "deepseek",
-            model: model || "",
+            player_id: playerId, days: scope, stroke_side: side, dedup, provider, model,
           }),
         });
-        const data = await res.json();
-        const sideDataRef = profile === globalProfileData ? profile?.[sideKey] : null;
-        if (sideDataRef) sideDataRef.latest_review = data;
-        trainingHistory?.refreshReviews(playerId, sideKey);
-
-        const vpaths = Array.isArray(data.video_paths) && data.video_paths.length
-          ? data.video_paths.map(p => escapeHtml(p.split("/").pop())).join(", ")
-          : `${(data.session_ids || []).length} 场训练会话`;
-        const revId = data.review_id ? ` · 存档ID: <code>${escapeHtml(data.review_id)}</code>` : "";
-
-        outEl.style.color = "var(--text)";
-        outEl.innerHTML = `
-          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; font-size:11px; color:var(--muted); margin-bottom:8px; padding-bottom:6px; border-bottom:1px dashed var(--line);">
-            <div>
-              分析范围：${sideCn} · 引擎：<code>${escapeHtml(data.provider || provider)}</code> · 模型：<code>${escapeHtml(data.model || model || "")}</code>${revId}
-            </div>
-            <div>
-              💾 已持久化入库 · 关联视频：<strong style="color:var(--text);">${vpaths}</strong> · 生成时间：${escapeHtml(data.generated_at || "")}
-            </div>
-          </div>
-          <div style="white-space:pre-wrap; line-height:1.68; font-size:13px; color:var(--text);">${escapeHtml(data.review_text || "")}</div>
-        `;
+        const review = await response.json();
+        if (profile === globalProfileData) profile[side].current_review_result = review;
+        if (review.review_id) trainingHistory?.refreshReviews(playerId, side);
+        if (isCurrent()) {
+          renderGlobalReview(profile[side]);
+          if (status()) status().textContent = review.review_id ? "已保存复盘" : "";
+        }
       } catch (err) {
-        outEl.style.color = "#f87171";
-        outEl.textContent = `生成总评失败：${err.message}`;
+        if (isCurrent() && status()) status().textContent = `生成复盘失败 · ${err.message}`;
       } finally {
-        btn.disabled = false;
-        btn.textContent = `🎾 生成主教练人话评语与处方`;
+        pendingGlobalAiReview = null;
+        if (button()) button().disabled = false;
       }
     }
 
@@ -1484,8 +1305,6 @@
         globalSlots = buildDefaultGlobalSlots(sideKey, globalGridPreset === "custom_2x2" ? "conflict_4" : globalGridPreset);
       }
 
-      const commonalities = sideData.commonalities || [];
-      const contradictions = sideData.contradictions || [];
       const repSpd = sideData.metrics?.racket_max_speed;
       const dd = globalProfileData.dedup || {};
       const dupCount = Number(dd.duplicate_session_count || 0);
@@ -1505,66 +1324,27 @@
         <div class="kpi-strip">
           ${sessionCountCard}
           <div class="kpi-card"><span>${sideShort}实战拍数</span><strong>${sideData.total_swings || 0} 拍</strong><small>双视角 ${sideData.dual_view_swings || 0} · 单视角 ${sideData.single_view_swings || 0}</small></div>
-          <div class="kpi-card"><span>动作定型度</span><strong style="color:${accent};">${sideData.consistency_index != null ? `${sideData.consistency_index}%` : "—"}</strong><small>越高代表多次动作越统一</small></div>
-          <div class="kpi-card"><span>代表拍速 (中位)</span><strong>${repSpd ? `${Math.round(repSpd.median)} px/s` : "—"}</strong><small>${repSpd ? `P25~P75: ${Math.round(repSpd.p25)}~${Math.round(repSpd.p75)}` : "暂无有效拍速"}</small></div>
-          <div class="kpi-card"><span>共性 / 矛盾数</span><strong>${commonalities.length} / <span style="color:${contradictions.length ? '#fbbf24' : '#4ade80'};">${contradictions.length}</span></strong><small>跨场稳定性自动体检</small></div>
+          <div class="kpi-card"><span>观测一致性</span><strong style="color:${accent};">${sideData.consistency_index != null ? `${sideData.consistency_index}%` : "—"}</strong><small>基于现有画面数值的离散程度</small></div>
+          <div class="kpi-card"><span>拍框峰值速度中位</span><strong>${repSpd ? `${Math.round(repSpd.median)} px/s` : "—"}</strong><small>${repSpd ? `P25~P75: ${Math.round(repSpd.p25)}~${Math.round(repSpd.p75)}` : "暂无有效拍速"}</small></div>
         </div>
       `;
-
-      // Commonality & Contradiction dual panel
-      const commonHtml = commonalities.length ? commonalities.map(c => {
-        const isFlaw = c.type === "persistent_flaw";
-        const tag = isFlaw
-          ? `<span style="font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(248,113,113,0.16); color:#f87171; border:1px solid rgba(248,113,113,0.3);">高频共性毛病</span>`
-          : `<span style="font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(74,222,128,0.14); color:#4ade80; border:1px solid rgba(74,222,128,0.3);">动作稳定习惯</span>`;
-        return `
-          <div style="padding:7px 9px; border-radius:8px; background:rgba(255,255,255,0.025); border:1px solid rgba(255,255,255,0.06); margin-bottom:7px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:3px;">
-              <strong style="font-size:12.5px; color:var(--text);">${escapeHtml(c.label)}</strong>
-              ${tag}
-            </div>
-            <div style="font-size:12px; color:var(--muted); line-height:1.45;">${escapeHtml(c.summary)}</div>
-          </div>
-        `;
-      }).join("") : `<div style="font-size:12px; color:var(--muted); padding:8px 0;">样本场次较少或波动较大，暂未检测到稳定跨场共性。</div>`;
-
-      const contraHtml = contradictions.length ? contradictions.map(c => {
-        const isHigh = c.severity === "high";
-        const tagColor = isHigh ? "#f87171" : "#fbbf24";
-        const tagText = c.type === "trend_reversal" ? "趋势反转" : (c.type === "view_heterogeneity" ? "视角口径" : (isHigh ? "显著前后矛盾" : "跨场波动"));
-        const jumpBtn = (c.type === "session_drift" && c.min_session?.session_id && c.max_session?.session_id)
-          ? `<button type="button" class="button" style="min-height:24px; padding:0 8px; font-size:11px; margin-top:5px;" onclick="jumpGridToConflictSessions('${escapeHtml(c.min_session.session_id)}', '${escapeHtml(c.max_session.session_id)}', '${escapeHtml(c.key)}', '${escapeHtml(c.label)}')">🎬 在 1×4 视频对比极差场次</button>`
-          : "";
-        return `
-          <div style="padding:7px 9px; border-radius:8px; background:rgba(251,191,36,0.04); border:1px solid rgba(251,191,36,0.18); margin-bottom:7px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:3px;">
-              <strong style="font-size:12.5px; color:var(--text);">${escapeHtml(c.label)}</strong>
-              <span style="font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(0,0,0,0.3); color:${tagColor}; border:1px solid ${tagColor}44;">${tagText}</span>
-            </div>
-            <div style="font-size:12px; color:var(--muted); line-height:1.45;">${escapeHtml(c.summary)}</div>
-            ${jumpBtn}
-          </div>
-        `;
-      }).join("") : `<div style="font-size:12px; color:#4ade80; padding:8px 0;">多次${sideShort}训练高度一致，未检出明显前后矛盾或跨场漂移 🎉</div>`;
 
       // Full metric table for THIS side only
       const metricRowsHtml = Object.entries(sideData.metrics || {}).map(([key, m]) => {
         const scopeTag = m.view_scope === "dual_view_only"
           ? `<span style="font-size:10px; padding:1px 5px; border-radius:4px; background:rgba(168,85,247,0.16); color:#c084fc; margin-left:4px;">仅双视角</span>`
           : "";
-        const cScore = m.consistency_score != null
-          ? `<span style="color:${m.consistency_score >= 60 ? '#4ade80' : (m.consistency_score < 45 ? '#f87171' : '#fbbf24')}; font-weight:600;">${m.consistency_score}%</span>`
-          : "—";
-        let trendCell = `<span style="color:var(--muted);">—</span>`;
+        const cScore = m.consistency_score == null ? "—" : `${m.consistency_score}%`;
+        let trendCell = "—";
         if (m.trend_delta != null) {
-          const improved = m.higher_better ? m.trend_delta > 0 : m.trend_delta < 0;
-          const tc = m.trend_delta === 0 ? "var(--muted)" : (improved ? "#4ade80" : "#f87171");
           const sign = m.trend_delta > 0 ? "+" : "";
-          trendCell = `<span style="color:${tc}; font-weight:600;">${sign}${m.trend_delta} ${escapeHtml(m.unit)}</span> <small style="color:var(--muted);">(${m.early_median}→${m.recent_median})</small>`;
+          trendCell = `<strong>${sign}${m.trend_delta} ${escapeHtml(m.unit)}</strong>
+            <small style="color:var(--muted);">(${m.early_median} → ${m.recent_median})</small>`;
         }
+        const label = TREND_METRIC_OPTIONS.find(metric => metric.key === key)?.label || m.label;
         return `
           <tr style="border-bottom:1px solid rgba(255,255,255,0.05);">
-            <td style="padding:6px 8px;"><strong>${escapeHtml(m.label)}</strong>${scopeTag}</td>
+            <td style="padding:6px 8px;"><strong>${escapeHtml(label)}</strong>${scopeTag}</td>
             <td style="padding:6px 8px; color:${accent}; font-weight:600;">${m.median} ${escapeHtml(m.unit)} <small style="color:var(--muted); font-weight:400;">±${m.iqr} (n=${m.count})</small></td>
             <td style="padding:6px 8px; color:var(--muted);">${m.min} ~ ${m.max} ${escapeHtml(m.unit)}</td>
             <td style="padding:6px 8px;">${cScore}</td>
@@ -1576,65 +1356,6 @@
       const trendBtnsHtml = TREND_METRIC_OPTIONS.map(opt => (
         `<button type="button" onclick="setGlobalTrendMetric('${opt.key}')" style="height:26px; padding:0 9px; font-size:11px; border-radius:6px; border:1px solid ${globalTrendMetricKey === opt.key ? 'rgba(56,189,248,0.55)' : 'var(--line)'}; background:${globalTrendMetricKey === opt.key ? 'rgba(56,189,248,0.18)' : 'rgba(255,255,255,0.03)'}; color:${globalTrendMetricKey === opt.key ? '#fff' : 'var(--muted)'}; cursor:pointer;">${escapeHtml(opt.label)}</button>`
       )).join("");
-
-      // Personal attribution (recomputed on PCHIP+SG fitted Tier A+B swings when available)
-      const attr = computeFittedPersonalAttribution(sideKey, sideData);
-      const attrBadge = attr.fitted
-        ? `<span style="font-size:10px; padding:1px 6px; border-radius:4px; background:rgba(74,222,128,0.16); color:#4ade80; margin-left:6px; font-weight:500;">已基于拟合数据重算</span>`
-        : "";
-      const attrHtml = attr.available ? `
-        <div style="flex:1; min-width:300px; padding:12px; background:rgba(56,189,248,0.05); border:1px solid rgba(56,189,248,0.20); border-radius:10px;">
-          <strong style="font-size:13px; color:${accent}; display:block; margin-bottom:6px;">🔑 ${sideShort}个人好球 vs 弱球归因 (有效 ${attr.sample_count} 拍)${attrBadge}</strong>
-          <div style="font-size:12px; line-height:1.55; color:var(--text); margin-bottom:8px;">${escapeHtml(attr.insight || "")}</div>
-          <div style="display:flex; flex-wrap:wrap; gap:6px;">
-            ${(attr.factors || []).slice(0, 5).map(f => `
-              <span style="font-size:11px; padding:3px 8px; background:rgba(255,255,255,0.05); border-radius:5px;">
-                <strong>${escapeHtml(f.label)}</strong>: 好球 ${f.top_median}${escapeHtml(f.unit)} vs 弱球 ${f.bottom_median}${escapeHtml(f.unit)}
-                <span style="color:#4ade80;">(效应 ${f.effect_ratio}x)</span>
-              </span>
-            `).join("")}
-          </div>
-        </div>
-      ` : "";
-
-      // Separate real biomechanical technique flaws from camera/capture diagnostic notices
-      const bioFlawInfo = buildBiomechanicalFlaws(sideKey, sideData);
-      const captureMsgs = new Set(["动作证据不足需复核", "减少球拍遮挡", "触球候选需确认"]);
-      const rawWarns = sideData.coach_warnings || [];
-      const captureNotes = rawWarns.filter(w => captureMsgs.has(String(w.message || "").trim()) || /遮挡|复核|候选/.test(String(w.message || "")));
-      const warnsHtml = `
-        <div style="flex:1; min-width:300px; padding:12px; background:rgba(255,255,255,0.02); border:1px solid var(--line); border-radius:10px;">
-          <strong style="font-size:13px; color:var(--text); display:block; margin-bottom:6px;">🎯 ${sideShort}动作技术瑕疵体检 (基于有效 ${bioFlawInfo.total} 拍 · 早期→近期)</strong>
-          ${bioFlawInfo.flaws.length ? bioFlawInfo.flaws.map(w => {
-            const trendStr = (w.early_rate_pct != null && w.recent_rate_pct != null)
-              ? (() => {
-                  const d = w.delta_pct;
-                  const c = d < 0 ? "#4ade80" : (d > 0 ? "#f87171" : "var(--muted)");
-                  const s = d > 0 ? "+" : "";
-                  return `<span style="color:var(--muted); margin-left:6px;">(${w.early_rate_pct}%→${w.recent_rate_pct}% <strong style="color:${c};">${s}${d}%</strong>)</span>`;
-                })()
-              : "";
-            return `
-              <div style="display:flex; justify-content:space-between; gap:8px; font-size:12px; padding:4px 0; border-bottom:1px dashed rgba(255,255,255,0.06);">
-                <span>${escapeHtml(w.label)}</span>
-                <span style="white-space:nowrap;"><strong>${w.rate_pct}%</strong> (${w.count}/${bioFlawInfo.total})${trendStr}</span>
-              </div>
-            `;
-          }).join("") : `<div style="font-size:12px; color:#4ade80; padding:4px 0;">未检出高频技术瑕疵 🎉</div>`}
-          ${captureNotes.length ? `
-            <div style="margin-top:8px; padding-top:7px; border-top:1px solid rgba(255,255,255,0.08);">
-              <div style="font-size:11px; color:var(--muted); margin-bottom:4px;">📷 拍摄/识别质量提示（非动作技术瑕疵）</div>
-              <div style="display:flex; flex-wrap:wrap; gap:6px;">
-                ${captureNotes.map(cn => `
-                  <span style="font-size:11px; padding:2px 7px; border-radius:4px; background:rgba(255,255,255,0.04); color:var(--muted);">
-                    ${escapeHtml(cn.message)} ${cn.rate_pct}% (${cn.count}/${sideData.total_swings})
-                  </span>
-                `).join("")}
-              </div>
-            </div>
-          ` : ""}
-        </div>
-      `;
 
       // Per-session timeline table (prefer fitted Tier A+B medians when available)
       const trajMapForTables = buildTrajMapForSide(sideKey);
@@ -1679,12 +1400,12 @@
         const dg = trajMapForTables.get(key) || null;
         const vals = getSwingRadarValues(sw, dg);
         const tier = dg?.tier || "A";
-        const tierColor = tier === "A" ? "#4ade80" : (tier === "B" ? "#fbbf24" : "#f87171");
-        const tierTxt = tier === "A" ? "高置信" : (tier === "B" ? "插值" : "误切");
+        const tierColor = tier === "A" ? "#4ade80" : (tier === "B" ? "#fbbf24" : (tier === "C" ? "#f87171" : "#94a3b8"));
+        const tierTxt = { A: "少量修复", B: "有插值", C: "轨迹需复核" }[tier] || "暂无诊断";
         return `
           <tr style="border-bottom:1px solid rgba(255,255,255,0.05); ${tier === 'C' ? 'opacity:0.55;' : ''}">
             <td style="padding:5px 8px; white-space:nowrap; font-weight:600; color:${accent};">${sidePrefixTbl}${idx + 1} <small style="color:var(--muted); font-weight:400;">#${sw.event_id}</small></td>
-            <td style="padding:5px 8px; white-space:nowrap;"><span style="font-size:10px; padding:1px 6px; border-radius:4px; background:${tierColor}22; color:${tierColor};">T${tier} ${tierTxt}</span></td>
+            <td style="padding:5px 8px; white-space:nowrap;"><span style="font-size:10px; padding:1px 6px; border-radius:4px; background:${tierColor}22; color:${tierColor};">${tier ? `T${tier} ` : ""}${tierTxt}</span></td>
             <td style="padding:5px 8px; white-space:nowrap;">${vals.shoulder_turn_change != null ? `${vals.shoulder_turn_change.toFixed(1)}°` : "—"}</td>
             <td style="padding:5px 8px; white-space:nowrap;">${vals.hip_shoulder_separation != null ? `${vals.hip_shoulder_separation.toFixed(1)}°` : "—"}</td>
             <td style="padding:5px 8px; white-space:nowrap;">${vals.arm_extension != null ? `${vals.arm_extension.toFixed(1)}°` : "—"}</td>
@@ -1700,53 +1421,17 @@
         `;
       }).join("");
 
-      const latestRev = sideData.latest_review;
-      let reviewBodyHtml = "";
-      if (latestRev && latestRev.review_text) {
-        const vpaths = Array.isArray(latestRev.video_paths) && latestRev.video_paths.length
-          ? latestRev.video_paths.map(p => escapeHtml(p.split("/").pop())).join(", ")
-          : `${(latestRev.session_ids || []).length} 场训练会话`;
-        const revId = latestRev.review_id ? ` · 存档ID: <code>${escapeHtml(latestRev.review_id)}</code>` : "";
-        reviewBodyHtml = `
-          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; font-size:11px; color:var(--muted); margin-bottom:8px; padding-bottom:6px; border-bottom:1px dashed var(--line);">
-            <div>
-              分析范围：${sideShort} · 引擎：<code>${escapeHtml(latestRev.provider || "")}</code> · 模型：<code>${escapeHtml(latestRev.model || "")}</code>${revId}
-            </div>
-            <div>
-              💾 数据库历史存档 · 关联视频：<strong style="color:var(--text);">${vpaths}</strong> · 存档时间：${escapeHtml(latestRev.created_at || "")}
-            </div>
-          </div>
-          <div style="white-space:pre-wrap; line-height:1.68; font-size:13px; color:var(--text);">${escapeHtml(latestRev.review_text || "")}</div>
-        `;
-      } else {
-        reviewBodyHtml = `
-          基于该学员全部${sideShort}清洗拟合数据，模拟 15 年执教经验职业教练，输出学员看得懂的动作画像、好坏球具体拍号诊疗、球场默念口令与课后专项练习。（生成的评语将自动持久化入库，关联学员、时间及视频证据包）
-        `;
-      }
-
       body.innerHTML = `
         ${kpiHtml}
-
-        <!-- Commonalities vs Contradictions Dual Card -->
-        <div style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
-          <div style="flex:1; min-width:300px; padding:12px; background:rgba(74,222,128,0.03); border:1px solid rgba(74,222,128,0.22); border-radius:10px;">
-            <div style="font-size:13px; font-weight:700; color:#4ade80; margin-bottom:8px;">✅ 多次${sideShort}训练共性（稳定习惯与反复毛病）</div>
-            ${commonHtml}
-          </div>
-          <div style="flex:1; min-width:300px; padding:12px; background:rgba(251,191,36,0.03); border:1px solid rgba(251,191,36,0.22); border-radius:10px;">
-            <div style="font-size:13px; font-weight:700; color:#fbbf24; margin-bottom:8px;">⚡ 跨场次前后矛盾与波动冲突（不一致处）</div>
-            ${contraHtml}
-          </div>
-        </div>
 
         <!-- 1x4 Four-Video Full-Body Synchronized Strip (Single Stroke Only, Max 4 Videos) -->
         <div id="grid-2x2-section" style="padding:12px; background:rgba(255,255,255,0.02); border:1px solid var(--line); border-radius:12px; margin-bottom:14px;">
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:10px;">
             <div style="display:flex; flex-wrap:wrap; align-items:center; gap:6px;">
               <strong style="font-size:13px; color:${accent}; margin-right:4px;">🎬 ${sideShort} 1×4 四路全身同步视频（含步伐）</strong>
-              <button type="button" class="mode-pill ${globalGridPreset === 'conflict_4' ? 'active' : ''}" onclick="setGlobalGridPreset('conflict_4')">⚡ 矛盾极差四场</button>
-              <button type="button" class="mode-pill ${globalGridPreset === 'timeline_4' ? 'active' : ''}" onclick="setGlobalGridPreset('timeline_4')">📈 全周期演变</button>
-              <button type="button" class="mode-pill ${globalGridPreset === 'best_worst_4' ? 'active' : ''}" onclick="setGlobalGridPreset('best_worst_4')">🔥 好球 vs 弱球</button>
+              <button type="button" class="mode-pill ${globalGridPreset === 'conflict_4' ? 'active' : ''}" onclick="setGlobalGridPreset('conflict_4')">四场观测值对照</button>
+              <button type="button" class="mode-pill ${globalGridPreset === 'timeline_4' ? 'active' : ''}" onclick="setGlobalGridPreset('timeline_4')">按时间排序</button>
+              <button type="button" class="mode-pill ${globalGridPreset === 'best_worst_4' ? 'active' : ''}" onclick="setGlobalGridPreset('best_worst_4')">拍框峰值对照</button>
               <button type="button" class="mode-pill ${globalGridPreset === 'custom_2x2' ? 'active' : ''}" onclick="setGlobalGridPreset('custom_2x2')">🎛️ 自由选择</button>
             </div>
             <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
@@ -1780,7 +1465,7 @@
                   <th style="padding:6px 8px;">${sideShort}姿态维度</th>
                   <th style="padding:6px 8px;">全局中位 ± IQR</th>
                   <th style="padding:6px 8px;">样本区间 (Min~Max)</th>
-                  <th style="padding:6px 8px;">定型度</th>
+                  <th style="padding:6px 8px;">观测一致性</th>
                   <th style="padding:6px 8px;">早期 → 近期变化</th>
                 </tr>
               </thead>
@@ -1826,12 +1511,6 @@
           })()}
         </div>
 
-        <!-- Attribution + Warnings -->
-        <div style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
-          ${attrHtml}
-          ${warnsHtml}
-        </div>
-
         <!-- Per-Session Sequence Table -->
         <details open style="padding:12px; background:rgba(255,255,255,0.02); border:1px solid var(--line); border-radius:10px; margin-bottom:14px;">
           <summary style="cursor:pointer; color:var(--text); font-size:13px; font-weight:600;">📋 ${sideShort}各次训练逐场对比明细 (${sideData.session_count || 0} 场 · 优先展示拟合中位)</summary>
@@ -1847,7 +1526,7 @@
                   <th style="padding:6px 8px; white-space:nowrap;">肘伸展角</th>
                   <th style="padding:6px 8px; white-space:nowrap;">准备屈膝</th>
                   <th style="padding:6px 8px; white-space:nowrap;">拍框峰值</th>
-                  <th style="padding:6px 8px; white-space:nowrap;">定型度</th>
+                  <th style="padding:6px 8px; white-space:nowrap;">观测一致性</th>
                   <th style="padding:6px 8px; white-space:nowrap;">操作</th>
                 </tr>
               </thead>
@@ -1884,22 +1563,21 @@
           </div>
         </details>
 
-        <!-- One-Click AI Single-Side Review (Coach Language) -->
         <div style="padding:12px 14px; background:rgba(255,255,255,0.02); border:1px solid var(--line); border-radius:10px;">
           <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
-            <strong style="font-size:13px; color:var(--text);">🎾 AI 主教练${sideShort}实战评语与动作处方（学员听得懂的人话评析）</strong>
+            <strong style="font-size:13px; color:var(--text);">AI 历史复盘 · ${sideShort}</strong>
             <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
               <select id="global-ai-model-select" class="compare-select" style="height:32px; font-size:12px;" onchange="onChangeGlobalAiModel(this.value)" aria-label="选择 AI 模型">
                 ${GLOBAL_AI_MODEL_OPTIONS.map(opt => `<option value="${escapeHtml(opt.value)}" ${opt.value === selectedGlobalAiChoice ? "selected" : ""}>${escapeHtml(opt.label)}</option>`).join("")}
               </select>
-              <button id="gen-global-ai-btn" type="button" class="button primary" style="min-height:32px; padding:0 12px; font-size:12px;" onclick="generateGlobalAiReview()">🎾 生成主教练人话评语与处方</button>
+              <button id="gen-global-ai-btn" type="button" class="button primary" style="min-height:32px; padding:0 12px; font-size:12px;" onclick="generateGlobalAiReview()" ${pendingGlobalAiReview ? "disabled" : ""}>${GLOBAL_REVIEW_LABEL}</button>
             </div>
           </div>
-          <div id="global-ai-review-body" style="font-size:12px; color:var(--muted); line-height:1.6;">
-            ${reviewBodyHtml}
-          </div>
+          <p id="global-ai-review-status" class="global-review-meta" role="status">${pendingGlobalAiReview?.profile === globalProfileData && pendingGlobalAiReview.side === sideKey ? escapeHtml(pendingGlobalAiReview.progress) : ""}</p>
+          <div id="global-ai-review-body"></div>
         </div>
       `;
+      renderGlobalReview(sideData);
     }
 
     function showActiveGlobalProfile() {
@@ -2222,52 +1900,38 @@
         `;
       }).join("");
 
-      const attr = latestPersonalAttribution;
-      const attributionHtml = attr && attr.available ? `
-        <div style="margin-bottom:14px; padding:12px 14px; background:rgba(56,189,248,0.06); border:1px solid rgba(56,189,248,0.22); border-radius:10px;">
-          <div style="font-size:13px; font-weight:600; color:#38bdf8; margin-bottom:4px;">🔑 个人标杆分位归因 (Top 25% 好球 vs Bottom 25% 弱球 · 共 ${attr.sample_count} 拍)</div>
-          <div style="font-size:13px; line-height:1.5; color:var(--text); margin-bottom:8px;">${escapeHtml(attr.insight || "")}</div>
-          <div style="display:flex; flex-wrap:wrap; gap:8px;">
-            ${(attr.factors || []).slice(0, 4).map(f => `
-              <span style="font-size:12px; padding:4px 9px; background:rgba(255,255,255,0.05); border-radius:5px;">
-                <strong>${escapeHtml(f.label)}</strong>: 好球 ${f.top_median}${f.unit} vs 弱球 ${f.bottom_median}${f.unit}
-                <span style="color:#4ade80; margin-left:4px;">(效应量 ${f.effect_ratio}x)</span>
-              </span>
-            `).join("")}
-          </div>
-        </div>
-      ` : "";
-
       const fatA = sessA?.fatigue_split || {};
       const fatB = sessB?.fatigue_split || {};
       const warnMap = new Map();
-      (sessA?.coach_warnings || []).forEach(w => warnMap.set(w.message, { a: w.rate_pct, b: 0 }));
-      (sessB?.coach_warnings || []).forEach(w => {
+      const captureWarnings = session => (session?.coach_warnings || []).filter(w =>
+        ["动作证据不足需复核", "减少球拍遮挡", "触球候选需确认", "触球位置需复核", "来球轨迹需复核", "网球识别需复核"]
+          .includes(w.message));
+      captureWarnings(sessA).forEach(w => warnMap.set(w.message, { a: w.rate_pct, b: 0 }));
+      captureWarnings(sessB).forEach(w => {
         const cur = warnMap.get(w.message) || { a: 0, b: 0 };
         cur.b = w.rate_pct;
         warnMap.set(w.message, cur);
       });
       const warnRowsHtml = Array.from(warnMap.entries()).slice(0, 5).map(([msg, ab]) => {
         const diff = Number((ab.b - ab.a).toFixed(1));
-        const color = diff < 0 ? "#4ade80" : (diff > 0 ? "#f87171" : "var(--muted)");
         const sign = diff > 0 ? "+" : "";
         return `<div style="display:flex; justify-content:space-between; font-size:12px; padding:4px 0; border-bottom:1px dashed rgba(255,255,255,0.06);">
           <span>${escapeHtml(msg)}</span>
-          <span><span style="color:#38bdf8;">${ab.a}%</span> → <span style="color:#4ade80;">${ab.b}%</span> <strong style="color:${color}; margin-left:4px;">(${sign}${diff}%)</strong></span>
+          <span><span style="color:#38bdf8;">${ab.a}%</span> → <span style="color:#4ade80;">${ab.b}%</span> <strong style="color:var(--muted); margin-left:4px;">(${sign}${diff}%)</strong></span>
         </div>`;
-      }).join("") || `<div style="font-size:12px; color:var(--muted);">A/B 会话均未检出显著动作瑕疵告警 🎉</div>`;
+      }).join("") || `<div style="font-size:12px; color:var(--muted);">两场均无已记录的采集与复核提示。</div>`;
 
       const fatigueAndWarningsHtml = `
         <div style="display:flex; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
           <div style="flex:1; min-width:280px; padding:12px; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:10px;">
-            <strong style="font-size:13px; display:block; margin-bottom:6px; color:var(--text);">🔋 单次训练前后半程保持度 (体能/专注衰减分析)</strong>
+            <strong style="font-size:13px; display:block; margin-bottom:6px; color:var(--text);">按指标比较前后段观测</strong>
             <div style="font-size:12px; line-height:1.65;">
               <div><span style="color:#38bdf8;">基准 A (${sessA?.consistency_index != null ? `定型度 ${sessA.consistency_index}%` : "—"}):</span> ${escapeHtml(fatA.available ? fatA.summary : (fatA.reason || "样本不足"))}</div>
               <div><span style="color:#4ade80;">当前 B (${sessB?.consistency_index != null ? `定型度 ${sessB.consistency_index}%` : "—"}):</span> ${escapeHtml(fatB.available ? fatB.summary : (fatB.reason || "样本不足"))}</div>
             </div>
           </div>
           <div style="flex:1; min-width:280px; padding:12px; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:10px;">
-            <strong style="font-size:13px; display:block; margin-bottom:6px; color:var(--text);">⚠️ 动作瑕疵复发率对比 (基准 A → 当前 B)</strong>
+            <strong style="font-size:13px; display:block; margin-bottom:6px; color:var(--text);">采集与复核提示（A → B）</strong>
             ${warnRowsHtml}
           </div>
         </div>
@@ -2312,7 +1976,7 @@
                   <th style="padding:6px 8px;">基准 A (中位±IQR)</th>
                   <th style="padding:6px 8px;">当前 B (中位±IQR)</th>
                   <th style="padding:6px 8px;">中位变化 Δ</th>
-                  <th style="padding:6px 8px;">数据稳定性证明</th>
+                  <th style="padding:6px 8px;">数值区间对照</th>
                 </tr>
               </thead>
               <tbody>
@@ -2322,7 +1986,6 @@
           </div>
         </div>
 
-        ${attributionHtml}
         ${fatigueAndWarningsHtml}
 
         <details style="margin-top:6px;">
@@ -2336,7 +1999,7 @@
                   <th style="padding:5px 8px;">转肩变化</th>
                   <th style="padding:5px 8px;">肩髋分离</th>
                   <th style="padding:5px 8px;">肘伸展角</th>
-                  <th style="padding:5px 8px;">重心横移</th>
+                  <th style="padding:5px 8px;">躯干中心像面位移</th>
                   <th style="padding:5px 8px;">拍框峰值</th>
                   <th style="padding:5px 8px;">操作</th>
                 </tr>
@@ -2380,7 +2043,6 @@
         if (request !== analyticsRequest) return;
         if (data.player?.player_id !== playerId) throw new Error("学员身份与请求不一致");
         latestCompareSessions = data.sessions || [];
-        latestPersonalAttribution = data.personal_attribution || null;
         renderCompareDashboard();
       } catch (err) {
         if (request === analyticsRequest) body.textContent = `查询对比数据失败。${err.message}`;
@@ -2840,10 +2502,10 @@
           return;
         }
         const tierBadge = d.tier === "A"
-          ? `<span style="padding:2px 7px; border-radius:4px; background:rgba(74,222,128,0.18); color:#4ade80; font-size:11px; font-weight:600;">Tier A 高置信 (权重 1.0)</span>`
+          ? `<span style="padding:2px 7px; border-radius:4px; background:rgba(74,222,128,0.18); color:#4ade80; font-size:11px; font-weight:600;">Tier A 少量修复 (权重 1.0)</span>`
           : (d.tier === "B"
             ? `<span style="padding:2px 7px; border-radius:4px; background:rgba(251,191,36,0.18); color:#fbbf24; font-size:11px; font-weight:600;">Tier B 插值降权 (权重 0.5)</span>`
-            : `<span style="padding:2px 7px; border-radius:4px; background:rgba(248,113,113,0.18); color:#f87171; font-size:11px; font-weight:600;">Tier C 误切残缺 (权重 0)</span>`);
+            : `<span style="padding:2px 7px; border-radius:4px; background:rgba(248,113,113,0.18); color:#f87171; font-size:11px; font-weight:600;">Tier C 轨迹需复核 (权重 0)</span>`);
 
         if (subEl) {
           subEl.innerHTML = `${escapeHtml(d.display_time || d.session_id)} · ${escapeHtml(d.stroke_type || "")} · 门控剔除 ${d.rejected_count} 帧 · PCHIP 插值 ${d.interpolated_count} 帧 · 触球校准偏移 ${d.shift_frames >= 0 ? "+" : ""}${d.shift_frames} 帧`;
@@ -3043,7 +2705,6 @@
 
     if (typeof window !== "undefined") {
       window.setGlobalGridPreset = setGlobalGridPreset;
-      window.jumpGridToConflictSessions = jumpGridToConflictSessions;
       window.setGlobalCropMode = setGlobalCropMode;
       window.applyGridMediaTransform = applyGridMediaTransform;
       window.nudgeGridFocus = nudgeGridFocus;

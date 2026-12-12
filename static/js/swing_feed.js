@@ -118,6 +118,8 @@
       const box = $("session-summary-box");
       if (!box) return;
       const currentSid = selectedSessionId || sessionId || "";
+      const reviewLink = document.getElementById("astra-center");
+      if (reviewLink) reviewLink.href = currentSid ? "/astra?session_id=" + encodeURIComponent(currentSid) : "/astra";
       if (!summary || !summary.total_swings || summary.total_swings === 0) {
         if (selectedSessionId) {
           box.hidden = false;
@@ -351,7 +353,7 @@
       const link = document.getElementById("header-player-compare-link");
       if (!link) return;
       const pid = document.getElementById("session-player-select")?.value;
-      link.href = pid ? `/player-compare?player_id=${encodeURIComponent(pid)}` : "/player-compare";
+      link.href = pid && pid!=="default" ? `/astra?view=growth&player_id=${encodeURIComponent(pid)}` : "/player-compare";
     }
 
     function syncSessionPlayerDropdown() {
@@ -461,15 +463,6 @@
       if (addBtn && !addBtn.dataset.bound) {
         addBtn.dataset.bound = "true";
         addBtn.addEventListener("click", createNewPlayer);
-      }
-      const toggleCmpBtn = document.getElementById("toggle-player-compare-btn");
-      if (toggleCmpBtn && !toggleCmpBtn.dataset.bound) {
-        toggleCmpBtn.dataset.bound = "true";
-        toggleCmpBtn.addEventListener("click", () => {
-          const pid = document.getElementById("session-player-select")?.value;
-          const url = pid ? `/player-compare?player_id=${encodeURIComponent(pid)}` : "/player-compare";
-          window.open(url, "_blank", "noopener");
-        });
       }
       loadPlayers();
     }

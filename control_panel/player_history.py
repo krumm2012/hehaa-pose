@@ -16,6 +16,7 @@ from control_panel.db_store import (
     _SESSION_ID_SAFE_PATTERN,
     classify_stroke_category,
 )
+from control_panel.effective_events import event_reference, load_effective_event_revision
 from control_panel.training_history import TrainingHistory
 
 
@@ -131,6 +132,19 @@ class PlayerHistoryWorkflow:
         page = entries[offset:offset + limit]
         if scope != "deleted":
             page = [{**row, "deletable": self._deletable(row)} for row in page]
+        event_paths = self.catalogue.event_paths(row["session_id"] for row in page)
+        for index, row in enumerate(page):
+            path = event_paths.get(row["session_id"])
+            revision = load_effective_event_revision(path) if path is not None else None
+            if revision is not None:
+                strokes = dict.fromkeys(row["strokes"], 0)
+                for event in revision["events"]:
+                    category = classify_stroke_category(event.get("stroke_type"))
+                    if not event.get("is_shadow_swing") and category in strokes:
+                        strokes[category] += 1
+                page[index] = {**row, "event_count": len(revision["events"]), "strokes": strokes,
+                               "event_revision_id": revision["revision_id"],
+                               "event_revision_source": revision["revision_source"]}
         result = {"player": profile, "entries": page,
                   "total": len(entries), "offset": offset, "limit": limit}
         if scope == "deleted":
@@ -296,6 +310,7 @@ class PlayerHistoryWorkflow:
     def _event(self, payload, event_path, metrics):
         return {
             "event_id": payload.get("event_id"),
+            **event_reference(payload),
             "stroke_type": payload.get("stroke_type"),
             "start_frame": payload.get("start_frame"),
             "contact_frame": payload.get("contact_frame"),
@@ -312,6 +327,13 @@ class PlayerHistoryWorkflow:
         if record is None:
             raise FileNotFoundError("未找到训练记录")
         event_path = self.catalogue.event_path(session_id)
+        revision = load_effective_event_revision(event_path) if event_path is not None else None
+        if revision is not None:
+            events = [self._event(payload, event_path, self._snapshot_metrics(payload))
+                      for payload in revision["events"] if not payload.get("is_shadow_swing")
+                      and (stroke_type == "all" or classify_stroke_category(payload["stroke_type"]) == stroke_type)]
+            return {"session_id": session_id, "events": events,
+                    "event_revision_id": revision["revision_id"], "event_revision_source": revision["revision_source"]}
         with self.db._lock, self.db._connect() as conn:
             rows = conn.execute(
                 """SELECT event_id, stroke_type, start_frame, contact_frame, end_frame, payload_json
@@ -376,28 +398,31 @@ class PlayerHistoryWorkflow:
         return metrics
 
     def review_references(self, swings):
-        event_keys = dict.fromkeys(
-            (swing["session_id"], swing["event_id"]) for swing in swings
+        event_keys = {
+            (swing["session_id"], swing["event_id"]): swing.get("event_revision_id") for swing in swings
             if isinstance(swing.get("session_id"), str) and swing["session_id"]
             and type(swing.get("event_id")) is int
-        )
+        }
         event_paths = self.catalogue.event_paths({key[0] for key in event_keys})
+        requested = {}
+        for session_id, event_id in event_keys:
+            requested.setdefault(session_id, set()).add(event_id)
+        records = self.db.get_swing_event_records(requested)
         references = []
-        with self.db._lock, self.db._connect() as conn:
-            for session_id, event_id in event_keys:
-                record = conn.execute(
-                    "SELECT payload_json FROM swing_events WHERE session_id = ? AND event_id = ?",
-                    (session_id, event_id),
-                ).fetchone()
-                try:
-                    payload = json.loads(record["payload_json"]) if record else {}
-                except (TypeError, ValueError):
-                    payload = {}
-                payload = payload if isinstance(payload, dict) else {}
-                path = event_paths.get(session_id)
-                references.append({
-                    "session_id": session_id, "event_id": event_id,
-                    "clip_url": self._media_url(path, payload.get("clip_path"), _VIDEO_SUFFIXES),
-                    "freeze_url": self._media_url(path, payload.get("impact_freeze_path"), _IMAGE_SUFFIXES),
-                })
+        for (session_id, event_id), expected_revision in event_keys.items():
+            record = records.get((session_id, event_id))
+            try:
+                payload = json.loads(record["payload_json"]) if record else {}
+            except (TypeError, ValueError):
+                payload = {}
+            payload = payload if isinstance(payload, dict) else {}
+            if payload.get("event_revision_id") != expected_revision:
+                continue
+            path = event_paths.get(session_id)
+            references.append({
+                "session_id": session_id, "event_id": event_id,
+                **event_reference(payload),
+                "clip_url": self._media_url(path, payload.get("clip_path"), _VIDEO_SUFFIXES),
+                "freeze_url": self._media_url(path, payload.get("impact_freeze_path"), _IMAGE_SUFFIXES),
+            })
         return references

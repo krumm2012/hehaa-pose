@@ -71,12 +71,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
         print("⚡ [Analyzer] 无渲染纯 JSON 离线极速模式：跳过窗口、录像与视觉叠画")
 
     if pipeline.algo2_dual_view and not headless_no_render:
-        from dual_view_manager import DualViewManager
-
-        dual_view_mgr = DualViewManager(
-            config_path=pipeline.algo2_config_path,
-            stream_profile=pipeline.roi_profile,
-        )
+        dual_view_mgr = pipeline.dual_view_manager
         fw = dual_view_mgr.front_target_size[0] if dual_view_mgr.front_target_size else 540
         bw = dual_view_mgr.mirror_target_size[0] if dual_view_mgr.mirror_target_size else 540
         fh = dual_view_mgr.front_target_size[1] if dual_view_mgr.front_target_size else 720

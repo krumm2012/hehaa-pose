@@ -2,6 +2,7 @@
 
 ## 设计、需求与运维文档
 
+- [训练复盘与学员成长](docs/ASTRA_REVIEW.md)介绍逐拍修订、Astra 重评、历史版本、独立重跑和同条件复测。
 - [工程指南与核心约束](AGENTS.md)：活跃入口、虚拟环境、Core ML 计算单元铁律与文档索引。
 - [系统设计与算法流程](docs/SYSTEM_DESIGN.md)：进程架构、模型、事件与 Coach 算法、虚实双视角融合、前后端接口及数据闭环。
 - [基准回归闭环](docs/BENCHMARK_LOOP.md)：参数覆盖层、`effective_config.json` 指纹、分档门禁、参数扫描与结构重构保护规则。

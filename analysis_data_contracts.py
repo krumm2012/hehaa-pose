@@ -79,7 +79,7 @@ def _sanitize_source(source: str) -> str:
         port = None
     netloc = f"{host}:{port}" if port is not None else host
     return urlunsplit(
-        (parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment)
+        (parsed.scheme, netloc, parsed.path, "", "")
     )
 
 

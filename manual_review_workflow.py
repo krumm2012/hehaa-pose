@@ -929,8 +929,13 @@ def _auto_calibrate_manual_review(paths: Dict[str, Path], request_payload: Dict,
 
 
 def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) -> Dict:
+    source_revision = _review_source_revision(paths)
     event_document = _load_json(paths["events"])
     frame_records = _load_jsonl(paths["frames"])
+    frame_digest = hashlib.sha256()
+    with paths['frames'].open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            frame_digest.update(chunk)
     validation = validate_manual_annotations(
         event_document,
         annotation_document,
@@ -967,8 +972,12 @@ def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) ->
                 'human_contact_review':annotation.get('contact_review', 'unreviewed'),
                 'human_practice_score':score_review(annotation.get('practice_review') or {}),
                 'changed_fields':['valid_hit']})
+    if source_revision != _review_source_revision(paths):
+        raise ValueError('会话或逐帧证据已变化，请重新复核')
     state = {
         "schema_version": "tennis.manual-review-state.v1",
+        "source_event_sha256": _sha256_json(event_document),
+        "source_frames_sha256": frame_digest.hexdigest(),
         "status": "finalized" if manual_document else "needs_review",
         "review_policy_version": REVIEW_POLICY_VERSION,
         "human_review_summary": review_summary(annotation_document['events']),

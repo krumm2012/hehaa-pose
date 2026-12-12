@@ -7,7 +7,7 @@ from typing import Dict, List, Optional
 from swing_quality_policy import effective_quality_warnings
 from observation_policy import review_reason
 from event_source_timing import PHASE_RULE_EXCLUSION
-from coach_rule_contract import automatic_coach_policy, technique_rule_approved
+from coach_rule_contract import OBSERVABLE_2D_THRESHOLDS, automatic_coach_policy, technique_rule_approved
 
 
 class LocalRealtimeCoach:
@@ -20,7 +20,7 @@ class LocalRealtimeCoach:
         "min_shoulder_turn_deg": 75.0,
         "min_shoulder_turn_change_deg": 10.0,
         "min_preparation_knee_flexion_deg": 12.0,
-        "min_arm_extension_deg": 145.0,
+        "min_arm_extension_deg": OBSERVABLE_2D_THRESHOLDS["min_arm_extension_deg"],
         "min_contact_lateral_body_widths": 0.55,
         "min_weight_transfer_body_widths": 0.08,
         "max_balance_drift_body_widths": 0.65,

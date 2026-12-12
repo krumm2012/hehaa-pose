@@ -11,6 +11,7 @@
 | 路径 | 作用 | 入库 |
 | --- | --- | --- |
 | `benchmarks/manifest.json` | 固定视频清单：路径、SHA-256、分辨率、平均帧率、stream-id | 是 |
+| `benchmarks/geometry/` | 固定录像使用的脱敏 ROI 和双视角配置 | 是 |
 | `benchmarks/gates.json` | 门禁阈值（硬/软） | 是 |
 | `benchmarks/reference/` | 冻结参考集 + `reference.lock.json` 哈希锁 + `CHANGELOG.jsonl` | 是 |
 | `benchmarks/baseline/ACCEPTED.jsonl` | 每次接受新基线的理由 | 是 |
@@ -41,6 +42,27 @@ scripts/bench.sh sweep --name ball-thr --param unified_detection.ball_confidence
 ```
 
 `main_pipe.py` 也支持同样的 `--config-overlay` / `--set` / `--effective-config-out`；指定 `--swing-output-json` 时默认在其目录写 `effective_config.json`。
+
+## 录像的机位几何
+
+默认运行读取清单锁定的 ROI 和双视角配置。启动时先校验文件 SHA-256 和录像的 stream ID，再将脱敏几何复制到
+运行目录的 `geometry/`。每段录像的分析结果必须报告同一套几何摘要，成功后才会计入基准。
+`run.json` 同时保存两个配置文件的 SHA-256、逐段核对的摘要和固定或实验模式。
+历史基准原始配置的 SHA-256 记录在清单的 `geometry` 下。
+
+现场标定可单独试跑。以下命令会读取有效配置的几何设置和文件路径，并为这次运行制作脱敏副本。
+
+```bash
+scripts/bench.sh run court01-new --geometry-experiment --only court01-main_16.10 \
+  --set roi_settings.roi_config_path=configs/roi_config.yaml
+```
+
+双视角文件可通过 `--set algo2_dual_view.config_path=...` 指定。实验结果可与旧参考比较，
+冻结参考使用绑定对应录像的清单与几何。修改现场机位配置后，默认基准仍使用清单锁定的历史几何。
+
+新分析的帧、挥拍和证据清单记录 `session.camera_geometry`。ROI 点为原图像素，
+双视角坐标为归一化位置，背面水平翻转和输出尺寸都有记录。地面标定记录原图角点、尺寸和资格。
+`status` 为 `unresolved` 时需要核对原图和机位，旧分析可能没有此字段。
 
 ## 门禁
 

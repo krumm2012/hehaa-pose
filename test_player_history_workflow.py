@@ -419,26 +419,48 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         self.assertIsNone(events["events"][0]["clip_url"])
 
     def test_coach_review_persists_exact_local_evidence_after_provider_call(self):
+        from metric_contracts import metric_contract
+
         sid = "demo_20261128T100000Z_report"
-        self.session(sid, "Two-Handed Backhand")
+        snapshot_path = self.session(sid, "Two-Handed Backhand") / "test_swing_events.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        swing = snapshot["events"][0]
+        arm = {
+            "value": 148.4, "unit": "deg_2d", "observability": "contact_window_2d",
+            "coach_eligible": True, "source_frames": [20, 21], "sample_count": 2,
+            "window_evidence": {
+                "basis": "media_pts", "source_time_qualified": True,
+                "source_frame_ids": [20, 21], "requested_window": {"anchor_frame_id": 21},
+            },
+        }
+        arm["contract"] = metric_contract("arm_extension", arm)
+        swing.update(contact_status="confirmed", biomechanics={"metrics": {"arm_extension": arm}})
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
         self.controller.list_sessions()
         self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+        selection = {"metric_id": "arm_extension", "reference_labels": ["S0001"], "next_step": "review_frames"}
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "unit-test-key"}), patch(
             "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-            return_value={"model": "test-coach", "choices": [{"message": {"content": "双反测试评语"}}]},
+            return_value={"model": "test-coach", "choices": [{"message": {"content": json.dumps(selection)}}]},
         ) as provider:
             generated = self.request("/api/players/global-review", body={
                 "player_id": self.player, "stroke_side": "two_handed_backhand", "provider": "deepseek"
             })
-            prompt = json.dumps(provider.call_args.kwargs["payload"], ensure_ascii=False)
+            request = provider.call_args.kwargs["payload"]
+            prompt = request["messages"][1]["content"]
             self.assertNotIn("/artifacts/", prompt)
-            self.assertIn("双1(#7)", prompt)
+            self.assertNotIn(sid, prompt)
+            evidence = json.loads(prompt)
+            self.assertEqual(evidence["metrics"]["arm_extension"]["reference_labels"], ["S0001"])
+            self.assertEqual(evidence["per_swing_sequence"][0]["metrics"]["arm_extension"]["source_frames"], [20, 21])
         self.assertEqual(generated["swing_refs"][0]["event_id"], 7)
+        self.assertEqual(generated["swing_refs"][0]["reference_label"], "S0001")
         self.assertTrue(generated["swing_refs"][0]["clip_url"].endswith("clip.mp4"))
         reviews = self.request("/api/players/coach-reviews",
                                {"player_id": self.player, "stroke_side": "two_handed_backhand"})
         self.assertEqual(reviews[0]["swing_refs"], generated["swing_refs"])
         self.assertEqual(reviews[0]["model"], "test-coach")
+        self.assertIn("S0001 148.4", reviews[0]["review_text"])
         mixed = self.request("/api/players/coach-reviews",
                              {"player_id": self.player, "stroke_side": "backhand"})
         self.assertEqual(mixed, [])

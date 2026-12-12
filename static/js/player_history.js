@@ -318,7 +318,8 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
 
   function renderReview(review) {
     const item = element("details", "", "history-review");
-    const heading = [historyTime(review), strokeLabel(review.stroke_side), review.model].filter(Boolean).join(" · ");
+    const reviewStatus = review.stale ? "证据已更新" : (!review.evidence_version ? "旧版证据规则" : "");
+    const heading = [historyTime(review), strokeLabel(review.stroke_side), review.model, reviewStatus].filter(Boolean).join(" · ");
     item.append(element("summary", heading), element("p", review.review_text || "报告正文不可用", "history-review-text"));
     const refs = (Array.isArray(review.swing_refs) ? review.swing_refs : []).filter(ref =>
       typeof ref.session_id === "string" && ref.session_id && Number.isSafeInteger(ref.event_id) && ref.event_id >= 0);
@@ -329,7 +330,8 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
     const list = element("ul", "", "history-events");
     for (const ref of refs) {
       const row = element("li", "", "history-event");
-      row.append(element("p", `${ref.session_id} · 第 ${ref.event_id} 拍`, "history-detail-text"));
+      const reference = [ref.reference_label, ref.session_id, `第 ${ref.event_id} 拍`].filter(Boolean).join(" · ");
+      row.append(element("p", reference, "history-detail-text"));
       const actions = element("div", "", "history-actions");
       addAction(actions, "逐拍与指标", event => openDetails(ref.session_id, { eventId: ref.event_id, trigger: event.currentTarget }));
       const clip = addLink(actions, "报告引用视频", ref.clip_url);

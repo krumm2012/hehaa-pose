@@ -5,7 +5,7 @@
 #   scripts/bench.sh ref <run-id> [args...]   freeze the reference set from a run (--llm-review optional)
 #   scripts/bench.sh compare <run-id> [args]  tiered gates; exit 2 = hard fail, 3 = soft (with --strict-soft)
 #   scripts/bench.sh full [run-id]            run + compare against the frozen reference
-#   scripts/bench.sh check                    reference integrity + bench unit tests (no model runs)
+#   scripts/bench.sh check                    reference and geometry integrity + bench unit tests (no model runs)
 #   scripts/bench.sh accept <run-id> --reason "..." --confirm
 #   scripts/bench.sh sweep --name N --param key=v1,v2 [...]
 # Interpreter: $TENNIS_PYTHON, else ./venv_yolo26/bin/python if it runs, else ~/.venvs/tennis_yolo26/bin/python.
@@ -30,8 +30,9 @@ case "$cmd" in
   full)     id="${1:-bench-$(date +%Y%m%d-%H%M%S)}"
             "$PY" scripts/bench/run_benchmark.py --run-id "$id" --python "$PY"
             "$PY" scripts/bench/compare_runs.py --run-id "$id" ;;
-  check)    "$PY" -c "import sys; sys.path[:0]=['scripts/bench']; import build_reference as b; bad=b.verify_lock(); print('reference lock:', 'OK' if not bad else bad); sys.exit(1 if bad else 0)"
-            "$PY" -m unittest test_bench_regression test_effective_config ;;
+  check)    "$PY" scripts/bench/benchmark_geometry.py
+            "$PY" -c "import sys; sys.path[:0]=['scripts/bench']; import build_reference as b; bad=b.verify_lock(); print('reference lock:', 'OK' if not bad else bad); sys.exit(1 if bad else 0)"
+            "$PY" -m unittest test_bench_regression test_effective_config test_benchmark_camera_geometry ;;
   accept)   "$PY" scripts/bench/accept_baseline.py "$@" ;;
   sweep)    "$PY" scripts/bench/sweep.py --python "$PY" "$@" ;;
   *) sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 2 ;;

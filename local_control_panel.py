@@ -70,6 +70,7 @@ from control_panel.db_store import normalize_stroke_side
 from control_panel import command_builder, player_review, roi_preview
 from control_panel.http_handler import create_handler
 from control_panel.session_store import SessionStore
+from control_panel.astra import ReviewCenter
 
 _CONTROL_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 _CONTROL_IMPORTED_AT_UNIX_NS = time.time_ns()
@@ -88,6 +89,7 @@ class AnalysisLaunch:
     ground_binding: Any = None
     ready: bool = False
     activated: bool = False
+    review_on_completion: bool = False
 
 
 class ResidentModelHost:
@@ -222,6 +224,7 @@ class LocalPipelineController:
         self._artifacts: Dict[str, str] = {}
         self._ground_contexts = {}
         self._session_store = SessionStore(self.workspace, self._lock, lambda: self._artifacts)
+        self.review_center = ReviewCenter(self)
 
     def _notify_change(self) -> None:
         with self._change_condition:
@@ -572,6 +575,13 @@ class LocalPipelineController:
         return self._start_or_prepare(payload, prepare=True)
 
     def start(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if payload.get("astra_review") is True:
+            if (payload.get("stream_id") != LOCAL_VIDEO_ID or payload.get("roi_enabled") is False
+                    or not any(s["stream_id"] == payload.get("mapped_stream_id") and s.get("points")
+                               for s in self.streams)):
+                raise ValueError("自动复核需选择本地录像并绑定拍摄机位")
+            payload = dict(payload, evidence_bundle=True, realtime_swing_events=True,
+                           realtime_frame_output=True, output_dir="data/analysis_results/control_panel")
         return self._start_or_prepare(payload, prepare=False)
 
     def _preparation_status(self):
@@ -775,6 +785,7 @@ class LocalPipelineController:
         return AnalysisLaunch(process, runtime_config.parent, command, artifacts, model, logs, signature)
 
     def _activate_launch(self, launch, payload):
+        launch.review_on_completion = payload.get('astra_review') is True
         launch.activated = True
         self._process = launch.process
         self._active_racket_model = launch.model
@@ -887,6 +898,9 @@ class LocalPipelineController:
     def list_sessions(self) -> List[Dict[str, Any]]:
         return self._session_store.list_sessions()
 
+    def player_growth(self, player_id, session_id=None):
+        return self._session_store.growth(player_id, session_id)
+
     def list_players(self) -> List[Dict[str, Any]]:
         return self._session_store.list_players()
 
@@ -998,10 +1012,12 @@ class LocalPipelineController:
         payload: Dict[str, Any],
         report_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return process_manual_review(
+        result = process_manual_review(
             self.manual_review_paths(report_path),
             payload,
         )
+        self.list_sessions()
+        return result
 
     def auto_calibrate_manual_review(
         self,
@@ -1344,6 +1360,16 @@ class LocalPipelineController:
                     self._state = "stopped" if returncode == 0 else "failed"
                     launch.logs.append(f"[control] 进程结束，返回码 {returncode}")
             self._notify_change()
+            if launch.activated and returncode == 0:
+                try:
+                    self.list_sessions()
+                except Exception:
+                    launch.logs.append("[control] 成长记录将在下次读取时重试同步")
+            if launch.review_on_completion and returncode == 0:
+                try:
+                    self.review_center.start(launch.artifacts['session_id'])
+                except (ValueError, RuntimeError, OSError) as exc:
+                    launch.logs.append(f"[control] Astra 未启动：{exc}")
         finally:
             if stream is not None:
                 stream.close()

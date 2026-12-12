@@ -10,6 +10,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.bench import benchmark_geometry as geometry  # noqa: E402
 from pipeline import effective_config as ec  # noqa: E402
 
 BATCH_SCRIPT = ROOT / ".agents" / "skills" / "batch-swing-json" / "scripts" / "batch_swing_json.py"
@@ -50,25 +52,29 @@ def verify_video(entry: dict) -> str | None:
 
 
 def run_benchmark(args) -> dict:
-    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+    manifest_path = Path(args.manifest).expanduser().resolve()
+    contents = manifest_path.read_bytes()
+    manifest = json.loads(contents)
+    videos = [v for v in manifest["videos"] if not args.only or v["id"] in args.only]
+    if not videos:
+        raise SystemExit("no videos selected")
     run_dir = RUNS_DIR / args.run_id
     if run_dir.exists() and not args.force:
         raise SystemExit(f"run dir exists: {run_dir} (use --force or a new --run-id)")
-    (run_dir / "events").mkdir(parents=True, exist_ok=True)
-
     config = ec.apply_overrides(ec.load_effective(args.config, args.overlay), args.set)
+    inputs = geometry.prepare_geometry(config, manifest_path, manifest, run_dir, args.geometry_experiment)
+    expected = {entry["id"]: geometry.expected_geometry(entry, config) for entry in videos}
+    (run_dir / "events").mkdir(parents=True, exist_ok=True)
     configured_max_frames = (config.get("video_processing") or {}).get("max_frames", 0)
     max_frames = max(0, int(configured_max_frames if args.max_frames is None else args.max_frames))
     effective_yaml = ec.write_effective_yaml(config, run_dir / "effective_config.yaml")
     record = ec.build_record(config, base_path=args.config, overlays=args.overlay, overrides=args.set,
                              argv=sys.argv[1:], repo_root=ROOT)
+    record["geometry_inputs"] = inputs
     ec.write_record(run_dir / "effective_config.json", record)
 
     batch = load_batch_module()
     python_executable = Path(args.python) if args.python else batch.resolve_python_executable(ROOT)
-    videos = [v for v in manifest["videos"] if not args.only or v["id"] in args.only]
-    if not videos:
-        raise SystemExit("no videos selected")
 
     results = []
     started = time.perf_counter()
@@ -96,23 +102,35 @@ def run_benchmark(args) -> dict:
         )
         produced = Path(result.target_json)
         final = run_dir / "events" / f"{entry['id']}.json"
-        if result.status == "ok" and produced.exists():
-            os.replace(produced, final)
+        status, error = result.status, result.error
+        expected_sha = expected[entry["id"]]["sha256"]
+        observed_sha = None
+        if status == "ok":
+            try:
+                observed = geometry.read_applied_geometry(json.loads(produced.read_text(encoding="utf-8")))
+                observed_sha = observed["sha256"]
+                if observed_sha != expected_sha:
+                    raise ValueError("swing output geometry differs from the verified benchmark inputs")
+                os.replace(produced, final)
+            except (OSError, ValueError) as exc:
+                status, error = "failed", str(exc)
         results.append({
-            "id": entry["id"], "status": result.status, "events": result.events_count,
-            "elapsed_s": round(result.elapsed_s, 2), "error": result.error,
-            "events_file": str(final.relative_to(run_dir)) if result.status == "ok" else None,
+            "id": entry["id"], "status": status, "events": result.events_count,
+            "elapsed_s": round(result.elapsed_s, 2), "error": error,
+            "geometry_sha256": observed_sha, "expected_geometry_sha256": expected_sha,
+            "events_file": str(final.relative_to(run_dir)) if status == "ok" else None,
         })
-        print(f"  {result.status} events={result.events_count} {result.elapsed_s:.1f}s"
-              + (f" error={result.error}" if result.error else ""), flush=True)
+        print(f"  {status} events={result.events_count} {result.elapsed_s:.1f}s"
+              + (f" error={error}" if error else ""), flush=True)
 
     run = {
         "schema": "tennis.benchmark-run.v1",
         "run_id": args.run_id,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "total_elapsed_s": round(time.perf_counter() - started, 2),
-        "manifest_path": str(Path(args.manifest)),
-        "manifest_sha256": ec.file_sha256(args.manifest),
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": hashlib.sha256(contents).hexdigest(),
+        "geometry_inputs": inputs,
         "effective_config_sha256": record["effective_config_sha256"],
         "overlays": list(args.overlay), "overrides": list(args.set),
         "git_head": record["git_head"],
@@ -142,13 +160,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--racket-pose-mode", default="legacy")
     p.add_argument("--python", default=None)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--geometry-experiment", action="store_true",
+                   help="snapshot geometry from the effective config instead of the historical fixtures")
     p.add_argument("--skip-verify", action="store_true", help="skip SHA-256 check of source videos")
     p.add_argument("--verbose", action="store_true", help="stream pipeline logs")
     return p
 
 
 def main(argv=None) -> int:
-    run = run_benchmark(build_parser().parse_args(argv))
+    parser = build_parser()
+    try:
+        run = run_benchmark(parser.parse_args(argv))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"benchmark: {exc}\n")
     return 0 if all(r["status"] == "ok" for r in run["results"]) else 1
 
 
