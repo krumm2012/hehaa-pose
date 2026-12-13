@@ -1,7 +1,7 @@
 """Shared, versioned metric definitions; evidence quality is not accuracy."""
 from copy import deepcopy
 
-VERSION = 'tennis.metric-contract.v4'
+VERSION = 'tennis.metric-contract.v5'
 # formula, coordinate system, window, qualification; operational definitions only.
 DEFINITIONS = {
     'hip_shoulder_separation': ('abs(wrap180(shoulder_line_angle-hip_line_angle)); sample median', 'front image plane', 'contact source PTS +/-0.08s, clipped to event', 'observed shoulder and hip endpoints; reported source time; projected separation only'),
@@ -14,13 +14,13 @@ DEFINITIONS = {
     'balance_drift': ('distance(sample_median_center(contact),sample_median_center(early_recovery))/event_body_width', 'front image Euclidean displacement, not balance stability', 'endpoint source PTS +/-0.08s; recovery observed PTS nearest contact+0.40s within event', 'both torso centers and positive body scale; reported source time'),
     'takeback_depth': ('max min(2.5,abs(back_wrist_x-back_shoulder_mid_x)/back_shoulder_width)', 'back ROI projection restored to source pixel scale', 'start through contact', 'back wrist and shoulders; width >20 px; not physical depth'),
     'scapular_retraction': ('max min(3,back_shoulder_width/front_shoulder_width)', 'ROI coordinates restored to source pixel scale', 'start through contact', 'both shoulder widths >15 px; not anatomical scapular motion'),
-    'racket_head_speed': ('distance(current_box_center,previous_box_center)/source_dt', 'original image pixels per source second', 'contact and immediately preceding frame', 'fresh consecutive boxes; positive same-basis source dt; no km/h calibration'),
-    'racket_max_speed': ('max valid box-center pixel speed', 'original image pixels per source second', 'event window', 'same source-time and observation requirements as contact speed'),
-    'brush_angle': ('atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x))', 'front original image box centers; y increases downward', 'source time contact [-.48,0] seconds', 'candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact box; no clock gaps; noncoincident chord'),
+    'racket_head_speed': ('distance(current_front_racket_point,previous_front_racket_point)/source_dt', 'original image pixels per source second', 'contact and immediately preceding frame', 'fresh consecutive observations of the same sweet spot, head top or box center, source and declared track with positive same-basis source dt'),
+    'racket_max_speed': ('max valid same-point racket pixel speed', 'original image pixels per source second', 'event window', 'same source-time and observation requirements as contact speed'),
+    'brush_angle': ('atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x))', 'front image points of the same kind, source and declared track with y increasing downward', 'source time contact [-.48,0] seconds', 'candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact point; no clock gaps; noncoincident chord'),
     'drop_depth_ratio': ('max(0,lowest_y-contact_y)/event_body_width', 'front original image; normalized by body width', 'source time contact [-.48,0] seconds', 'qualified contact and track coverage plus positive body scale; coincident chord permits zero rise but no direction'),
     'stance': ('median atan2(abs(right_ankle_y-left_ankle_y),abs(right_ankle_x-left_ankle_x))', 'front original image ankle-line inclination', 'source time contact [-.12,+.12] seconds', '>=3 fresh ankle pairs score>=.5, span>=.2*event_body_width; coverage>=.8; range<=10 degrees; valid clocks'),
     'leg_drive': ('(max(hip_mid_y)-contact_hip_mid_y)/event_body_width', 'front original image vertical displacement', 'source time contact [-.6,0] seconds', '>=5 fresh hip pairs score>=.5; coverage>=.8; contact observed; rise>.04*event_body_width; valid clocks'),
-    'kinematic_sequence': ('circular angle derivatives; per-continuous-run median3; peak>=90% max interval; pair lag intervals including cadence', 'independent original front/back image lines and racket box centers; source seconds', 'contact [-.6,+.16] seconds', 'source-time contract; point score>=.5; line>=12px; >=6 samples per run; coverage>=.6; reject broad/boundary/ambiguous peaks and view conflicts'),
+    'kinematic_sequence': ('circular angle derivatives; per-continuous-run median3; peak>=90% max interval; pair lag intervals including cadence', 'independent original front/back image lines and consistent front racket points in source seconds', 'contact [-.6,+.16] seconds', 'source-time contract; point score>=.5; line>=12px; >=6 samples per run; coverage>=.6; reject broad/boundary/ambiguous peaks and view conflicts'),
     'swing_quality_score': ('practice scoring policy; automatic curves disabled pending independent validation; confirmed manual rubric only', 'dimensionless policy score, not physical measurement', 'event', 'practice policy eligibility; no calibrated accuracy probability'),
 }
 

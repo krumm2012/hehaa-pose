@@ -1,6 +1,6 @@
 # 指标计算契约
 
-版本：`tennis.metric-contract.v4`。实现定义源：`metric_contracts.py`。2026-10-05。
+版本为 `tennis.metric-contract.v5`，定义见 `metric_contracts.py`。更新于 2026-12-13。
 
 本文记录当前程序实际计算，不代表独立准确性验证。JSON 的每项 `contract` 与 OSD `metric_contracts`、报告数据行引用同一份定义。历史输出不自动改写；新分析携带版本。
 
@@ -22,8 +22,11 @@
 - `fresh_front_pose_v2_finite_observations`：新鲜正面观测须提供有限数值坐标、范围为[0,1]的模型分数，并通过原有分数、观测来源和源帧资格。布尔值、数值字符串、NaN和Infinity不授权测量。退化或非有限几何返回null，不把非法余弦夹成0°；关节角先归一化向量再计算点积。原始观测保持不变，旧XY记录仍明确未核验。
 - `observation_qualification`按实际选中窗口保存被拒绝的关节、源帧及原因；整帧容器异常使用`joint=null`和记录级原因。缺值时相应原因进入`contract.missing_reasons`，有其他合格样本时保留拒绝证据，不将它们自动解释为整个指标缺失。
 - 缺失值保持 null；`missing_reasons` 描述缺失，`coaching_exclusion_reason` 单独记录评分禁用原因。旧模块未提供详细原因时明确返回 `insufficient_inputs_or_qualification`，不编造原因。
-- OSD资格版本`osd_observation_qualification_v6_finite_values`：方向角与上升比分别记录`fields`。端点重合时方向角为空，合格上升比0保留为独立canonical metric；已知源帧号不匹配、非法坐标/分数及容器异常拒绝参与测量。缺来源的历史字段不能充分核验。
+- OSD资格版本`osd_observation_qualification_v7_racket_identity`：方向角与上升比分别记录`fields`。端点重合时方向角为空，合格上升比0保留为独立canonical metric；已知源帧号不匹配、非法坐标/分数及容器异常拒绝参与测量。缺来源的历史字段不能充分核验。
 - 球拍框必须是有限的四个数值坐标且宽、高为正；声明的模型分数须在[0,1]。异常主观测不能借用兼容框提升测量资格。动力链拍峰仍要求原有>=0.5模型分数，非有限速度断开片段；检测框中心不等于真实拍头。
+- 新记录按 `front_racket_grip_and_box_v1` 选择正面拍点。七点模型的握把须能关联到同帧正面手腕，且通过镜面竞争和拍框一致性检查。优先使用甜点，其次为拍头顶点。无法确认时仅允许合格的正面主框中心兜底。同一检测框若同时记为镜面和正面，不能作正面实测。兼容旧单候选记录时显式标注身份未经核验。
+- 相邻源帧的拍点种类、来源或已声明轨迹 ID 变化时，拍速留空。两个合格同源框的中心位移可单独用于筛选挥拍，不能填补拍速。弱跟踪、插值和镜面投影均不直接参加测量。轨迹 ID 缺失时，逐帧的视角与握把检查不能证明跨帧物理身份。
+- 缺球时仅在存在唯一短缺口、前后各两帧实测球方向反转、连续正面球拍和源时间共同支持时，才允许用缺口内的帧作为人工复核定位。保留 `unknown` 及原始缺帧，`racket_gap_review.measurement_eligible=false`，不生成球坐标、触球分数或教练资格。
 - 双视角解析保留`observed`、`recovered_from_mirror`、`source_frame_id`和`confidence_source`；低分、旧点和镜面补点不能因重新包装而成为新鲜测量。该更改不新增推理或三维重建。
 - 报告将证据百分比标为“证据参考…·未校准”，复核建议显示“复核提示”；过滤阈值不能批准未经验证的评分或技术规则。标明含义不等于完成概率校准。
 - 实时分段排除已发布事件尾部，但测量可从有上限的原始帧缓存读取触球窗口；不改变传统事件统计窗口。`analysis_build`记录公式/资格/评分版本、源文件哈希与生成时间，旧报告不自动重写。
@@ -44,7 +47,7 @@
 
 运动特征、分段、球质量窗口及实时等待/去重的2026-10-05更新见
 [MOTION_SOURCE_TIME.md](MOTION_SOURCE_TIME.md)。旧位移信号与源时间归一候选分开保存，
-原帧参数明确作为25Hz历史调参单位。下表与v4实现定义保持一致，并共同应用上述数值资格规则。未标定空间含义和独立准确性仍待验证。
+原帧参数明确作为25Hz历史调参单位。下表与 v5 实现定义保持一致，并共同应用上述数值资格规则。未标定空间含义和独立准确性仍待验证。
 
 | ID | 公式 | 坐标系 | 窗口 | 有效条件 |
 |---|---|---|---|---|
@@ -58,13 +61,13 @@
 | balance_drift | distance(sample_median_center(contact),sample_median_center(early_recovery))/event_body_width | front image Euclidean displacement, not balance stability | endpoint source PTS +/-0.08s; recovery observed PTS nearest contact+0.40s within event | both torso centers and positive body scale; reported source time |
 | takeback_depth | max min(2.5,abs(back_wrist_x-back_shoulder_mid_x)/back_shoulder_width) | back ROI projection restored to source pixel scale | start through contact | back wrist and shoulders; width >20 px; not physical depth |
 | scapular_retraction | max min(3,back_shoulder_width/front_shoulder_width) | ROI coordinates restored to source pixel scale | start through contact | both shoulder widths >15 px; not anatomical scapular motion |
-| racket_head_speed | distance(current_box_center,previous_box_center)/source_dt | original image pixels per source second | contact and immediately preceding frame | fresh consecutive boxes; positive same-basis source dt; no km/h calibration |
-| racket_max_speed | max valid box-center pixel speed | original image pixels per source second | event window | same source-time and observation requirements as contact speed |
-| brush_angle | atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x)) | front original image box centers; y increases downward | source time contact [-.48,0] seconds | candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact box; no clock gaps; noncoincident chord |
+| racket_head_speed | distance(current_front_racket_point,previous_front_racket_point)/source_dt | original image pixels per source second | contact and immediately preceding frame | fresh consecutive observations of the same sweet spot, head top or box center, source and declared track with positive same-basis source dt |
+| racket_max_speed | max valid same-point racket pixel speed | original image pixels per source second | event window | same source-time and observation requirements as contact speed |
+| brush_angle | atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x)) | front image points of the same kind, source and declared track with y increasing downward | source time contact [-.48,0] seconds | candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact point; no clock gaps; noncoincident chord |
 | drop_depth_ratio | max(0,lowest_y-contact_y)/event_body_width | front original image; normalized by body width | source time contact [-.48,0] seconds | qualified contact and track coverage plus positive body scale; coincident chord permits zero rise but no direction |
 | stance | median atan2(abs(right_ankle_y-left_ankle_y),abs(right_ankle_x-left_ankle_x)) | front original image ankle-line inclination | source time contact [-.12,+.12] seconds | >=3 fresh ankle pairs score>=.5, span>=.2*event_body_width; coverage>=.8; range<=10 degrees; valid clocks |
 | leg_drive | (max(hip_mid_y)-contact_hip_mid_y)/event_body_width | front original image vertical displacement | source time contact [-.6,0] seconds | >=5 fresh hip pairs score>=.5; coverage>=.8; contact observed; rise>.04*event_body_width; valid clocks |
-| kinematic_sequence | circular angle derivatives; per-continuous-run median3; peak>=90% max interval; pair lag intervals including cadence | independent original front/back image lines and racket box centers; source seconds | contact [-.6,+.16] seconds | source-time contract; point score>=.5; line>=12px; >=6 samples per run; coverage>=.6; reject broad/boundary/ambiguous peaks and view conflicts |
+| kinematic_sequence | circular angle derivatives; per-continuous-run median3; peak>=90% max interval; pair lag intervals including cadence | independent original front/back image lines and consistent front racket points in source seconds | contact [-.6,+.16] seconds | source-time contract; point score>=.5; line>=12px; >=6 samples per run; coverage>=.6; reject broad/boundary/ambiguous peaks and view conflicts |
 | swing_quality_score | practice scoring policy; automatic curves disabled pending independent validation; confirmed manual rubric only | dimensionless policy score, not physical measurement | event | practice policy eligibility; no calibrated accuracy probability |
 
 ## 验证

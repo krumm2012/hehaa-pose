@@ -8,6 +8,7 @@ from statistics import median
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from metric_source_windows import MetricWindowContext, attach_window, combine_windows
 from image_motion_measurements import POLICY_VERSION as IMAGE_MOTION_POLICY
+from racket_identity import feature_identity
 from observation_policy import (finite_number, finite_point, image_joint_angle,
                                 measurement_pose_with_evidence, qualified_front_point)
 
@@ -485,10 +486,11 @@ def _calculate_extended_tier_biomechanics(
     """Raw image estimates; unsupported legacy peaks never establish a chain."""
     windows = MetricWindowContext(features_in_event)
     features_by_id = {f['frame_id']: f for f in features_in_event}
-    # Uncalibrated image speed is a box-centre velocity, not racket-head km/h.
+    # Retain the actual point behind the displayed speed, including window fallback.
     contact_f = next((f for f in features_in_event if f.get("frame_id") == contact_frame), {})
     speed_samples = [f for f in features_in_event if f.get("racket_speed_px_s") is not None]
-    image_peak = max((f["racket_speed_px_s"] for f in speed_samples), default=None)
+    peak_sample = max(speed_samples, key=lambda f: f["racket_speed_px_s"], default=None)
+    image_peak = peak_sample["racket_speed_px_s"] if peak_sample else None
     contact_image_speed = contact_f.get("racket_speed_px_s")
 
     contact_speed_window = windows.around(contact_frame, before=0.08, after=0.08, legacy_before=2, legacy_after=2)
@@ -513,6 +515,13 @@ def _calculate_extended_tier_biomechanics(
     else:
         display_px_s, display_speed_source = None, None
 
+    display_sample = (contact_f if display_speed_source == "contact_frame" else
+                      contact_window_best if display_speed_source == "contact_window_peak" else peak_sample)
+
+    def point_label(feature):
+        kind = (feature or {}).get("racket_measurement_point_type", "box_center")
+        return "raw_racket_box_center" if kind == "box_center" else kind
+
     kmh_samples = [f["racket_head_speed_kmh"] for f in features_in_event if f.get("racket_head_speed_kmh") is not None]
     max_kmh = max(kmh_samples, default=None)
     contact_kmh = contact_f.get("racket_head_speed_kmh")
@@ -526,6 +535,7 @@ def _calculate_extended_tier_biomechanics(
         for f in pre_contact_feats
         if f.get("racket_measurement_point", f.get("racket_center")) is not None
         and f.get("racket_center_source", "detected") == "detected"
+        and feature_identity(f) == feature_identity(contact_f)
     ]
     low_to_high_angle = 0.0
     racket_drop_px = 0.0
@@ -596,28 +606,23 @@ def _calculate_extended_tier_biomechanics(
             "measurement_policy": IMAGE_MOTION_POLICY,
             "geometry_assumptions": contact_f.get("racket_speed_geometry_assumptions"),
             "ground_calibration_sha256": contact_f.get("racket_speed_ground_calibration_sha256"),
-            "measurement_point": (
-                "sweet_spot_7pt"
-                if contact_f.get("racket_measurement_point_type") == "sweet_spot_7pt"
-                else "raw_racket_box_center"
-            ),
+            "measurement_point": point_label(display_sample) if display_sample else "unavailable",
+            "max_measurement_point": point_label(peak_sample) if peak_sample else "unavailable",
             "status": ("homography_height_debiased" if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event)
                        else "ground_homography_calibrated" if speed_calibrated else "uncalibrated"),
             "contact_time_basis": contact_f.get("racket_speed_time_basis"),
             "confidence": 0.88 if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event) else (0.85 if speed_calibrated else 0.0),
             "coach_eligible": False,
             "observability": ("height_debiased_projected_speed" if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event)
-                              else "ground_plane_projected_speed" if speed_calibrated else "image_box_center_speed"),
+                              else "ground_plane_projected_speed" if speed_calibrated
+                              else "image_racket_landmark_speed" if display_sample and point_label(display_sample).endswith("_7pt")
+                              else "image_box_center_speed"),
         },
         "brush_angle": {
             "low_to_high_angle_deg": low_to_high_angle if brush_observed else None,
             "drop_depth_px": racket_drop_px if brush_observed else None,
             "drop_depth_ratio": racket_drop_ratio if brush_observed and body_width else None,
-            "measurement_point": (
-                "sweet_spot_7pt"
-                if any(f.get("racket_measurement_point_type") == "sweet_spot_7pt" for f in pre_contact_feats)
-                else "raw_racket_box_center"
-            ),
+            "measurement_point": point_label(contact_f),
             "confidence": 0.0,
             "coach_eligible": False,
         },
@@ -903,6 +908,8 @@ def aggregate_event_biomechanics(
         body_width=body_width,
         fps=float(event.get("fps") or 25.0),
     )
+    arm_side = next((f.get('dominant_hand') for f in features_in_event
+                     if f.get('dominant_hand') in ('left', 'right')), 'right')
     if any(row.get("kinematic_views") for row in frames):
         from kinematic_sequence import analyze_kinematic_sequence
         fps_val = float(event.get("fps") or 25.0)
@@ -913,6 +920,7 @@ def aggregate_event_biomechanics(
             contact_frame,
             fps_val,
             window_seconds=(-0.60, follow_through_win),
+            dominant_hand=arm_side,
         )
         ks_cross_reason = (ext["kinematic_sequence"].get("cross_validation") or {}).get("reason")
         ks_racket_status = (ext["kinematic_sequence"].get("racket_evidence") or {}).get("status")
@@ -923,6 +931,7 @@ def aggregate_event_biomechanics(
                 fps_val,
                 window_seconds=(-0.60, follow_through_win),
                 regularize_cadence=True,
+                dominant_hand=arm_side,
             )
             if (reg_seq.get("cross_validation") or {}).get("status") in ("agree", "single_view"):
                 ext["kinematic_sequence"]["cadence_regularized_reference"] = {
@@ -1137,8 +1146,6 @@ def aggregate_event_biomechanics(
     from practice_scoring import attach_score
     attach_score({**event, "biomechanics": result})
     from metric_contracts import attach_metric_contracts
-    arm_side = next((f.get('dominant_hand') for f in features_in_event
-                     if f.get('dominant_hand') in ('left', 'right')), 'right')
     torso = {'left_shoulder', 'right_shoulder', 'left_hip', 'right_hip'}
     requirements = {
         'arm_extension': {f'{arm_side}_{joint}' for joint in ('shoulder', 'elbow', 'wrist')},

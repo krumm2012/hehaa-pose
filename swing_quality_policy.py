@@ -8,6 +8,7 @@ from typing import Dict, Set
 BALL_MIN_EVENT_RATIO = 0.20
 BALL_CONTACT_WINDOW_RADIUS = 4
 BALL_MIN_CONTACT_DETECTIONS = 2
+RACKET_CONTACT_DISTANCE_PX = 180.0
 
 
 def ball_tracking_requires_capture(quality: Dict) -> bool:

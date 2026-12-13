@@ -23,6 +23,8 @@ echo "[3/3] Running fast Python unit tests..."
   test_control_panel_p0.py \
   test_calibrate_mirror.py \
   test_control_racket_models.py \
+  test_racket_identity.py \
+  test_racket_temporal_tracker.py \
   test_coreml_rgb_runtime.py \
   test_resident_coreml.py \
   test_resident_panel_lifecycle.py \

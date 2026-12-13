@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from swing_event_analyzer import analyze_frame_records
+from racket_identity import feature_identity
 from practice_score_adapter import resolve_practice_score
 from swing_coach_calibration import calibrate_coaching_event
 from event_source_timing import analyze_event_source_timing, PHASE_RULE_EXCLUSION, POLICY_VERSION as PHASE_TIME_POLICY
@@ -264,6 +265,9 @@ def _interpolate_point(features_by_frame: Dict[int, Dict], frame_id: int, key: s
 
     left = max(before, key=lambda item: item[0])
     right = min(after, key=lambda item: item[0])
+    if (key == 'racket_center' and
+            feature_identity(features_by_frame[left[0]]) != feature_identity(features_by_frame[right[0]])):
+        return None, 'missing', 0.
     span = right[0] - left[0]
     if span <= 0 or span > 3 or any(fid not in windows.by_id for fid in range(left[0], right[0] + 1)):
         return None, 'missing', 0.
@@ -421,18 +425,22 @@ def _ball_metrics(event_features: List[Dict], contact_frame: int, features_by_fr
 def _racket_metrics(event_features: List[Dict], contact_frame: int, peak_frame: int, features_by_frame: Dict[int, Dict], windows=None) -> Dict:
     contact = _nearest_feature(features_by_frame, contact_frame)
     peak = _nearest_feature(features_by_frame, peak_frame)
-    detections = [f.get("racket_center") for f in event_features]
+    identity = feature_identity(contact)
+    detections = [f.get("racket_center") if feature_identity(f) == identity
+                  and f.get("racket_center_source", "detected") == "detected" else None
+                  for f in event_features]
     path_angle = _trajectory_angle(detections)
     low_to_high = _low_to_high_ratio(detections)
     peak_center, peak_source, peak_confidence = _interpolate_point(features_by_frame, peak_frame, "racket_center", windows=windows)
-    contact_center = _point(contact.get("racket_center"))
+    contact_center = (_point(contact.get("racket_center"))
+                      if contact.get("racket_center_source", "detected") == "detected" else None)
     active_wrist = _point(contact.get("wrist"))
     racket_lag = _distance(active_wrist, contact_center)
     lag_confidence = 0.0
     if racket_lag is not None:
         lag_confidence = min(1.0, 0.45 + round(sum(1 for p in detections if p is not None) / max(1, len(detections)), 4) * 0.55)
     return {
-        "racket_center_at_contact": contact.get("racket_center"),
+        "racket_center_at_contact": contact_center,
         "racket_center_at_peak": peak_center,
         "racket_center_at_peak_source": peak_source,
         "racket_center_at_peak_confidence": peak_confidence,

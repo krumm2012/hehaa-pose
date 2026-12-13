@@ -147,7 +147,7 @@ const escapeHtml = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
             'kinematic_sequence': {},
         }})
         self.assertIn('4200', win_page)
-        self.assertIn('触球±2帧峰值', win_page)
+        self.assertIn('触球窗口峰值', win_page)
         self.assertIn('事件峰值 6500 px/s', win_page)
 
         max_page = self.render_event({'event_id': 5, 'extended_biomechanics': {
@@ -155,7 +155,17 @@ const escapeHtml = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
             'kinematic_sequence': {},
         }})
         self.assertIn('6500', max_page)
-        self.assertIn('事件峰值（触球窗口遮挡 · km/h 未标定）', max_page)
+        self.assertIn('事件峰值（触球窗口无有效速度 · km/h 未标定）', max_page)
+
+    def test_contact_and_peak_identify_their_own_measurement_point(self):
+        page = self.render_event({'event_id': 6, 'extended_biomechanics': {
+            'racket_head_speed': {'contact_px_s': 0, 'measurement_point': 'sweet_spot_7pt',
+                                  'max_px_s': 4400, 'max_measurement_point': 'raw_racket_box_center'},
+            'kinematic_sequence': {},
+        }})
+        self.assertIn('候选触球帧 · 甜点', page)
+        self.assertIn('事件峰值 4400 px/s · 拍框中心', page)
+        self.assertNotIn('球拍框中心像素速度', page)
 
 
 if __name__ == '__main__':

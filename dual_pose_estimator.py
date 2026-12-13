@@ -28,7 +28,8 @@ from dual_view_biomechanics import (
     DualViewBiomechanicsResult,
     Keypoint,
 )
-from dual_view_manager import DualViewCropInfo, DualViewFrame
+from dual_view_manager import DualViewCropInfo, PlayerArea, DualViewFrame
+from observation_policy import finite_number
 import dual_pose_front_candidates
 
 logger = logging.getLogger("DualPoseEstimator")
@@ -55,6 +56,46 @@ TORSO_KEYPOINT_PAIRS: List[Tuple[str, str]] = [
     ("left_shoulder", "right_shoulder"),
     ("left_hip", "right_hip"),
 ]
+
+# Two crops can contain the same foreground player. Compare both segment
+# midpoints in source pixels, independent of crop size and mirror flip.
+_DUPLICATE_TORSO_RATIO = .25
+
+
+def _source_torso(candidate, crop):
+    segments = []
+    for names in TORSO_KEYPOINT_PAIRS:
+        pair = [candidate.get(name) for name in names]
+        if any(p is None or len(p) < 3 or any(finite_number(v) is None for v in p[:3])
+               or not .5 <= p[2] <= 1 for p in pair):
+            return None
+        segments.append([crop.map_to_original(*p[:2]) if crop else p[:2] for p in pair])
+    shoulders, hips = segments
+    shoulder_center, hip_center = (tuple((u + v) * .5 for u, v in zip(*pair)) for pair in segments)
+    length = math.dist(shoulder_center, hip_center)
+    if not math.isfinite(length) or length <= 1e-6:
+        return None
+    return shoulders, hips, shoulder_center, hip_center, length
+
+
+def _same_foreground(torso, front, back_crop):
+    if front is None:
+        return False
+    shoulders, _, center, hip, length = torso
+    other, _, f_center, f_hip, f_length = front
+    radius = _DUPLICATE_TORSO_RATIO * min(length, f_length)
+    if math.dist(center, f_center) > radius:
+        return False
+    if math.dist(hip, f_hip) <= radius:
+        return True
+    # The back crop can cut off the player's hips. In that case the model
+    # shortens the torso. Require BOTH shoulder endpoints (either handedness)
+    # and lateral hip agreement, not just coincident shoulder centers.
+    if (back_crop is None or f_hip[1] <= back_crop.bbox_orig[3]
+            or abs(hip[0] - f_hip[0]) > radius or not center[1] < hip[1] < f_hip[1]):
+        return False
+    return any(all(math.dist(a, b) <= radius for a, b in zip(shoulders, order))
+               for order in (other, other[::-1]))
 
 LEG_KEYPOINT_PAIRS: List[Tuple[str, str]] = [
     ("left_knee", "right_knee"),
@@ -101,6 +142,7 @@ class DualPoseResult:
     timestamp_ms: Optional[float] = None
     # 背面机位检测到的人脸眼睛隐私遮挡框 [(x1, y1, x2, y2), ...]
     back_view_eyes: List[Tuple[int, int, int, int]] = field(default_factory=list)
+    back_foreground_rejections: int = 0
 
 
 class DualPoseEstimator:
@@ -146,6 +188,7 @@ class DualPoseEstimator:
         self._last_back_eyes: List[Tuple[int, int, int, int]] = []
         self._last_valid_back_pose: Dict[str, Keypoint] = {}
         self._back_missing_count: int = 0
+        self._back_foreground_rejections = 0
         self._has_back_orientation_anchor: bool = False
         self._last_valid_front_pose: Dict[str, Keypoint] = {}
         self._front_missing_count: int = 0
@@ -254,41 +297,38 @@ class DualPoseEstimator:
             result[name] = replace(point,x=x,y=y,observed=False)
         return result
 
-    def _select_back_candidate(self, candidates, crop_info, is_point_in_mirror_fn):
+    def _fresh_front_torso(self, pose, crop):
+        fid = self._source_frame_id
+        return _source_torso({
+            name: (p.x, p.y, p.conf)
+            for pair in TORSO_KEYPOINT_PAIRS for name in pair
+            if (p := pose.get(name)) is not None and p.observed and not p.recovered_from_mirror
+            and p.confidence_source != "unavailable" and type(p.source_frame_id) is int
+            and p.source_frame_id == fid
+        }, crop)
+
+    def _select_back_candidate(self, candidates, crop_info, is_point_in_mirror_fn,
+                               front_reference=None):
         """Gate fresh torso evidence by mirror geometry and source-space continuity."""
+        front = front_reference() if front_reference else None
         ranked = []
         previous = getattr(self, '_back_identity_anchor', None)
         if self._back_missing_count >= 3:
             previous = None
         for index, pose in enumerate(candidates):
-            shoulders = [pose.get(name) for name in ('left_shoulder','right_shoulder')]
-            if any(p is None or len(p)<3 or p[2]<.5
-                   or not all(math.isfinite(float(v)) for v in p[:3]) for p in shoulders):
+            torso = _source_torso(pose, crop_info)
+            if torso is None:
                 continue
-            hips = [pose.get(name) for name in ('left_hip','right_hip')]
-            # A partial foreground face/shoulder detection may also lie inside
-            # the mirror polygon. Require an independently observed torso.
-            if any(p is None or len(p)<3 or p[2]<.5
-                   or not all(math.isfinite(float(v)) for v in p[:3]) for p in hips):
+            points, hip_points, center, hip_center, torso_length = torso
+            if _same_foreground(torso, front, crop_info):
+                self._back_foreground_rejections += 1
                 continue
-            project = crop_info.map_to_original if crop_info else lambda x,y:(x,y)
-            points = [project(p[0],p[1]) for p in shoulders]
-            center = tuple(sum(p[i] for p in points)/2 for i in (0,1))
-            hip_points = [project(p[0], p[1]) for p in hips]
-            hip_center = tuple(sum(p[i] for p in hip_points)/2 for i in (0, 1))
             # Identity continuity uses torso length: shoulder width collapses
             # during a side-on turn and a fixed pixel gate changes with input
             # resolution. This does not grant shoulder-angle eligibility.
-            torso_length = math.dist(center, hip_center)
             span = max(math.dist(*points), torso_length)
-            if torso_length <= 1e-6:
-                continue
             if is_point_in_mirror_fn is not None:
-                if not all(is_point_in_mirror_fn(*point) for point in points):
-                    continue
-                hips = [pose.get(n) for n in ('left_hip','right_hip')]
-                if any(p is not None and len(p)>2 and p[2]>=.5
-                       and not is_point_in_mirror_fn(*project(p[0],p[1])) for p in hips):
+                if not all(is_point_in_mirror_fn(*point) for point in points + hip_points):
                     continue
             else:
                 # Without mirror geometry, retain conservative face rejection.
@@ -562,6 +602,8 @@ class DualPoseEstimator:
         crop_info: Optional[DualViewCropInfo] = None,
         is_point_in_mirror_fn: Optional[Callable[[float, float], bool]] = None,
         source_pixels: bool = False,
+        front_reference: Optional[Callable] = None,
+        player_area: Optional[PlayerArea] = None,
     ) -> Dict[str, Keypoint]:
         """对单路裁剪视角画面进行姿态估计。"""
         active_model = model or (self.model_back if is_back_view and self.model_back is not None else self.model_front) or self.model
@@ -599,12 +641,14 @@ class DualPoseEstimator:
                 self._last_back_eyes = self._extract_eye_boxes_from_kp_data(kp_data, h, w)
                 candidate_maps = [{name: tuple(person[i]) for i,name in COCO_KEYPOINTS.items() if i < len(person)}
                                   for person in kp_data]
-                index = self._select_back_candidate(candidate_maps, crop_info, is_point_in_mirror_fn)
+                index = self._select_back_candidate(candidate_maps, crop_info, is_point_in_mirror_fn,
+                                                    front_reference)
                 if index is not None:
                     best_person = kp_data[index]
             else:
                 best_person = self._select_front_candidate_ultralytics(
-                    kp_data, h, w, crop_info=crop_info, is_point_in_mirror_fn=is_point_in_mirror_fn
+                    kp_data, h, w, crop_info=crop_info, is_point_in_mirror_fn=is_point_in_mirror_fn,
+                    player_area=player_area,
                 )
 
             parsed = {}
@@ -657,6 +701,8 @@ class DualPoseEstimator:
                     is_point_in_mirror_fn=is_point_in_mirror_fn,
                     w=w,
                     h=h,
+                    front_reference=front_reference,
+                    player_area=player_area,
                 )
             except Exception as e:
                 logger.debug(f"CoreML prediction exception: {e}")
@@ -672,6 +718,8 @@ class DualPoseEstimator:
         is_point_in_mirror_fn: Optional[Callable[[float, float], bool]],
         w: int,
         h: int,
+        front_reference: Optional[Callable] = None,
+        player_area: Optional[PlayerArea] = None,
     ) -> Dict[str, Keypoint]:
         """复用 Core ML 单视角候选筛选、背面双守卫与短时缓存逻辑。"""
         if not kpts_list:
@@ -686,12 +734,14 @@ class DualPoseEstimator:
         best = None
         if is_back_view:
             self._last_back_eyes = self._extract_eye_boxes_from_kpts_list(kpts_list, h, w)
-            index = self._select_back_candidate(kpts_list, crop_info, is_point_in_mirror_fn)
+            index = self._select_back_candidate(kpts_list, crop_info, is_point_in_mirror_fn,
+                                                front_reference)
             if index is not None:
                 best = kpts_list[index]
         else:
             best = self._select_front_candidate_coreml(
-                kpts_list, h, w, crop_info=crop_info, is_point_in_mirror_fn=is_point_in_mirror_fn
+                kpts_list, h, w, crop_info=crop_info, is_point_in_mirror_fn=is_point_in_mirror_fn,
+                player_area=player_area,
             )
 
         parsed = {}
@@ -768,7 +818,9 @@ class DualPoseEstimator:
         # 1. 姿态估计（支持 2 合 1 拼图单次推理，或双实例并发）
         self._source_frame_id = dual_frame.frame_id
         self._last_back_eyes = []
+        self._back_foreground_rejections = 0
         is_mirror_fn = getattr(dual_frame, "is_point_in_mirror_fn", None)
+        player_area = getattr(dual_frame, "player_area", None)
         if (
             self.stitched_single_pass
             and self.backend == "coreml"
@@ -798,6 +850,7 @@ class DualPoseEstimator:
                 is_point_in_mirror_fn=is_mirror_fn,
                 w=fw,
                 h=fh,
+                player_area=player_area,
             )
             back_pose_local = self._finalize_coreml_view_candidates(
                 back_kpts_list,
@@ -806,6 +859,7 @@ class DualPoseEstimator:
                 is_point_in_mirror_fn=is_mirror_fn,
                 w=bw,
                 h=bh,
+                front_reference=lambda: self._fresh_front_torso(front_pose_local, dual_frame.front_info),
             )
         elif (
             self.concurrent
@@ -822,6 +876,7 @@ class DualPoseEstimator:
                 dual_frame.front_info,
                 is_mirror_fn,
                 dual_frame.front_source_pixels,
+                player_area=player_area,
             )
             fut_back = self._pool.submit(
                 self._predict_single_view,
@@ -831,6 +886,8 @@ class DualPoseEstimator:
                 dual_frame.back_info,
                 is_mirror_fn,
                 dual_frame.back_source_pixels,
+                # Join only after both models have run, before ranking or caching the back view.
+                lambda: self._fresh_front_torso(fut_front.result(), dual_frame.front_info),
             )
             front_pose_local = fut_front.result()
             back_pose_local = fut_back.result()
@@ -842,6 +899,7 @@ class DualPoseEstimator:
                 crop_info=dual_frame.front_info,
                 is_point_in_mirror_fn=is_mirror_fn,
                 source_pixels=dual_frame.front_source_pixels,
+                player_area=player_area,
             )
             back_pose_local = self._predict_single_view(
                 dual_frame.back_frame,
@@ -850,6 +908,7 @@ class DualPoseEstimator:
                 crop_info=dual_frame.back_info,
                 is_point_in_mirror_fn=is_mirror_fn,
                 source_pixels=dual_frame.back_source_pixels,
+                front_reference=lambda: self._fresh_front_torso(front_pose_local, dual_frame.front_info),
             )
         back_eyes = list(self._last_back_eyes)
 
@@ -858,11 +917,14 @@ class DualPoseEstimator:
         back_pose_orig = self._map_pose_to_original(back_pose_local, dual_frame.back_info)
 
         # 2.5 跨视角解剖朝向冷启动与长丢帧重对齐保护 (Level 2)
-        if not self._has_back_orientation_anchor or self._back_missing_count >= 3:
-            if back_pose_local and front_pose_orig and back_pose_orig:
-                if self._verify_cross_view_cold_start(front_pose_orig, back_pose_orig, back_pose_local):
-                    self._last_valid_back_pose = back_pose_local
-                self._has_back_orientation_anchor = True
+        if self._back_missing_count >= 3:
+            self._has_back_orientation_anchor = False
+        # Do not let a held pose establish the orientation of a new track.
+        if (not self._has_back_orientation_anchor and self._front_missing_count == 0
+                and self._back_missing_count == 0 and front_pose_orig and back_pose_orig):
+            if self._verify_cross_view_cold_start(front_pose_orig, back_pose_orig, back_pose_local):
+                self._last_valid_back_pose = back_pose_local
+            self._has_back_orientation_anchor = True
 
         # 3. 生物力学融合计算
         # 如果提供了原图 ball_pos，将其映射至正面机位坐标用于击球手与触球间距分析
@@ -896,6 +958,7 @@ class DualPoseEstimator:
             biomechanics=biomech_res,
             timestamp_ms=dual_frame.timestamp_ms,
             back_view_eyes=back_eyes,
+            back_foreground_rejections=self._back_foreground_rejections,
         )
 
     def reset(self):

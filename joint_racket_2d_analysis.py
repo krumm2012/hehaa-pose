@@ -7,6 +7,7 @@ from collections import Counter
 from statistics import median
 
 POLICY = 'joint_racket_2d_v1'
+VIEW_AMBIGUITY_RATIO = .005
 RACKET_POINTS = ('butt_cap', 'grip_center', 'throat', 'sweet_spot', 'head_top', 'frame_left', 'frame_right')
 BODY_POINTS = tuple(f'{side}_{joint}' for side in ('left', 'right')
                     for joint in ('shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle'))
@@ -21,7 +22,8 @@ def qualified_point(point, frame_id, threshold=.5):
         return None, 'missing_point'
     if point.get('source_frame_id') != frame_id or type(point.get('source_frame_id')) is not int:
         return None, 'source_frame_mismatch'
-    if point.get('observed') is not True or point.get('recovered_from_mirror'):
+    if (point.get('observed') is not True or point.get('recovered_from_mirror')
+            or point.get('is_recovered') or point.get('measurement_eligible') is False):
         return None, 'derived_or_unobserved'
     if point.get('confidence_source') == 'unavailable':
         return None, 'score_unavailable'
@@ -46,24 +48,61 @@ def source_seconds(row):
     return None
 
 
-def associate_rackets(row, bodies, size, distance_ratio=.05, ambiguity_ratio=.005):
+def declared_racket_view(item):
+    """Honor explicit view metadata at both the observation and candidate level."""
+    views = {("back" if v == "mirror" else v)
+             for v in (item.get("view"), item.get("view_assignment"), item.get("association_view"))
+             if v in ("front", "back", "mirror")}
+    if len(views) > 1:
+        return "conflict"
+    return next(iter(views), None)
+
+
+def current_racket_pose(row):
+    """A stale or missing observation cannot be requalified by a projected wrist."""
+    obs = row.get('racket_pose')
+    fid = row.get('frame_id')
+    if (not isinstance(obs, dict) or type(fid) is not int or fid < 0
+            or type(obs.get('frame_id')) is not int or obs['frame_id'] != fid
+            or type(obs.get('source_frame_id', fid)) is not int or obs.get('source_frame_id', fid) != fid
+            or obs.get('status') != 'observed' or obs.get('observed', True) is not True
+            or obs.get('recovered_from_mirror') or obs.get('is_recovered')
+            or obs.get('measurement_eligible') is False
+            or not isinstance(obs.get('candidates', []), (list, tuple))):
+        return {}
+    return obs
+
+
+def eligible_racket_candidate(candidate, fid, view):
+    return (isinstance(candidate, dict) and isinstance(candidate.get('keypoints'), dict)
+            and candidate.get('source') == 'racket_pose_model' and candidate.get('observed') is True
+            and not candidate.get('recovered_from_mirror') and not candidate.get('is_recovered')
+            and candidate.get('coordinate_space', 'original_source_pixels') == 'original_source_pixels'
+            and candidate.get('measurement_eligible') is not False
+            and declared_racket_view(candidate) in (None, view)
+            and type(candidate.get('source_frame_id')) is int and candidate['source_frame_id'] == fid
+            and finite(candidate.get('confidence')) and .25 <= candidate['confidence'] <= 1)
+
+
+def associate_rackets(row, bodies, size, distance_ratio=.05, ambiguity_ratio=VIEW_AMBIGUITY_RATIO):
     """Independent wrist/grip proximity candidates, rejecting duplicate view use."""
-    fid = row['frame_id']; obs = row.get('racket_pose') or {}
-    limit = math.hypot(*size) * distance_ratio
-    margin = math.hypot(*size) * ambiguity_ratio
-    candidates = obs.get('candidates') or []
+    fid = row['frame_id']
+    obs = current_racket_pose(row)
+    # Old unrendered journals can lack the original dimensions. Retain their
+    # existing 220 px grip limit, without assuming a camera resolution.
+    limit = math.hypot(*size) * distance_ratio if size else 220.
+    margin = math.hypot(*size) * ambiguity_ratio if size else 22.
+    candidates = obs.get('candidates', [])
     result = {}
     for view in ('front', 'back'):
         wrist_entries = [(side, bodies[view].get(side+'_wrist')) for side in ('left', 'right')]
         wrist_entries = [(s, w) for s, w in wrist_entries if w is not None]
         eligible = []
         reason = 'no_qualified_wrist' if not wrist_entries else 'no_qualified_racket_grip'
-        if (wrist_entries and obs.get('frame_id') == fid and obs.get('status') == 'observed'
+        if (wrist_entries and declared_racket_view(obs) in (None, view)
                 and obs.get('coordinate_space') == 'original_source_pixels'):
             for index, candidate in enumerate(candidates):
-                if (candidate.get('source') != 'racket_pose_model' or candidate.get('observed') is not True
-                        or candidate.get('source_frame_id') != fid
-                        or not finite(candidate.get('confidence')) or not .25 <= candidate['confidence'] <= 1):
+                if not eligible_racket_candidate(candidate, fid, view):
                     continue
                 grip, _ = qualified_point((candidate.get('keypoints') or {}).get('grip_center'), fid)
                 if grip is None:
@@ -143,9 +182,8 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
     """
     from mirror_geometry import estimate_cross_view_torso_transform, map_mirror_point_planar
     fid = row['frame_id']
-    obs = row.get('racket_pose') or {}
-    valid_obs = (obs.get('frame_id') == fid and obs.get('status') == 'observed'
-                 and obs.get('coordinate_space') == 'original_source_pixels')
+    obs = current_racket_pose(row)
+    valid_obs = obs.get('coordinate_space') == 'original_source_pixels'
     diag_len = math.hypot(*image_size)
     rescue_limit = diag_len * 0.065
 
@@ -213,7 +251,8 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
 
     if valid_obs and candidates:
         for view in ('front', 'back'):
-            if assoc[view]['candidate_index'] is not None:
+            if (assoc[view]['candidate_index'] is not None or declared_racket_view(obs) not in (None, view)
+                    or assoc[view].get('reason') in ('ambiguous_grip_assignment', 'same_candidate_competes_for_both_views')):
                 continue
             wrists = [(s, merged_body[view].get(s + '_wrist')) for s in ('left', 'right')]
             wrists = [(s, w) for s, w in wrists if w is not None]
@@ -223,9 +262,7 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
             for idx, cand in enumerate(candidates):
                 if idx in used_indices:
                     continue
-                if (cand.get('source') != 'racket_pose_model' or cand.get('observed') is not True
-                        or cand.get('source_frame_id') != fid
-                        or not finite(cand.get('confidence')) or not 0.25 <= cand['confidence'] <= 1):
+                if not eligible_racket_candidate(cand, fid, view):
                     continue
                 kpts = cand.get('keypoints') or {}
                 grip, _ = qualified_point(kpts.get('grip_center'), fid, threshold=0.35)
@@ -366,7 +403,7 @@ def analyze_frames(rows, image_size):
                 bodies[view][name]=xy;key=f'{view}.body.{name}'
                 tracks[key]=xy;reasons[key]=reason
         assoc=associate_rackets(row,bodies,image_size)
-        obs=row.get('racket_pose')or{}; candidates=obs.get('candidates')or[]
+        candidates = current_racket_pose(row).get('candidates', [])
         metrics={};rackets={}
         for view in ('front','back'):
             index=assoc[view]['candidate_index'];rackets[view]={}
@@ -400,7 +437,7 @@ def analyze_frames(rows, image_size):
         ball, origin=measurement_ball(row)
         if origin != 'fresh_model_observation':ball=None
         tracks['ball']=ball;reasons['ball']=None if ball else 'no_qualified_active_ball'
-        tracks['racket_detector_any']=[0,0] if obs.get('frame_id')==fid and obs.get('status')=='observed' and candidates else None
+        tracks['racket_detector_any'] = [0, 0] if candidates else None
         reasons['racket_detector_any']=None if tracks['racket_detector_any'] else 'no_raw_racket_candidate'
         for view in ('front','back'):
             metrics[view]['ball_sweetspot_distance_px']=math.dist(ball,rackets[view]['sweet_spot']) if view=='front' and ball is not None and rackets[view]['sweet_spot'] is not None else None

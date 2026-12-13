@@ -583,10 +583,10 @@
       scapular_retraction: ["转体与准备", "两边肩头都看清了吗？", "正面看肩膀变窄时，对照镜子里的背影。先看清转身过程，别凭肩宽判断有没有夹背。"],
       arm_extension: ["击球与挥拍", "击球时手臂伸到哪里？", "停在球最靠近拍框的那一帧，看持拍肘还弯着多少。再放两三帧，看手臂往哪儿伸。"],
       contact_lateral_distance: ["击球与挥拍", "给挥拍留了多少空间？", "先找球和球拍最接近的一帧，看球离身体侧面有多远。下一拍用相似来球再比一次。"],
-      racket_head_speed: ["击球与挥拍", "球快到拍上时，挥拍节奏怎样？", "只看触球前后几帧，跟着拍框中心看它怎么穿过击球区。这里量的是画面移动速度，不能换算成球速。"],
-      racket_max_speed: ["击球与挥拍", "整拍哪一段挥得最快？", "从引拍看到收拍，找拍框移动最快的一段。若跟踪框突然跳开，先看原片，别把峰值当成击球速度。"],
-      brush_angle: ["击球与挥拍", "球拍从哪里挥向哪里？", "从拍框最低点放到球拍接近球的那一刻，看球拍往前走时怎样向上走。仅凭这条线看不出球的旋转。"],
-      drop_depth_ratio: ["击球与挥拍", "球拍从低点抬了多少？", "分别停在拍框最低点和可能触球的那一刻，对照两次拍框中心的高度。"],
+      racket_head_speed: ["击球与挥拍", "球快到拍上时，挥拍节奏怎样？", "只看触球前后几帧，跟踪球拍上的同一个点。画面移动速度不能换算成球速。"],
+      racket_max_speed: ["击球与挥拍", "整拍哪一段挥得最快？", "回看速度峰值附近的原片，核对相邻帧跟踪的是不是同一支拍上的同一个点。"],
+      brush_angle: ["击球与挥拍", "球拍从哪里挥向哪里？", "从球拍最低点放到球拍接近球的那一刻，看球拍往前走时怎样向上走。仅凭这条线看不出球的旋转。"],
+      drop_depth_ratio: ["击球与挥拍", "球拍从低点抬了多少？", "分别停在球拍最低点和可能触球的那一刻，对照同一个测量点的高度。"],
       kinematic_sequence: ["击球与挥拍", "转髋、转肩和挥拍怎么衔接？", "把腰带、肩头和拍框各看一遍。相邻几帧分不清先后时，先看动作是否连贯。"],
       weight_transfer: ["支撑与回位", "挥拍时身体往哪边移？", "盯住胸口，从落脚看到挥拍，再看脚下支撑怎么变。只看横移距离，分不出哪只脚更用力。"],
       balance_drift: ["支撑与回位", "收拍后怎么站回去？", "从收拍放到下一步落地，看身体是跟着脚步回位，还是脚停了、上身还在晃。"],
@@ -799,13 +799,18 @@
         const ext = ev.extended_biomechanics || {};
         const blockersHtml = dimensionEvidenceHtml(ev);
         const speed = ext.racket_head_speed || {};
-        const speedContact = speed.contact_px_s != null
-          ? `${speed.contact_px_s.toFixed(0)} <small>px/s · 候选触球帧<br>事件峰值 ${speed.max_px_s?.toFixed(0) ?? "—"} px/s（未标定）</small>`
-          : (speed.contact_window_px_s != null
-            ? `${speed.contact_window_px_s.toFixed(0)} <small>px/s · 触球±2帧峰值（触球帧遮挡）<br>事件峰值 ${speed.max_px_s?.toFixed(0) ?? "—"} px/s（未标定）</small>`
-            : (speed.max_px_s != null
-              ? `${speed.max_px_s.toFixed(0)} <small>px/s · 事件峰值（触球窗口遮挡 · km/h 未标定）</small>`
-              : "未观测 · km/h 未标定"));
+        const pointName = kind => kind === "sweet_spot_7pt" ? " · 甜点" :
+          kind === "head_top_7pt" ? " · 拍头顶点" : kind === "raw_racket_box_center" ? " · 拍框中心" : "";
+        const peakPoint = pointName(speed.max_measurement_point);
+        const primarySpeed = speed.contact_px_s ?? speed.contact_window_px_s;
+        const primaryLabel = speed.contact_px_s != null
+          ? "候选触球帧" + pointName(speed.measurement_point)
+          : "触球窗口峰值" + (speed.max_measurement_point ? pointName(speed.measurement_point) : "");
+        const speedContact = primarySpeed != null
+          ? `${primarySpeed.toFixed(0)} <small>px/s · ${primaryLabel}<br>事件峰值 ${speed.max_px_s?.toFixed(0) ?? "—"} px/s${peakPoint}（未标定）</small>`
+          : (speed.max_px_s != null
+            ? `${speed.max_px_s.toFixed(0)} <small>px/s · 事件峰值${peakPoint}（触球窗口无有效速度 · km/h 未标定）</small>`
+            : "未观测 · km/h 未标定");
         
         const brush = ext.brush_angle || {};
         const brushAngle = qualifiedObservation(brush, 'low_to_high_angle_deg');
@@ -869,7 +874,7 @@
             <div class="swing-telemetry-container">
               <div class="swing-telemetry-grid">
                 <div class="telemetry-cell">
-                  <span class="t-label">球拍框中心像素速度</span>
+                  <span class="t-label">球拍测量点像素速度</span>
                   <span class="t-val">${speedContact}</span>
                 </div>
                 <div class="telemetry-cell">

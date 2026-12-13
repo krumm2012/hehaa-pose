@@ -28,6 +28,27 @@ from report_identity_contract import normalize_report_document
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "reports"
 
 
+def _image_speed_text(speed: Dict) -> str:
+    """Keep the contact/window and event peak tied to their own image points."""
+    def point(key):
+        label = {"sweet_spot_7pt": "甜点", "head_top_7pt": "拍头顶点",
+                 "raw_racket_box_center": "拍框中心"}.get(str(speed.get(key)))
+        return f"（{label}）" if label else ""
+
+    contact, window, peak = (speed.get(k) for k in ("contact_px_s", "contact_window_px_s", "max_px_s"))
+    if contact is not None:
+        text = f"{float(contact):.0f} px/s" + point("measurement_point")
+    elif window is not None:
+        # Older exports recorded the contact point even for a different fallback sample.
+        suffix = point("measurement_point") if "max_measurement_point" in speed else ""
+        text = f"触球窗口峰值 {float(window):.0f} px/s" + suffix
+    else:
+        text = "触球窗口无有效速度"
+    if peak is not None:
+        text += f" · 事件峰值 {float(peak):.0f} px/s" + point("max_measurement_point")
+    return text
+
+
 @lru_cache(maxsize=1)
 def get_jinja_environment() -> jinja2.Environment:
     """Return cached Jinja2 environment configured for the report templates directory."""
@@ -189,7 +210,9 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
         stance_type = stc.get("stance_type") or stc.get("value")
         leg_ratio = leg.get("drive_ratio") if leg.get("drive_ratio") is not None else leg.get("value")
 
-        has_telemetry = any(v is not None for v in [contact_px_s, max_px_s, contact_kmh, max_kmh, brush_angle, drop_ratio, stance_type, leg_ratio])
+        has_telemetry = any(v is not None for v in [
+            contact_px_s, max_px_s, rkt.get("contact_window_px_s"), contact_kmh, max_kmh,
+            brush_angle, drop_ratio, stance_type, leg_ratio])
         telemetry_html = ""
         if has_telemetry:
             if speed_status == "homography_height_debiased":
@@ -218,27 +241,11 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
                     kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
             elif "degraded" in speed_status:
                 speed_label = "球拍像面像素速度 (单应性已自动降级)"
-                contact_window_px_s = rkt.get("contact_window_px_s")
-                if contact_px_s is not None:
-                    kmh_text = f"{contact_px_s:.0f} px/s"
-                elif contact_window_px_s is not None:
-                    kmh_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-                else:
-                    kmh_text = "未观测"
-                if max_px_s is not None:
-                    kmh_text += f" · 原始峰值 {max_px_s:.0f} px/s"
+                kmh_text = _image_speed_text(rkt)
                 kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
             else:
-                speed_label = "球拍框中心像素速度 (未标定)"
-                contact_window_px_s = rkt.get("contact_window_px_s")
-                if contact_px_s is not None:
-                    kmh_text = f"{contact_px_s:.0f} px/s"
-                elif contact_window_px_s is not None:
-                    kmh_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-                else:
-                    kmh_text = "未观测"
-                if max_px_s is not None:
-                    kmh_text += f" · 原始峰值 {max_px_s:.0f} px/s"
+                speed_label = "球拍测量点像素速度 (未标定)"
+                kmh_text = _image_speed_text(rkt)
                 kmh_text += ' <span style="font-size:10px;color:#dc2626;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
 
             if brush_angle is not None:
@@ -703,8 +710,7 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         def qualified(section: Dict, field: str) -> Any:
             return display_value(section, field) if section.get('measurement_evidence') else None
 
-        contact_px_s, max_px_s = rkt.get('contact_px_s'), rkt.get('max_px_s')
-        contact_window_px_s = rkt.get('contact_window_px_s')
+        contact_px_s = rkt.get('contact_px_s')
         contact_kmh = rkt.get('contact_kmh') if rkt.get('contact_kmh') is not None else rkt.get('contact_speed_kmh')
         max_kmh = rkt.get('max_kmh') if rkt.get('max_kmh') is not None else rkt.get('max_speed_kmh')
         speed_status = rkt.get('status', 'uncalibrated')
@@ -735,25 +741,11 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
                 speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
         elif "degraded" in speed_status:
             speed_label = "球拍像面像素速度 (单应性已自动降级)"
-            if contact_px_s is not None:
-                speed_text = f"{float(contact_px_s):.0f} px/s"
-            elif contact_window_px_s is not None:
-                speed_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-            else:
-                speed_text = "未观测"
-            if max_px_s is not None:
-                speed_text += f" · 事件峰值 {float(max_px_s):.0f} px/s"
+            speed_text = _image_speed_text(rkt)
             speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
         else:
-            speed_label = '球拍框中心像素速度 (未标定)'
-            if contact_px_s is not None:
-                speed_text = f"{float(contact_px_s):.0f} px/s"
-            elif contact_window_px_s is not None:
-                speed_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-            else:
-                speed_text = '未观测'
-            if max_px_s is not None:
-                speed_text += f" · 事件峰值 {float(max_px_s):.0f} px/s"
+            speed_label = '球拍测量点像素速度 (未标定)'
+            speed_text = _image_speed_text(rkt)
             speed_text += ' <span style="font-size:10px;color:#f87171;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
 
         brush_angle = qualified(brush, 'low_to_high_angle_deg')

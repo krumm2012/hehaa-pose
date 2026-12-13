@@ -4,7 +4,42 @@ Scores remain raw model scores. This does not synthesize missing observations or
 validate contact timing/physical measurements.
 """
 import math
-from observation_policy import finite_number, qualified_front_point
+from analysis_data_contracts import SOURCE_TIME_SCHEMA_VERSION
+from observation_policy import finite_number
+from joint_racket_2d_analysis import VIEW_AMBIGUITY_RATIO, declared_racket_view
+from racket_identity import current_detection, qualified_joints, valid_box, wrist_gap
+
+
+POLICY = "bounded_front_racket_continuity_v2"
+
+
+def _arm_support(points, fid):
+    fresh = {key: point for key, point in (points or {}).items()
+             if isinstance(point, dict) and point.get("source_frame_id") == fid}
+    for name, factor in (("wrist", 1.), ("elbow", 1.6), ("shoulder", 2.6)):
+        arm = qualified_joints(fresh, fid, {name})
+        if arm:
+            return arm, name, factor
+    return [], None, 1.
+
+
+def _track(item):
+    return item.get("source", "legacy"), item.get("track_id")
+
+
+def _contains_center(box, other):
+    return (box[0] <= other[0] / 2 + other[2] / 2 <= box[2] and
+            box[1] <= other[1] / 2 + other[3] / 2 <= box[3])
+
+
+def _disjoint(a, b):
+    return a[0] > b[2] or b[0] > a[2] or a[1] > b[3] or b[1] > a[3]
+
+
+def _current_front(item, fid):
+    return (current_detection(item, fid) and valid_box(item.get("box"))
+            and item.get("measurement_eligible") is not False
+            and declared_racket_view(item) in (None, "front"))
 
 
 class RacketTemporalTracker:
@@ -19,66 +54,45 @@ class RacketTemporalTracker:
 
     @staticmethod
     def _time(clock, fid):
-        if not isinstance(clock, dict) or clock.get('source_frame_id') != fid:
+        if (not isinstance(clock, dict) or type(clock.get('source_frame_id')) is not int
+                or clock.get('source_frame_id') != fid or clock.get('source_kind') != 'video_file'
+                or clock.get('schema_version', SOURCE_TIME_SCHEMA_VERSION) != SOURCE_TIME_SCHEMA_VERSION):
             return None
         if clock.get('basis') != 'media_pts' or clock.get('quality') != 'reported':
             return None
-        return finite_number(clock.get('timestamp_seconds'))
+        value = finite_number(clock.get('timestamp_seconds'))
+        return value if value is not None and value >= 0 else None
 
-    def select(self, candidates, front_points, frame_id, source_time, frame_size):
-        diag = {'policy': 'bounded_front_racket_continuity_v1', 'recovered': False,
+    def select(self, candidates, front_points, frame_id, source_time, frame_size, *, mirror_boxes=()):
+        diag = {'policy': POLICY, 'recovered': False,
                 'candidate_count': len(candidates), 'rejected': {}, 'accuracy_validated': False}
         diagonal = math.hypot(*frame_size)
-        wrists = []
-        for name, point in front_points.items():
-            if 'wrist' not in name or point.get('source_frame_id') != frame_id:
-                continue
-            value, _ = qualified_front_point(point, frame_id)
-            if value: wrists.append(value[:2])
-        used_elbow_fallback = False
-        if not wrists:
-            for name, point in front_points.items():
-                if 'elbow' not in name or point.get('source_frame_id') != frame_id:
-                    continue
-                value, _ = qualified_front_point(point, frame_id)
-                if value: wrists.append(value[:2])
-            used_elbow_fallback = bool(wrists)
-        used_shoulder_fallback = False
-        if not wrists:
-            for name, point in front_points.items():
-                if 'shoulder' not in name or point.get('source_frame_id') != frame_id:
-                    continue
-                value, _ = qualified_front_point(point, frame_id)
-                if value: wrists.append(value[:2])
-            used_shoulder_fallback = bool(wrists)
+        wrists, joint, factor = _arm_support(front_points, frame_id)
         t = self._time(source_time, frame_id)
         valid = []
-        allowed_ratio = self.wrist_dist_ratio * (1.6 if used_elbow_fallback else (2.6 if used_shoulder_fallback else 1.0))
+        allowed_ratio = self.wrist_dist_ratio * factor
         for item in candidates:
-            box = item.get('box')
-            score = finite_number(item.get('confidence'))
-            if not isinstance(box, (list, tuple)) or len(box) != 4 or score is None or not 0 <= score <= 1:
+            if not _current_front(item, frame_id) or 'confidence' not in item:
                 continue
-            box = [finite_number(v) for v in box]
-            if any(v is None for v in box) or box[2] <= box[0] or box[3] <= box[1]:
-                continue
-            distance = min((math.hypot(max(box[0]-x, 0, x-box[2]),
-                                        max(box[1]-y, 0, y-box[3])) for x, y in wrists), default=math.inf)
+            box, score = item['box'], item['confidence']
+            distance = wrist_gap(box, wrists)
             reason = None
             if distance > diagonal * allowed_ratio:
                 if (score >= self.high and self.last is not None and t is not None and self.last['time'] is not None
+                        and _track(item) == self.last['track'] and frame_id == self.last['fid'] + 1
                         and 0 < t - self.last['time'] <= .12):
                     old = self.last['box']
                     step = math.hypot((box[0]+box[2]-old[0]-old[2])/2, (box[1]+box[3]-old[1]-old[3])/2)
                     if step <= diagonal * .10:
                         distance = step
                     else:
-                        reason = 'no_fresh_front_shoulder' if used_shoulder_fallback else ('no_fresh_front_elbow' if used_elbow_fallback else 'no_fresh_front_wrist')
+                        reason = f"no_fresh_front_{joint or 'wrist'}"
                 else:
-                    reason = 'no_fresh_front_shoulder' if used_shoulder_fallback else ('no_fresh_front_elbow' if used_elbow_fallback else 'no_fresh_front_wrist')
+                    reason = f"no_fresh_front_{joint or 'wrist'}"
             elif score < self.low: reason = 'below_recovery_floor'
             elif score < self.high:
                 if self.anchor is None or self.last is None: reason = 'no_contiguous_anchor'
+                elif _track(item) != self.last['track']: reason = 'track_changed'
                 elif t is None or self.anchor['time'] is None or self.last['time'] is None: reason = 'missing_media_clock'
                 elif frame_id != self.last['fid'] + 1: reason = 'frame_gap'
                 elif not 0 < t-self.last['time'] <= .08: reason = 'invalid_time_step'
@@ -96,8 +110,25 @@ class RacketTemporalTracker:
             self.last = None
             return None, diag
         _, _, selected = max(valid, key=lambda entry: entry[:2])
+        # A high-scoring third box can appear in the mirror between the two
+        # real detections. Only prefer a continuous alternative when the new
+        # box is disjoint from a fresh anchor and the alternative is on the hand.
+        if (len(valid) > 1 and tuple(selected['box']) in mirror_boxes
+                and self.last is not None and self.last is self.anchor
+                and self.last['fid'] + 1 == frame_id and t is not None
+                and self.last['time'] is not None and 0 < t - self.last['time'] <= .08
+                and _track(selected) == self.last['track'] and _disjoint(selected['box'], self.last['box'])
+                and joint == 'wrist'):
+            old = self.last['box']
+            matches = [(score, gap, item) for score, gap, item in valid
+                       if tuple(item['box']) not in mirror_boxes and _track(item) == self.last['track']
+                       and wrist_gap(item['box'], wrists) <= diagonal * VIEW_AMBIGUITY_RATIO
+                       and _contains_center(old, item['box']) and _contains_center(item['box'], old)]
+            if matches:
+                _, _, selected = max(matches, key=lambda entry: entry[:2])
+                diag['mirror_jump_avoided'] = True
         result = dict(selected, observed=True, source_frame_id=frame_id)
-        state = {'box': list(selected['box']), 'fid': frame_id, 'time': t}
+        state = {'box': list(selected['box']), 'fid': frame_id, 'time': t, 'track': _track(selected)}
         if selected['confidence'] >= self.high:
             self.anchor = state
             self.weak_count = 0
@@ -114,10 +145,10 @@ class RacketTemporalTracker:
 
     def recover_backward(self, frames_candidates, front_points_by_fid, clock_by_fid, frame_size, anchor_fid):
         """Recover weak candidates prior to a strong anchor using backward bounded continuity."""
-        diag = {'policy': 'bounded_front_racket_continuity_v1', 'direction': 'backward',
+        diag = {'policy': POLICY, 'direction': 'backward',
                 'recovered_count': 0, 'rejected': {}, 'accuracy_validated': False}
         anchor_cand = frames_candidates.get(anchor_fid)
-        if not anchor_cand or anchor_cand.get('confidence', 0) < self.high:
+        if not _current_front(anchor_cand, anchor_fid) or anchor_cand.get('confidence', 0) < self.high:
             return {}, diag
         anchor_time = self._time(clock_by_fid.get(anchor_fid), anchor_fid)
         if anchor_time is None:
@@ -134,43 +165,18 @@ class RacketTemporalTracker:
             t = self._time(clock_by_fid.get(fid), fid)
             if t is None or not 0 < last_time - t <= .08 or anchor_time - t > self.max_age:
                 break
-            wrists = []
-            for name, point in (front_points_by_fid.get(fid) or {}).items():
-                if 'wrist' not in name or point.get('source_frame_id') != fid:
-                    continue
-                value, _ = qualified_front_point(point, fid)
-                if value: wrists.append(value[:2])
-            used_elbow_fallback = False
-            if not wrists:
-                for name, point in (front_points_by_fid.get(fid) or {}).items():
-                    if 'elbow' not in name or point.get('source_frame_id') != fid:
-                        continue
-                    value, _ = qualified_front_point(point, fid)
-                    if value: wrists.append(value[:2])
-                used_elbow_fallback = bool(wrists)
-            used_shoulder_fallback = False
-            if not wrists:
-                for name, point in (front_points_by_fid.get(fid) or {}).items():
-                    if 'shoulder' not in name or point.get('source_frame_id') != fid:
-                        continue
-                    value, _ = qualified_front_point(point, fid)
-                    if value: wrists.append(value[:2])
-                used_shoulder_fallback = bool(wrists)
-            allowed_ratio = self.wrist_dist_ratio * (1.6 if used_elbow_fallback else (2.6 if used_shoulder_fallback else 1.0))
+            wrists, _, factor = _arm_support(front_points_by_fid.get(fid), fid)
+            allowed_ratio = self.wrist_dist_ratio * factor
             cands = frames_candidates[fid]
             if isinstance(cands, dict):
                 cands = [cands]
             valid = []
             for item in cands:
-                box = item.get('box')
-                score = finite_number(item.get('confidence'))
-                if not isinstance(box, (list, tuple)) or len(box) != 4 or score is None or not self.low <= score <= 1:
+                if (not _current_front(item, fid) or _track(item) != _track(anchor_cand)
+                        or item.get('confidence', 0) < self.low):
                     continue
-                box = [finite_number(v) for v in box]
-                if any(v is None for v in box) or box[2] <= box[0] or box[3] <= box[1]:
-                    continue
-                distance = min((math.hypot(max(box[0]-x, 0, x-box[2]),
-                                            max(box[1]-y, 0, y-box[3])) for x, y in wrists), default=math.inf)
+                box, score = item['box'], item['confidence']
+                distance = wrist_gap(box, wrists)
                 if distance > diagonal * allowed_ratio:
                     continue
                 step_dist = math.hypot((box[0]+box[2]-last_box[0]-last_box[2])/2,

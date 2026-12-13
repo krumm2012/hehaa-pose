@@ -464,6 +464,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             )
             if pose_res is not None:
                 from kinematic_sequence import serialize_kinematic_views
+                frame_record["source_frame_size"] = [pipeline.width, pipeline.height]
+                frame_record["back_foreground_rejections"] = getattr(pose_res, "back_foreground_rejections", 0)
                 frame_record["kinematic_views"] = serialize_kinematic_views(pose_res)
                 frame_record["pose_observations"] = serialize_kinematic_views(pose_res, all_joints=True)
                 frame_record["pose_input_geometry"] = data.get('pose_input_geometry')

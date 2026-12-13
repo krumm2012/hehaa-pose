@@ -9,6 +9,7 @@ from statistics import median
 from typing import Dict, List, Optional
 
 from metric_source_windows import MetricWindowContext
+from swing_quality_policy import RACKET_CONTACT_DISTANCE_PX
 
 
 SWING_TYPES = {"Forehand", "Backhand", "Two-Handed Backhand"}
@@ -380,7 +381,7 @@ def classify_swing_event(
 
     # A distant rebound is not contact evidence; non-detection is not proof of shadow.
     is_shadow_swing = False
-    is_valid_contact = min_ball_distance is not None and min_ball_distance <= 180.0
+    is_valid_contact = min_ball_distance is not None and min_ball_distance <= RACKET_CONTACT_DISTANCE_PX
     contact_status = "candidate" if is_valid_contact else "unknown"
     if stroke_type == "Forehand" and two_hand_ratio >= .6 and side != "forehand":
         stroke_type, confidence, decision_rule = "Unknown", 0.0, "two_hand_direction_conflict"

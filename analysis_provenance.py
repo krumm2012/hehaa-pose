@@ -13,6 +13,7 @@ from metric_source_windows import POLICY_VERSION as BODY_WINDOW_POLICY
 from swing_event_classifier import POLICY_VERSION as CLASSIFICATION_POLICY
 from image_motion_measurements import POLICY_VERSION as IMAGE_MOTION_POLICY
 from observation_policy import POSE_POLICY
+from racket_identity import IDENTITY_POLICY
 from swing_event_segmenter import PHASE_POLICY_VERSION, MANUAL_ANCHOR_POLICY_VERSION
 from manual_annotation_contract import POLICY_VERSION as MANUAL_ANNOTATION_POLICY
 from evaluation_reference_policy import POLICY_VERSION as EVALUATION_REFERENCE_POLICY
@@ -41,7 +42,10 @@ _FILES += ('report_identity_contract.py',)
 _FILES += ('ground_reference.py', 'ground_calibration_store.py', 'ground_calibration.html')
 _FILES += ('dual_view_renderer.py',)
 _FILES += ('ground_camera_profiles.py',)
-_HASHES = {name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest() for name in _FILES}
+_FILES += ('dual_view_manager.py', 'dual_pose_front_candidates.py', 'dual_pose_estimator.py',
+           'racket_identity.py', 'racket_resolution.py', 'racket_temporal_tracker.py',
+           'joint_racket_2d_analysis.py', 'pipeline/inference_worker.py', 'pipeline/analyzer_worker.py')
+_HASHES = {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest() for name in _FILES}
 
 
 def analysis_build_info():
@@ -60,6 +64,7 @@ def analysis_build_info():
             'classification_policy':CLASSIFICATION_POLICY,
             'image_motion_policy':IMAGE_MOTION_POLICY,
             'pose_measurement_policy':POSE_POLICY,
+            'racket_identity_policy':IDENTITY_POLICY,
             'phase_candidate_policy':PHASE_POLICY_VERSION,
             'manual_anchor_policy':MANUAL_ANCHOR_POLICY_VERSION,
             'manual_annotation_policy':MANUAL_ANNOTATION_POLICY,

@@ -13,13 +13,15 @@ import math
 import hashlib
 import json
 import re
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from observation_policy import (measurement_pose_with_evidence, finite_number,
                                 finite_point, image_joint_angle)
 from image_motion_measurements import (
     racket_image_velocity, racket_physical_velocity, source_timestamp,
     DEFAULT_SPEED_CAMERA_HEIGHT_M, DEFAULT_SPEED_RACKET_HEIGHT_M,
 )
+from racket_identity import IDENTITY_POLICY, front_racket_measurement
+from swing_quality_policy import RACKET_CONTACT_DISTANCE_PX
 from motion_time_contract import REFERENCE_HZ, RACKET_GAP_SECONDS, POLICY_VERSION
 
 
@@ -54,83 +56,6 @@ def _parse_number(value) -> Optional[float]:
         if match:
             return finite_number(float(match.group(0)))
     return None
-
-
-def _racket_center(rackets: Iterable[Dict]) -> Optional[Point]:
-    best, best_score = None, -1.
-    for racket in rackets or []:
-        if not isinstance(racket, dict) or racket.get("observed") is False:
-            continue
-        box = racket.get('box')
-        if not isinstance(box, (list, tuple)) or len(box) != 4:
-            continue
-        values = [finite_number(v) for v in box]
-        if any(v is None for v in values): continue
-        x1, y1, x2, y2 = values
-        if x2 <= x1 or y2 <= y1: continue
-        score = finite_number(racket.get('confidence', 0.))
-        if score is None or not 0 <= score <= 1: continue
-        if score > best_score:
-            best, best_score = (x1/2+x2/2, y1/2+y2/2), score
-    return best
-
-
-def _extract_7pt_racket_keypoints(frame: Dict, dominant_hand: str = "right") -> Tuple[Optional[Point], Optional[Point]]:
-    """Extract 7-point racket sweet_spot and head_top associated with the front player."""
-    fid = frame.get("frame_id")
-    rpose = frame.get("racket_pose")
-    if not isinstance(rpose, dict) or rpose.get("status") != "observed":
-        return None, None
-    if rpose.get("frame_id") is not None and rpose.get("frame_id") != fid:
-        return None, None
-    cands = rpose.get("candidates")
-    if not isinstance(cands, (list, tuple)) or not cands:
-        return None, None
-
-    pose, _ = measurement_pose_with_evidence(frame)
-    w_main = _point(pose.get("right_wrist" if dominant_hand == "right" else "left_wrist"))
-    w_off = _point(pose.get("left_wrist" if dominant_hand == "right" else "right_wrist"))
-    wrists = [w for w in (w_main, w_off) if w is not None]
-
-    def _valid_kpt(kdict, name):
-        pt = (kdict or {}).get(name)
-        if not isinstance(pt, dict) or pt.get("observed") is not True:
-            return None
-        if pt.get("source_frame_id") is not None and pt.get("source_frame_id") != fid:
-            return None
-        sc = finite_number(pt.get("confidence"))
-        if sc is None or not (0.5 <= sc <= 1.0):
-            return None
-        x = finite_number(pt.get("x"))
-        y = finite_number(pt.get("y"))
-        if x is None or y is None:
-            return None
-        return (float(x), float(y))
-
-    valid_cands = []
-    for c in cands:
-        if not isinstance(c, dict) or c.get("observed") is not True:
-            continue
-        if c.get("source_frame_id") is not None and c.get("source_frame_id") != fid:
-            continue
-        csc = finite_number(c.get("confidence"))
-        if csc is None or not (0.25 <= csc <= 1.0):
-            continue
-        kpts = c.get("keypoints") or {}
-        ss = _valid_kpt(kpts, "sweet_spot")
-        ht = _valid_kpt(kpts, "head_top")
-        gc = _valid_kpt(kpts, "grip_center")
-        if ss is None and ht is None:
-            continue
-        dist_w = min((_distance(gc, w) for w in wrists if gc is not None), default=None)
-        valid_cands.append((dist_w, -csc, ss, ht))
-
-    if not valid_cands:
-        return None, None
-    with_wrist = [vc for vc in valid_cands if vc[0] is not None and vc[0] <= 220.0]
-    chosen = min(with_wrist, key=lambda x: (x[0], x[1])) if with_wrist else min(valid_cands, key=lambda x: x[1])
-    return chosen[2], chosen[3]
-
 
 
 def estimate_racket_height_from_pose(
@@ -180,6 +105,7 @@ def _heal_short_racket_gaps(
     max_step_distance: float = 200.0,
     times=None,
     frame_ids=None,
+    identities=None,
 ) -> List[Tuple[Optional[Point], str]]:
     """Candidate-only interpolation, bounded in source elapsed time when known."""
     n = len(raw_rackets)
@@ -195,6 +121,8 @@ def _heal_short_racket_gaps(
         gap_end = i
         gap_len = gap_end - gap_start
         if gap_len <= max_gap and gap_start > 0 and gap_end < n:
+            if identities is not None and identities[gap_start - 1] != identities[gap_end]:
+                continue
             p_prev = result[gap_start - 1][0]
             p_next = result[gap_end][0]
             interval = None
@@ -277,36 +205,15 @@ def extract_motion_features(
     shoulder_key = "right_shoulder" if dominant_hand == "right" else "left_shoulder"
     elbow_key = "right_elbow" if dominant_hand == "right" else "left_elbow"
 
-    raw_rackets: List[Optional[Point]] = []
-    racket_7pt_meta: List[Tuple[Optional[Point], Optional[Point], str]] = []
-    for frame in frames:
-        provided_detections = frame.get("rackets")
-        invalid_container = provided_detections is not None and not isinstance(provided_detections, (list, tuple))
-        detections = provided_detections if isinstance(provided_detections, (list, tuple)) else []
-        primary = detections[0] if detections else None
-        invalid_primary = invalid_container or (primary is not None and (not isinstance(primary, dict) or
-            primary.get('observed') is False or
-            ('confidence' in primary and (finite_number(primary['confidence']) is None or not 0 <= primary['confidence'] <= 1)) or
-            (primary.get('source_frame_id') is not None and (type(primary['source_frame_id']) is not int or primary['source_frame_id'] != frame.get('frame_id')))))
-        ss_7pt, ht_7pt = _extract_7pt_racket_keypoints(frame, dominant_hand)
-        if ss_7pt is not None or ht_7pt is not None:
-            rkt = ss_7pt if ss_7pt is not None else ht_7pt
-            pt_type = "sweet_spot_7pt" if ss_7pt is not None else "head_top_7pt"
-        else:
-            box = None if invalid_primary else frame.get("racket")
-            rkt = _racket_center([{"box": box}]) if isinstance(box, (list, tuple)) and len(box) == 4 else _point(box)
-            if rkt is None and not invalid_container:
-                rkt = _racket_center([d for d in detections if isinstance(d, dict) and
-                    (d.get('source_frame_id') is None or (type(d['source_frame_id']) is int and d['source_frame_id'] == frame.get('frame_id')))])
-            pt_type = "box_center" if rkt is not None else "unavailable"
-        raw_rackets.append(rkt)
-        racket_7pt_meta.append((ss_7pt, ht_7pt, pt_type))
+    measurements = [front_racket_measurement(frame, dominant_hand=dominant_hand) for frame in frames]
+    raw_rackets = [m.point for m in measurements]
+    identities = [m.identity for m in measurements]
 
     time_samples = [source_timestamp(row) for row in frames]
     declared_source = any('source_time' in row for row in frames)
     interpolation_times = [t if b == 'media_pts' else None for t,b in time_samples] if declared_source else None
     healed_rackets = _heal_short_racket_gaps(raw_rackets, max_gap=2,
-        times=interpolation_times, frame_ids=[row.get('frame_id') for row in frames])
+        times=interpolation_times, identities=identities, frame_ids=[row.get('frame_id') for row in frames])
 
     for idx, frame in enumerate(frames):
         # Uncalibrated mirror recovery is display-only, never a measurement.
@@ -331,15 +238,19 @@ def extract_motion_features(
         selected_ball, ball_provenance_status = measurement_ball(frame)
         ball = _point(selected_ball)
         racket, racket_source = healed_rackets[idx]
+        measurement = measurements[idx]
+        pt_type = measurement.kind
+        switched = (idx > 0 and identities[idx] is not None and identities[idx-1] is not None
+                    and identities[idx-1] != identities[idx])
 
         wrist_speed = _distance(wrist, prev.get("wrist")) or 0.0
-        racket_speed = _distance(racket, prev.get("racket")) or 0.0
+        racket_speed = 0.0 if switched else (_distance(racket, prev.get("racket")) or 0.0)
         # 异常跳变抑制：防止单帧误检瞬移造成虚假超高速
         if racket_speed > 250.0:
             racket_speed = 0.0
         ball_speed = _distance(ball, prev.get("ball")) or 0.0
         wrist_accel = wrist_speed - float(prev.get("wrist_speed", 0.0))
-        racket_accel = racket_speed - float(prev.get("racket_speed", 0.0))
+        racket_accel = 0.0 if switched else racket_speed - float(prev.get("racket_speed", 0.0))
 
         # Raw compatibility fields stay px/observation. Only candidate energy
         # is normalized to an explicit historical 25Hz tuning reference.
@@ -351,6 +262,18 @@ def extract_motion_features(
                 dt = timestamp-t0
         factor = 1. / (dt*REFERENCE_HZ) if dt is not None else 1.
         wrist_rate, racket_rate = wrist_speed*factor, racket_speed*factor
+        # A change of landmark is not a displacement. Segmentation may still
+        # use an independently supported box-to-box pair on these exact frames.
+        paired_boxes = False
+        if switched and dt is not None and time_basis == "media_pts":
+            before = measurements[idx-1]
+            a, b = before.box, measurement.box
+            if (before.kind != measurement.kind and a and b and a.verified_detection and b.verified_detection
+                    and (a.source, a.track_id) == (b.source, b.track_id)):
+                step = math.dist(a.center, b.center)
+                if step <= 250.:
+                    racket_rate = step * factor
+                    paired_boxes = True
         source_gap = idx and declared_source and frame_id != frames[idx-1].get('frame_id', -2)+1
         if source_gap:
             wrist_rate = racket_rate = 0.
@@ -360,6 +283,7 @@ def extract_motion_features(
             'basis': time_basis if dt is not None else 'processing_order_unverified',
             'units': 'px_per_25hz_reference_interval' if dt is not None else 'px_per_observation',
             'racket_source': racket_source, 'source_frame_gap': bool(source_gap),
+            'racket_rate_from_paired_boxes': paired_boxes,
             'accuracy_validated': False, 'coach_eligible': False}
 
         body_center_x = None
@@ -377,7 +301,6 @@ def extract_motion_features(
             if shoulder_width is not None and torso_length is not None and torso_length > 0
             else None
         )
-        ss_7pt, ht_7pt, pt_type = racket_7pt_meta[idx]
 
         shoulder_line_angle = _vector_angle(left_shoulder, right_shoulder)
         hip_line_angle = _vector_angle(left_hip, right_hip)
@@ -416,9 +339,10 @@ def extract_motion_features(
 
         # Segmentation keeps its existing px/frame signal. Measurement uses only
         # raw consecutive detections and source time, never a guessed shoulder scale.
+        previous_point = raw_rackets[idx-1] if idx and not switched else None
         image_speed, speed_time_basis = racket_image_velocity(
             frames[idx-1] if idx else None, frame,
-            raw_rackets[idx-1] if idx else None, raw_rackets[idx])
+            previous_point, raw_rackets[idx])
         racket_height = frame.get('racket_height_m')
         height_source = 'frame' if racket_height is not None else 'unavailable'
         if racket_height is None and homography is not None and assumed_racket_height_m is not None:
@@ -432,15 +356,19 @@ def extract_motion_features(
                 height_source = 'pose_estimate'
         racket_mps, racket_kmh, speed_status = racket_physical_velocity(
             frames[idx-1] if idx else None, frame,
-            raw_rackets[idx-1] if idx else None, raw_rackets[idx],
+            previous_point, raw_rackets[idx],
             homography=homography,
             height_m=racket_height, camera_height_m=camera_height_m)
 
+        if switched:
+            speed_time_basis = "racket_identity_changed"
+            if homography is not None:
+                speed_status = speed_time_basis
         ball_racket_distance = _distance(ball, raw_rackets[idx])
         ball_wrist_distance = _distance(ball, wrist)
         contact_score = 0.0
         if ball_racket_distance is not None:
-            contact_score = max(0.0, 1.0 - min(ball_racket_distance, 180.0) / 180.0)
+            contact_score = max(0.0, 1.0 - min(ball_racket_distance, RACKET_CONTACT_DISTANCE_PX) / RACKET_CONTACT_DISTANCE_PX)
         elif ball_wrist_distance is not None:
             contact_score = max(0.0, 1.0 - min(ball_wrist_distance, 220.0) / 220.0)
 
@@ -484,8 +412,8 @@ def extract_motion_features(
             "ball": ball,
             "ball_provenance_status": ball_provenance_status,
             "ball_observation": frame.get('ball_observation'),
-            "contact_geometry": 'ball_to_observed_racket_box_center' if ball_racket_distance is not None else 'ball_to_observed_wrist_proxy' if ball_wrist_distance is not None else 'unavailable',
-            "contact_distance_gate": {'racket_px':180,'wrist_px':220,'accuracy_validated':False,'status':'uncalibrated_heuristic_candidate_only'},
+            "contact_geometry": f'ball_to_observed_racket_{pt_type}' if ball_racket_distance is not None else 'ball_to_observed_wrist_proxy' if ball_wrist_distance is not None else 'unavailable',
+            "contact_distance_gate": {'racket_px':RACKET_CONTACT_DISTANCE_PX,'wrist_px':220,'accuracy_validated':False,'status':'uncalibrated_heuristic_candidate_only'},
             "detection_diagnostics": frame.get("detection_diagnostics") or {},
             "wrist_speed": round(wrist_speed, 4),
             "wrist_accel": round(wrist_accel, 4),
@@ -549,8 +477,16 @@ def extract_motion_features(
             "racket_speed_calibration_status": speed_status,
             "racket_measurement_point": raw_rackets[idx],
             "racket_measurement_point_type": pt_type,
-            "racket_sweet_spot": ss_7pt,
-            "racket_head_top": ht_7pt,
+            "racket_sweet_spot": measurement.sweet_spot,
+            "racket_head_top": measurement.head_top,
+            "racket_association": {"policy": IDENTITY_POLICY, **measurement.association},
+            "racket_support_box": (
+                {"box": measurement.box.bounds, "source_frame_id": frame_id,
+                 "source": measurement.box.source, "track_id": measurement.box.track_id}
+                if measurement.box and measurement.box.verified_detection else None
+            ),
+            "racket_observation_source": measurement.source if measurement.point is not None else None,
+            "racket_track_id": measurement.track_id,
             "racket_height_m": racket_height,
             "racket_height_source": height_source,
             "racket_speed_camera_height_m": camera_height_m,

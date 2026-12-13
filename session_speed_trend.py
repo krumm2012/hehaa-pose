@@ -31,7 +31,9 @@ def build_speed_trend(series, baseline, recent, *, overlapping, compatible, came
                 # Pixel measurements are independent of metric-height correction.
                 identity.pop('geometry_assumptions', None)
                 identity['status'] = 'image_plane'
-                identity['observability'] = 'image_box_center_speed'
+                identity['observability'] = (
+                    'image_racket_landmark_speed' if identity.get('measurement_point') in
+                    ('sweet_spot_7pt', 'head_top_7pt') else 'image_box_center_speed')
             key = json.dumps({'unit': unit, 'contract': identity}, sort_keys=True)
             groups[key].append((p['event_id'], value))
     summaries = []

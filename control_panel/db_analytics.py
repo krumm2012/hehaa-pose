@@ -353,7 +353,7 @@ def _compute_fatigue_split(swings: List[Dict[str, Any]]) -> Dict[str, Any]:
     coverage = {}
     deltas = {}
     labels = {
-        "racket_max_speed_px_s": ("speed_delta_pct", "球拍框中心峰值速度", "%"),
+        "racket_max_speed_px_s": ("speed_delta_pct", "球拍测量点峰值速度", "%"),
         "shoulder_turn_change": ("turn_delta_deg", "肩部连线角度变化", "°"),
         "preparation_knee_flexion": ("knee_delta_deg", "准备期屈膝", "°"),
         "arm_extension": ("extension_delta_deg", "持拍侧肘夹角", "°"),

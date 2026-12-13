@@ -15,15 +15,36 @@ def event():
             'confidence':.92,'coach_eligible':True}},'extended_biomechanics':{}}}
 
 
-def live_html():
+def live_html(sample=None):
     with TemporaryDirectory() as tmp:
         manager=RealtimeSwingOutputManager(str(Path(tmp)/'events.json'),str(Path(tmp)/'report.html'),
             str(Path(tmp)/'clips'),25,(100,100),5)
-        try:return manager._render_live_html({'summary':{},'events':[event()]})
+        try:return manager._render_live_html({'summary':{},'events':[sample or event()]})
         finally:manager.close()
 
 
 class EvidenceQualityDisplayTests(unittest.TestCase):
+    def test_distinct_window_and_peak_points_in_both_reports(self):
+        sample = event()
+        speed = {'contact_window_px_s': 2300, 'measurement_point': 'head_top_7pt',
+                 'max_px_s': 4800, 'max_measurement_point': 'raw_racket_box_center'}
+        sample['racket_speed'] = speed
+        sample['extended_biomechanics'] = {'racket_head_speed': speed}
+        with TemporaryDirectory() as tmp:
+            standalone = render_report_html({'paths': {}, 'events': [sample], 'summary': {}},
+                                            str(Path(tmp) / 'report.html'))
+        for report in (standalone, live_html(sample)):
+            self.assertIn('触球窗口峰值 2300 px/s（拍头顶点）', report)
+            self.assertIn('事件峰值 4800 px/s（拍框中心）', report)
+            self.assertNotIn('球拍框中心像素速度', report)
+
+    def test_unverified_fallback_never_borrows_contact_landmark(self):
+        from report_rendering import _image_speed_text
+        legacy = {'measurement_point': 'sweet_spot_7pt', 'contact_window_px_s': 400,
+                  'max_px_s': 4800}
+        self.assertNotIn('甜点', _image_speed_text(legacy))
+        self.assertIn('0 px/s（甜点）', _image_speed_text(dict(legacy, contact_px_s=0)))
+
     def test_live_metric_percent_has_explicit_uncalibrated_meaning(self):
         report=live_html()
         self.assertTrue('证据参考 92%' in report,'missing explicit metric evidence label')

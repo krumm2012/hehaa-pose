@@ -524,6 +524,9 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                             'coordinate_size': list(info.view_size),
                             'model_input_size': list(model.input_size) if hasattr(model, 'input_size') else None,
                             'source_pixels': raw,
+                            'player_search': name == 'front' and bool(
+                                getattr(getattr(dual_frame, 'player_area', None), 'searching', False)
+                            ),
                         }
                         for name, info, image, model, raw in (
                             ('front', dual_frame.front_info, dual_frame.front_frame,

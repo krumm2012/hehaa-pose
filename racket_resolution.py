@@ -16,6 +16,26 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import yaml
 
 from dual_view_biomechanics import map_mirror_racket_to_front
+from joint_racket_2d_analysis import VIEW_AMBIGUITY_RATIO, declared_racket_view
+from racket_identity import current_detection, qualified_joints, valid_box, wrist_gap, wrist_view
+
+
+def _pose_records(pose, frame_id):
+    """Pass observation provenance through the same gate as recorded frames."""
+    points = {}
+    for name, kp in pose.items():
+        if isinstance(kp, dict):
+            points[name] = kp
+        elif kp is not None:
+            points[name] = {
+                "x": getattr(kp, "x", None), "y": getattr(kp, "y", None),
+                "confidence": getattr(kp, "conf", None),
+                "observed": getattr(kp, "observed", True),
+                "source_frame_id": getattr(kp, "source_frame_id", frame_id),
+                "recovered_from_mirror": getattr(kp, "recovered_from_mirror", False),
+                "confidence_source": getattr(kp, "confidence_source", "model"),
+            }
+    return points
 
 
 @dataclass
@@ -156,120 +176,103 @@ class RacketResolver:
         racket_diagnostics = dict(base_diagnostics or {})
         frame_w, frame_h = frame_size
 
-        # ---------------------------------------------------------
-        # A. 优先识别镜中背面选手持拍候选 (Back View Mirror Racket)
-        # ---------------------------------------------------------
+        # Resolve the view before tracker.select() can commit an anchor. A front
+        # player can occlude the mirror, so polygon membership alone is insufficient.
+        front_points = _pose_records(front_pose, frame_idx)
+        back_points = _pose_records(back_pose, frame_idx)
+        wrist_threshold = max(.35, self.config.min_kp_conf_wrist)
+        front_wrists = qualified_joints(front_points, frame_idx, {"wrist"}, wrist_threshold)
+        back_wrists = qualified_joints(back_points, frame_idx, {"wrist"}, wrist_threshold)
+        wrists = front_wrists or qualified_joints(front_points, frame_idx, {"elbow"}, wrist_threshold)
+        back_body = back_wrists or qualified_joints(
+            back_points, frame_idx, {"elbow", "shoulder", "hip"}, self.config.min_kp_conf_body)
+        margin = math.hypot(frame_w, frame_h) * VIEW_AMBIGUITY_RATIO
         back_racket_entry = None
-        back_racket_box: Optional[List[float]] = None
-
-        back_body_pts = [
-            kp for name, kp in back_pose.items()
-            if ("wrist" in name or "elbow" in name or "shoulder" in name or "hip" in name)
-            and getattr(kp, "conf", 0.0) >= self.config.min_kp_conf_body
-        ]
-
-        for r in (raw_rackets or []):
-            r_box = r.get("box")
-            if not r_box:
+        front_candidates = []
+        decisions = []
+        for index, item in enumerate(raw_rackets or []):
+            decision = {"candidate_index": index, "view": None}
+            decisions.append(decision)
+            if not current_detection(item, frame_idx) or not valid_box(item.get("box")):
+                decision["reason"] = "invalid_or_stale_detection"
                 continue
-            rx_c = (r_box[0] + r_box[2]) / 2.0
-            ry_c = (r_box[1] + r_box[3]) / 2.0
-            in_mirror = self.is_in_mirror(rx_c, ry_c, frame_w, frame_h, dual_view_mgr)
-
-            if in_mirror:
-                if back_body_pts:
-                    dist_b = min(
-                        ((rx_c - getattr(w, "x", w[0] if isinstance(w, (list, tuple)) else 0.0)) ** 2
-                         + (ry_c - getattr(w, "y", w[1] if isinstance(w, (list, tuple)) else 0.0)) ** 2) ** 0.5
-                        for w in back_body_pts
-                    )
-                    if dist_b <= self.config.back_racket_dist_threshold:
+            box = item["box"]
+            center = (box[0]/2 + box[2]/2, box[1]/2 + box[3]/2)
+            inside = self.is_in_mirror(*center, frame_w, frame_h, dual_view_mgr)
+            declared = declared_racket_view(item)
+            if declared == "conflict" or item.get("measurement_eligible") is False:
+                decision["reason"] = "ineligible_detection"
+                continue
+            dist = min((math.dist(center, p) for p in wrists), default=math.inf)
+            if inside or declared == "back":
+                vote = wrist_view(box, front_wrists, back_wrists, margin)
+                decision.update(
+                    front_wrist_gap_px=wrist_gap(box, front_wrists) if front_wrists else None,
+                    back_wrist_gap_px=wrist_gap(box, back_wrists) if back_wrists else None,
+                )
+                if vote == "ambiguous" or (declared in ("front", "back") and vote and vote != declared):
+                    decision["reason"] = "competing_views"
+                    continue
+                if (declared == "back" or vote != "front"
+                        or dist > self.config.mirror_overlap_wrist_threshold):
+                    # No front match: only a supported, distinct mirror candidate
+                    # can supply a display-only projection.
+                    dist_b = min((math.dist(center, p) for p in back_body), default=math.inf)
+                    if (inside and declared != "front" and vote != "front"
+                            and dist_b <= self.config.back_racket_dist_threshold):
+                        decision.update(view="back", reason="mirror_body_proximity")
                         if back_racket_entry is None or dist_b < back_racket_entry[0]:
-                            back_racket_entry = (dist_b, r)
-                elif back_racket_entry is None:
-                    back_racket_entry = (999.0, r)
+                            back_racket_entry = (dist_b, item)
+                    else:
+                        decision["reason"] = "no_supported_view"
+                    continue
+            decision.update(view="front", reason="front_wrist_overlap" if inside else "outside_mirror")
+            if not wrists:
+                dist = 0.
+            elif dist > self.config.wrist_proximity_threshold:
+                dist += self.config.mirror_penalty_dist
+            front_candidates.append((dist, item, decision, inside))
 
-        if back_racket_entry is not None:
-            back_racket_box = list(back_racket_entry[1]["box"])
+        # A missing second wrist must not let a higher-scoring reflection win.
+        # Only displace an in-mirror box when a strong front alternative is
+        # clearly closer by both edge and center. A hand can be far from the
+        # center of the real racket, especially during the follow-through.
+        high = getattr(racket_tracker, "high", .5)
+        strong = [(distance, wrist_gap(item["box"], front_wrists))
+                  for distance, item, _, _ in front_candidates if item.get("confidence", 0.) >= high]
+        valid_rackets = []
+        mirror_boxes = set()
+        for distance, item, decision, inside in front_candidates:
+            if inside and any(
+                other_distance + margin < distance and other_gap + margin < decision["front_wrist_gap_px"]
+                for other_distance, other_gap in strong
+            ):
+                decision.update(view=None, reason="closer_front_candidate")
+                continue
+            valid_rackets.append((distance, item))
+            if inside:
+                mirror_boxes.add(tuple(item["box"]))
 
-        # ---------------------------------------------------------
-        # B. 前景候选送入 RacketTemporalTracker 进行时序连续性初选
-        # ---------------------------------------------------------
-        front_candidates=[r for r in (raw_rackets or []) if r.get('association_view') != 'back']
+        back_racket_box = list(back_racket_entry[1]["box"]) if back_racket_entry else None
+        racket_diagnostics["view_assignment"] = decisions
         if racket_tracker is not None:
-            tracker_points = {
-                name: {
-                    "x": getattr(kp, "x", kp[0] if isinstance(kp, (list, tuple)) else 0.0),
-                    "y": getattr(kp, "y", kp[1] if isinstance(kp, (list, tuple)) else 0.0),
-                    "confidence": getattr(kp, "conf", 1.0),
-                    "observed": getattr(kp, "observed", True),
-                    "source_frame_id": getattr(kp, "source_frame_id", frame_idx),
-                    "recovered_from_mirror": getattr(kp, "recovered_from_mirror", False),
-                    "confidence_source": getattr(kp, "confidence_source", "model"),
-                }
-                for name, kp in front_pose.items()
-            }
             selected, temporal_diagnostics = racket_tracker.select(
-                front_candidates,
-                tracker_points,
-                frame_idx,
-                source_time,
-                (frame_w, frame_h),
-            )
-            candidates_to_eval = [selected] if selected else []
+                [item for _, item in valid_rackets], front_points, frame_idx, source_time, frame_size,
+                mirror_boxes=mirror_boxes)
+            valid_rackets = [(0., selected)] if selected else []
             racket_diagnostics["temporal_tracking"] = temporal_diagnostics
             if detector is not None:
                 racket_diagnostics["model_candidates"] = dict(
                     (getattr(detector, "last_parse_diagnostics", {}) or {}).get("racket") or {}
                 )
-        else:
-            candidates_to_eval = list(front_candidates)
 
-        # ---------------------------------------------------------
-        # C. 关联手腕位置并防误判后墙纯镜面虚影
-        # ---------------------------------------------------------
-        wrists = [
-            kp for name, kp in front_pose.items()
-            if "wrist" in name and getattr(kp, "conf", 0.0) >= self.config.min_kp_conf_wrist
-        ]
-        if not wrists:
-            wrists = [
-                kp for name, kp in front_pose.items()
-                if "elbow" in name and getattr(kp, "conf", 0.0) >= self.config.min_kp_conf_wrist
-            ]
-
-        valid_rackets = []
-        for r in candidates_to_eval:
-            r_box = r.get("box")
-            if not r_box:
-                continue
-            rx_c = (r_box[0] + r_box[2]) / 2.0
-            ry_c = (r_box[1] + r_box[3]) / 2.0
-            in_mirror = self.is_in_mirror(rx_c, ry_c, frame_w, frame_h, dual_view_mgr)
-
-            if wrists:
-                dist = min(
-                    ((rx_c - getattr(w, "x", w[0] if isinstance(w, (list, tuple)) else 0.0)) ** 2
-                     + (ry_c - getattr(w, "y", w[1] if isinstance(w, (list, tuple)) else 0.0)) ** 2) ** 0.5
-                    for w in wrists
-                )
-                if in_mirror:
-                    # 落在镜面区域内部：若作为前景真实持拍，必须极其靠近手腕（选手遮挡镜面）
-                    # 否则判定为镜中虚像（由后背机位处理），绝不可误当成正面持拍
-                    if dist <= self.config.mirror_overlap_wrist_threshold:
-                        valid_rackets.append((dist, r))
-                else:
-                    if dist <= self.config.wrist_proximity_threshold:
-                        valid_rackets.append((dist, r))
-                    else:
-                        valid_rackets.append((dist + self.config.mirror_penalty_dist, r))
-            else:
-                if not in_mirror:
-                    valid_rackets.append((0.0, r))
-
-        # ---------------------------------------------------------
-        # D. 状态机仲裁与镜中自愈补偿 (State Machine Arbitration)
-        # ---------------------------------------------------------
+        # Display can hold the last box briefly even when the only arm is stale.
+        # This contextual hint must never qualify a candidate or seed the tracker.
+        can_hold_display = (
+            self.last_racket_box is not None
+            and self.racket_missing_count < self.config.max_missing_smooth_frames
+            and any(name.endswith(("_wrist", "_elbow")) for name in front_points)
+        )
         is_racket_recovered = False
         status = "missing"
 
@@ -299,6 +302,7 @@ class RacketResolver:
                     "box": list(mapped_front_box),
                     "confidence": round(base_conf * self.config.recovered_confidence_scale, 3),
                     "observed": False,
+                    "measurement_eligible": False,
                     "recovered_from_mirror": True,
                     "source_frame_id": frame_idx,
                     "source_mirror_box": list(back_racket_box),
@@ -313,37 +317,18 @@ class RacketResolver:
                 self.racket_missing_count = 0
                 is_racket_recovered = True
                 status = "recovered"
-            elif (
-                self.last_racket_box is not None
-                and self.racket_missing_count < self.config.max_missing_smooth_frames
-                and wrists
-            ):
-                self.racket_missing_count += 1
-                racket_box = list(self.last_racket_box)
-                decayed = dict(self.last_racket_entry) if self.last_racket_entry else {"box": racket_box, "confidence": self.config.decay_confidence}
-                decayed["observed"] = False
-                racket = [decayed]
-                status = "decayed"
-            else:
-                self.racket_missing_count += 1
-                racket = []
-                racket_box = None
-                status = "missing"
 
-        elif (
-            self.last_racket_box is not None
-            and self.racket_missing_count < self.config.max_missing_smooth_frames
-            and wrists
-        ):
+        if status == "missing" and can_hold_display:
             # 挥拍动作模糊短时平滑自愈（最多保持 max_missing_smooth_frames 帧）
             self.racket_missing_count += 1
             racket_box = list(self.last_racket_box)
             decayed = dict(self.last_racket_entry) if self.last_racket_entry else {"box": racket_box, "confidence": self.config.decay_confidence}
             decayed["observed"] = False
+            decayed["measurement_eligible"] = False
             racket = [decayed]
             status = "decayed"
 
-        else:
+        elif status == "missing":
             self.racket_missing_count += 1
             racket = []
             racket_box = None

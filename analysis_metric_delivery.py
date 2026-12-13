@@ -9,13 +9,14 @@ LABELS = {
     'arm_extension': '持拍侧肘夹角', 'contact_lateral_distance': '触球横向距离',
     'weight_transfer': '躯干中心横移', 'balance_drift': '回位期躯干横移',
     'takeback_depth': '镜面手腕偏移比', 'scapular_retraction': '正背肩宽比',
-    'racket_head_speed': '球拍框中心像素速度', 'brush_angle': '球拍像面轨迹倾角',
+    'racket_head_speed': '球拍测量点像素速度', 'brush_angle': '球拍像面轨迹倾角',
     'stance': '足部连线倾角', 'leg_drive': '髋部上移比例', 'kinematic_sequence': '动力链时序',
-    'drop_depth_ratio': '最低点至触球候选上升比', 'racket_max_speed': '球拍框中心像素峰值',
+    'drop_depth_ratio': '最低点至触球候选上升比', 'racket_max_speed': '球拍测量点像素峰值',
 }
 
 METHOD_LABELS = {
-    'image_plane_proxy_only': '像面投影', 'image_box_center_speed': '源时间 · 原始框中心位移（非拍头）', 'dual_view_anti_collapse': '双视角转体代理',
+    'image_plane_proxy_only': '像面投影', 'image_box_center_speed': '源时间 · 原始框中心位移（非拍头）',
+    'image_racket_landmark_speed': '源时间 · 球拍同一关键点的像面位移', 'dual_view_anti_collapse': '双视角转体代理',
     'image_plane_change': '像面角度变化', 'image_plane_joint_angle': '二维关节角度',
     'swing_peak_window_2d': '挥拍峰值窗口', 'observable_2d': '二维观测',
     'screen_body_center_displacement': '画面身体中心位移',
