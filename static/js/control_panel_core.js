@@ -85,6 +85,7 @@
         headers["X-Control-Token"] = state.token;
       }
       const response = await fetch(path, { ...options, headers, cache: "no-store" });
+      if (response.status === 304 && headers["If-None-Match"]) return response;
       if (!response.ok) {
         let message = `${response.status} ${response.statusText}`;
         try {
@@ -239,6 +240,7 @@
     function updateStreamMeta() {
       syncEngineDisplay();
       syncConditionalFields();
+      if (typeof calibrationPanel !== "undefined") calibrationPanel.update();
       const video = $("stream_id").value === "local_video";
       $("local-video-field").hidden = !video;
       $("username").disabled = video;
@@ -343,6 +345,7 @@
     }
 
     function applyPreviewBlob(blob) {
+      if (typeof calibrationPanel !== "undefined") calibrationPanel.resetPreview();
       if (state.previewUrl) URL.revokeObjectURL(state.previewUrl);
       state.previewUrl = URL.createObjectURL(blob);
       const image = $("preview-image");
@@ -364,6 +367,7 @@
       if (!settingsForm.reportValidity()) return false;
       const requestId = state.previewRequestId = (state.previewRequestId || 0) + 1;
       const payload = formPayload();
+      if (typeof calibrationPanel !== "undefined") calibrationPanel.resetPreview();
       const shouldClean = (clean !== null) ? Boolean(clean) : Boolean(typeof roiEditorState !== "undefined" && roiEditorState.active);
       if (shouldClean) {
         payload.clean = true;
@@ -386,6 +390,7 @@
         if (payload.history_key && !shouldClean && payload.history_key === state.videoProfile?.key) {
           $("history-confirm").disabled = false;
         }
+        if (typeof calibrationPanel !== "undefined") calibrationPanel.loaded(response.headers.get("X-Source-Size"), !shouldClean);
         if (manual) showToast(shouldClean ? "画面已加载 (纯净无标注模式)" : "ROI 预览已更新");
         return true;
       } catch (error) {
@@ -470,6 +475,7 @@
           body: JSON.stringify(startPayload)
         });
         const started = await response.json();
+        if (started.artifacts?.session_id) selectSwingSession("");
         updateStatus(started);
         if (astraOnce) astraOnce.checked = false;
         $("llm_coach").value = "off";
@@ -511,9 +517,20 @@
       }[value] || value;
     }
 
+    let statusRequest = 0;
+
     function updateStatus(status) {
+      statusRequest++;
       const residentModelsReady = status.resident_models?.state === "ready";
+      const sessionId = status.artifacts?.session_id || "";
+      const sessionChanged = sessionId !== state.sessionId;
+      const runChanged = status.state !== state.status;
+      state.sessionId = sessionId;
       state.status = status.state;
+      if (sessionChanged && sessionId && !selectedSessionId) {
+        handleSwingsData({session_id:sessionId, events:[]});
+      }
+      if (runChanged || (sessionChanged && sessionId)) loadSessionList();
       const modelStatus = $("running-racket-model");
       if (modelStatus && status.racket_model) {
         const model = status.racket_model;
@@ -553,20 +570,6 @@
     }
 
 
-    function handleLogsData(data) {
-      const log = $("log-output");
-      if (!log || !data) return;
-      const newLines = data.logs || [];
-      if (!newLines.length) return;
-      const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 50;
-      if (log.textContent === "控制台日志将在这里显示。" || (data.total && data.total === newLines.length)) {
-        log.textContent = newLines.join("\n");
-      } else {
-        log.textContent += (log.textContent ? "\n" : "") + newLines.join("\n");
-      }
-      if (nearBottom) log.scrollTop = log.scrollHeight;
-    }
-
     let evtSource = null;
     let sseFallbackTimer = null;
 
@@ -585,7 +588,7 @@
       setSSEStatus("connecting", "🟡 连接中…");
 
       try {
-        evtSource = new EventSource("/api/events");
+        evtSource = new EventSource("/api/events?view=dashboard");
         evtSource.onopen = () => {
           setSSEStatus("live", "🟢 实时流 (SSE)");
           if (sseFallbackTimer) {
@@ -613,15 +616,6 @@
           }
         });
 
-        evtSource.addEventListener("logs", (e) => {
-          try {
-            const data = JSON.parse(e.data);
-            handleLogsData(data);
-          } catch (err) {
-            console.error("SSE logs error:", err);
-          }
-        });
-
         evtSource.onerror = () => {
           setSSEStatus("fallback", "⏳ 轮询回退 (Polling)");
           if (!sseFallbackTimer) {
@@ -637,12 +631,15 @@
     }
 
     async function pollStatus() {
+      const request = ++statusRequest;
       try {
-        const response = await api("/api/status");
-        updateStatus(await response.json());
+        const response = await api("/api/status?view=dashboard");
+        const status = await response.json();
+        if (request !== statusRequest) return;
+        updateStatus(status);
         await pollSwings();
       } catch (error) {
-        showToast(`状态连接失败：${error.message}`, true);
+        if (request === statusRequest) showToast(`状态连接失败：${error.message}`, true);
       }
     }
 
@@ -759,7 +756,6 @@
         }
         if (typeof loadSessionList === "function") await loadSessionList();
         await pollStatus();
-        await pollSwings();
         initSSE();
         const uploaded = new URLSearchParams(location.search).get("video_id");
         if (/^[0-9a-f]{32}\.(mp4|mov|mkv|avi|webm|m4v)$/.test(uploaded||"")) {
@@ -797,6 +793,7 @@
     }
 
     function initControlPanel() {
+      if (typeof calibrationPanel !== "undefined") calibrationPanel.init();
       document.querySelectorAll("[data-mirror-open]").forEach(button =>
         button.addEventListener("click", openMirrorCalibration));
       window.addEventListener("storage", async event => {

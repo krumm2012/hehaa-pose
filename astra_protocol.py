@@ -117,6 +117,10 @@ def ask(round_name, cases, images, transport=astra_transport.responses):
                 row['drill'] = row['check'] = ''
         elif not refs or not row['reason'].strip():
             raise ValueError('质检缺少依据')
+    # A rejected response must never be replayed on the next explicit retry.
+    validated = getattr(transport, 'record_validated', None)
+    if validated is not None:
+        validated(value, meta)
     return rows, dict(meta, stage=round_name, prompt_version='human-locked-v1' if locked else PROMPT_VERSION,
                       frames=len(images))
 

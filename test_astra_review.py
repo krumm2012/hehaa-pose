@@ -125,6 +125,26 @@ class AstraReviewTests(unittest.TestCase):
         self.assertFalse(uncertain['items'][0]['advice_active'])
         self.assertEqual(len(list((self.directory/'astra_revisions').glob('*.json'))), 5)
 
+    def test_alternating_retest_seeks_cache_both_timelines_but_recheck_changed_evidence(self):
+        self.controller._file_stamp = lambda p: (p, p.stat().st_mtime_ns, p.stat().st_size)
+        paths, other, _ = self.make_source('second')
+        self.make_source('third')
+        with patch('control_panel.astra.read_session', wraps=read_session) as validate:
+            for _ in range(3):
+                self.assertEqual(self.center.source('first')[0], self.video)
+                self.assertEqual(self.center.source('second')[0], other)
+            self.assertEqual(validate.call_count, 2)
+            self.center.source('third')
+            self.center.source('first')
+            self.assertEqual(validate.call_count, 4)
+            self.video.write_bytes(b'replaced')
+            with self.assertRaisesRegex(ValueError, '不匹配'):
+                self.center.source('first')
+            self.center.source('second')
+            paths['frames'].write_text('')
+            with self.assertRaisesRegex(ValueError, '不匹配'):
+                self.center.source('second')
+
     def test_missing_binding_and_replaced_inputs(self):
         self.video.write_bytes(b'changed')
         with self.assertRaisesRegex(ValueError, '不匹配'):
@@ -200,6 +220,10 @@ class AstraReviewTests(unittest.TestCase):
         self.target.update(recorded_at=30, timestamp=0)
         result = self.center.request(req)['items'][0]['training']['results'][0]
         self.assertEqual((result['delta'],result['follow_up'],result['stale']), (1,'continue',False))
+        self.target['index_status'] = 'deferred'
+        self.assertEqual(self.center.state('first')['items'][0]['training']['results'], [{'stale': True}])
+        self.target['index_status'] = 'ready'
+        self.assertFalse(self.center.state('first')['items'][0]['training']['results'][0]['stale'])
         self.target['recorded_at'] = 10
         self.assertTrue(self.center.state('first')['items'][0]['training']['results'][0]['stale'])
         self.target['recorded_at'] = 30
@@ -209,6 +233,63 @@ class AstraReviewTests(unittest.TestCase):
         feedback(self.folder/'second', dict(revision_id=other['revision_id'], case=1, action='reject',
                                              evidence_frame=24, reviewer='test', note='新判断'))
         self.assertTrue(self.center.state('first')['items'][0]['training']['results'][0]['stale'])
+
+    @patch('control_panel.recording_time.probe_file',return_value=None)
+    def test_ai_queue_uses_current_owner_and_hides_completed_retest(self, _probe):
+        import threading
+        from control_panel.session_store import SessionStore
+        source, target = 'court_20261001T100000Z_one', 'court_20261002T100000Z_two'
+        a = self.make_source(source)[0]
+        b = self.make_source(target)[0]
+        initial = self.run_sample(a['session_dir'])
+        self.rating = 4
+        subsequent = self.run_sample(b['session_dir'])
+        store = SessionStore(self.root, threading.RLock(), lambda:{})
+        store.list_sessions()
+        for player in ('student', 'someone_else'):
+            store.db.create_or_update_player(player,player)
+        for sid in (source,target):
+            store.db.assign_session_player(sid,'student')
+        self.controller._session_store = store
+        self.controller.list_sessions = store.list_sessions
+        self.controller.training_history = store.history
+        req = dict(session_id=source,case=1,include_practice=True,revision_id=initial['revision_id'])
+        state = self.center.request(dict(req,operation='plan',conditions='固定喂球'))
+        def tasks():
+            return [t for t in self.center.request({'operation':'coach_queue'})['tasks']
+                    if t['session_id']==source and t['kind']=='practice']
+        self.assertEqual(tasks()[0]['ready'],1)
+        self.assertEqual(state['practice']['ai_targets']['1'][0]['median'],4)
+        req.update(operation='retest',target=target,target_revision=event_version(subsequent),
+                   same_conditions=True,practice_note='固定喂球十次',follow_up='complete',revision_id=state['revision_id'])
+        clips = self.center.request(dict(req,operation='practice_clips'))
+        self.assertEqual(clips['source'],'ai')
+        self.assertEqual(clips['after'][0]['contact'],24)
+        self.assertEqual(clips['before'][0]['rating'],3)
+        result = self.center.request(req)
+        self.assertEqual(self.center.request(dict(req,operation='practice_clips',revision_id=result['revision_id'])),clips)
+        self.assertFalse(result['practice']['ai_targets']['1'])
+        self.assertFalse(tasks())
+        first = next(r for r in store.growth('student')['sessions'] if r['session_id']==source)
+        self.assertFalse(first['drills'])
+        self.assertEqual(first['retests'][0]['after'],4)
+        self.assertEqual(self.center.request(dict(operation='state',session_id=target,include_practice=True))
+                         ['practice']['impact']['comparisons'],1)
+        with self.assertRaises(ValueError):
+            self.center.request(dict(req,revision_id=result['revision_id']))
+        store.db.assign_session_player(source,'someone_else')
+        self.assertEqual(self.center.state(source)['items'][0]['training'],{'stale':True})
+        store.db.assign_session_player(source,'student')
+        from test_coach_practice import sign
+        sign(a,2)
+        signed = self.center.request(dict(operation='state',session_id=source,include_practice=True))
+        self.assertEqual(signed['practice']['signed'][0]['ratings']['contact'],2)
+        self.assertEqual(signed['practice']['previous_drills']['1'],dict(drill='练习',check='下一次观察',
+                               conditions='固定喂球',focus='contact',stroke='Forehand'))
+        self.assertFalse(signed['practice']['plans'])
+        store.db.assign_session_player(source,'someone_else')
+        reassigned = self.center.request(dict(operation='state',session_id=source,include_practice=True))
+        self.assertFalse(reassigned['practice']['previous_drills'])
 
     def test_retest_forbids_reuploads_and_changed_camera(self):
         state = self.run_sample()
@@ -320,7 +401,12 @@ class AstraReviewTests(unittest.TestCase):
         readonly=archive_view(html,'first',report_mode('/report?view=snapshot'))
         self.assertIn("script-src 'none'",readonly)
         self.assertNotIn('review_import.js',readonly)
+        self.assertNotIn('review_navigation.js',readonly)
+        self.assertIn('review_navigation.js',archive_view(html,'first','editor'))
         self.assertIn('review_import.js',archive_view(html,'first','editor'))
+        live = html.replace('original', '<script>loadManualReviewState();</script>')
+        self.assertIn('window.workbenchReviewReady = loadManualReviewState();', archive_view(live,'first','editor'))
+        self.assertNotIn('workbenchReviewReady', archive_view(live,'first','snapshot'))
         self.assertEqual(p.read_bytes(),before)
         self.assertEqual(self.center.state('first')['source'],'raw')
         state=self.edit(self.run_sample(),'correct',start=12,contact=23,end=37,stroke='Forehand',valid=True)

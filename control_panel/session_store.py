@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
+import sqlite3
 import threading
+import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,8 +26,9 @@ from control_panel.db_store import (
 )
 from control_panel.effective_events import effective_review_signature, load_effective_event_revision
 from control_panel.player_history import PlayerHistoryWorkflow
+from control_panel.training_history import _event_list
 from control_panel.training_ledger import TrainingLedger
-from control_panel.training_policy import training_status
+from control_panel.training_policy import eligible_for_training, training_status
 from control_panel import duplicate_cleanup
 from control_panel.recording_time import apply_clocks, clock_key, index_clock
 from control_panel.video_context import local_source
@@ -36,6 +40,9 @@ from manual_review_workflow import (
     process_manual_review,
 )
 from swing_session_summary import build_session_coaching_summary
+
+
+LOG = logging.getLogger(__name__)
 
 
 class SessionStore:
@@ -59,8 +66,8 @@ class SessionStore:
         self.history = PlayerHistoryWorkflow(self.workspace, self.db)
         self.ledger = TrainingLedger(self.db, self.workspace)
 
-    def _file_sha256(self, raw_source: str) -> Optional[str]:
-        """Compute cached SHA-256 of a local video source if it exists on disk."""
+    def _source_signature(self, raw_source: str):
+        """Include replacement and in-place edits even if the manifest did not change."""
         src_str = str(raw_source or "").strip()
         if not src_str or "://" in src_str:
             return None
@@ -78,14 +85,20 @@ class SessionStore:
             st = resolved.stat()
         except OSError:
             return None
-        cache_key = (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        return (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    def _file_sha256(self, raw_source: str) -> Optional[str]:
+        """Compute cached SHA-256 of a local video source if it exists on disk."""
+        cache_key = self._source_signature(raw_source)
+        if cache_key is None:
+            return None
         with self._cache_lock:
             cached = self._file_hash_cache.get(cache_key)
         if cached:
             return cached
         digest = hashlib.sha256()
         try:
-            with open(resolved, "rb") as f:
+            with open(cache_key[0], "rb") as f:
                 for chunk in iter(lambda: f.read(1024 * 1024), b""):
                     digest.update(chunk)
         except OSError:
@@ -177,7 +190,7 @@ class SessionStore:
         self,
         report_path: Optional[str] = None,
     ) -> Dict[str, Any]:
-        return load_review_state(self.manual_review_paths(report_path))
+        return load_review_state(self.manual_review_paths(report_path), include_edit_version=True)
 
     def session_events(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         with self._state_lock:
@@ -187,7 +200,7 @@ class SessionStore:
 
         target_file = None
         session_dir = None
-        target_session_id = session_id
+        target_session_id = session_id or active_session_id
         read_only_history = False
 
         if session_id:
@@ -214,7 +227,8 @@ class SessionStore:
                     session_dir = (self.workspace / session_dir_rel) if session_dir_rel else candidate.parent
                     target_session_id = active_session_id
 
-            if target_file is None:
+            # A newly started session may not have published its first swing yet.
+            if target_file is None and not active_session_id:
                 base_dir = self.workspace / "data" / "analysis_results" / "control_panel"
                 if base_dir.exists():
                     sessions = sorted(
@@ -231,12 +245,7 @@ class SessionStore:
                             break
 
         if target_file is None or not target_file.exists():
-            return {
-                "session_id": target_session_id,
-                "events": [],
-                "total_events": 0,
-                "summary": build_session_coaching_summary([]),
-            }
+            return self._empty_feed(target_session_id)
 
         resolved_sid = target_session_id or (session_dir.name if session_dir else None)
         try:
@@ -258,15 +267,11 @@ class SessionStore:
         try:
             with target_file.open("r", encoding="utf-8") as f:
                 data = json.load(f)
-        except Exception:
-            return {
-                "session_id": target_session_id,
-                "events": [],
-                "total_events": 0,
-                "summary": build_session_coaching_summary([]),
-            }
-
-        raw_events = data.get("events", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        except (OSError, ValueError, RecursionError):
+            return self._empty_feed(target_session_id)
+        raw_events = _event_list(data)
+        if raw_events is None:
+            return self._empty_feed(target_session_id)
         revision = load_effective_event_revision(target_file, signature=review_sig)
         effective_events = revision["events"] if revision is not None else raw_events
         processed_events = []
@@ -302,6 +307,8 @@ class SessionStore:
             "summary": summary,
         }
         if file_sig is not None:
+            # The version belongs to this rendered snapshot, including late advice and revisions.
+            result["feed_version"] = uuid.uuid4().hex
             with self._cache_lock:
                 if len(self._session_events_cache) >= 32:
                     self._session_events_cache.pop(next(iter(self._session_events_cache)))
@@ -322,6 +329,15 @@ class SessionStore:
                 except Exception:
                     pass
         return dict(result)
+
+    @staticmethod
+    def _empty_feed(session_id):
+        return {
+            "session_id": session_id,
+            "events": [],
+            "total_events": 0,
+            "summary": build_session_coaching_summary([]),
+        }
 
     def session_summary(self, session_id: Optional[str] = None) -> Dict[str, Any]:
         events_res = self.session_events(session_id=session_id)
@@ -370,7 +386,9 @@ class SessionStore:
             meta_sig = (ev_sig, ev_ctime, mf_sig, review_sig, status)
             with self._cache_lock:
                 cached_meta = self._session_meta_cache.get(d.name)
-            if cached_meta is not None and cached_meta.get("sig") == meta_sig:
+            if (cached_meta is not None and cached_meta.get("sig") == meta_sig
+                    and db_sigs.get(d.name) == ev_sig
+                    and cached_meta["media_sig"] == self._source_signature(cached_meta["source_path"])):
                 entry = dict(cached_meta["data"])
                 entry["is_active"] = (d.name == active_session_id)
                 sessions.append(entry)
@@ -382,9 +400,10 @@ class SessionStore:
                 try:
                     with open(events_files[0], "r", encoding="utf-8") as f:
                         ev_data = json.load(f)
-                        ev_list = ev_data.get("events", []) if isinstance(ev_data, dict) else (ev_data if isinstance(ev_data, list) else [])
+                    ev_list = _event_list(ev_data)
+                    if ev_list is not None:
                         event_count = len(ev_list)
-                except Exception:
+                except (OSError, ValueError, RecursionError):
                     pass
 
             (
@@ -420,7 +439,8 @@ class SessionStore:
             if not display_time:
                 display_time = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
 
-            if ev_list is not None and ev_sig is not None and db_sigs.get(d.name) != ev_sig:
+            index_status = "ready" if ev_list is not None and ev_sig is not None else "unavailable"
+            if index_status == "ready" and db_sigs.get(d.name) != ev_sig:
                 try:
                     self.db.upsert_session(
                         session_id=d.name,
@@ -436,9 +456,10 @@ class SessionStore:
                         json_size=ev_sig[1],
                         session_dir=str(d),
                     )
-                except Exception:
-                    pass
-            elif d.name in db_source_status and (source_sha256 or source_name or source_path):
+                except (sqlite3.Error, TypeError, ValueError) as exc:
+                    LOG.warning("Session index deferred: %s (%s)", d.name, type(exc).__name__)
+                    index_status = "deferred"
+            elif index_status == "ready" and d.name in db_source_status and (source_sha256 or source_name or source_path):
                 cur_meta = db_source_status[d.name]
                 need_backfill = (
                     (source_sha256 and not cur_meta.get("source_sha256"))
@@ -453,8 +474,9 @@ class SessionStore:
                             source_path=source_path,
                             source_sha256=source_sha256,
                         )
-                    except Exception:
-                        pass
+                    except sqlite3.Error as exc:
+                        LOG.warning("Session source index deferred: %s (%s)", d.name, type(exc).__name__)
+                        index_status = "deferred"
 
             revision = None
             if events_files and ev_list is not None:
@@ -464,6 +486,7 @@ class SessionStore:
 
             meta_data = {
                 "training_status": status,
+                "index_status": index_status,
                 "event_revision_source": revision["revision_source"] if revision else "raw",
                 "session_id": d.name,
                 "display_time": display_time,
@@ -475,10 +498,14 @@ class SessionStore:
             original = local_source(self.workspace, source_path) if source_path else None
             if original and (not source_sha256 or self._file_sha256(str(original)) != source_sha256):
                 original = None
-            if original or capture_clock:
+            if index_status == "ready" and (original or capture_clock):
                 index_clock(self.db, clock_key(meta_data), path=original, capture=capture_clock)
-            with self._cache_lock:
-                self._session_meta_cache[d.name] = {"sig": meta_sig, "data": meta_data}
+            media_sig = self._source_signature(source_path)
+            if index_status == "ready":
+                with self._cache_lock:
+                    self._session_meta_cache[d.name] = {
+                        "sig": meta_sig, "media_sig": media_sig, "source_path": source_path, "data": meta_data,
+                    }
 
             entry = dict(meta_data)
             entry["is_active"] = (d.name == active_session_id)
@@ -494,7 +521,7 @@ class SessionStore:
         if not include_deleted:
             hidden_sessions = self.history.hidden_session_ids()
             sessions = [entry for entry in sessions if entry["session_id"] not in hidden_sessions]
-        _, dedup_summary = _group_duplicate_sessions([r for r in sessions if r["training_status"] == "eligible"])
+        _, dedup_summary = _group_duplicate_sessions([row for row in sessions if eligible_for_training(row)])
         kept_map = dedup_summary["kept_duplicates_map"]
         hidden_set = set(dedup_summary["hidden_session_ids"])
         for entry in sessions:
@@ -564,11 +591,10 @@ class SessionStore:
         days: Optional[int] = None,
         dedup: bool = True,
     ) -> Dict[str, Any]:
-        self.list_sessions(include_deleted=True)
         return self.db.compare_player_sessions(
             player_id=player_id or DEFAULT_PLAYER_ID,
             stroke_type=stroke_type, days=days, dedup=dedup,
-            exclude_session_ids=self.history.hidden_session_ids(),
+            exclude_session_ids=self._analysis_exclusions(),
         )
 
     def get_player_global_profile(
@@ -577,13 +603,17 @@ class SessionStore:
         days: Optional[int] = None,
         dedup: bool = True,
     ) -> Dict[str, Any]:
-        self.list_sessions(include_deleted=True)
         return self.db.get_player_global_profile(
             player_id=player_id or DEFAULT_PLAYER_ID,
             days=days,
             dedup=dedup,
-            exclude_session_ids=self.history.hidden_session_ids(),
+            exclude_session_ids=self._analysis_exclusions(),
         )
+
+    def _analysis_exclusions(self):
+        rows = self.list_sessions(include_deleted=True)
+        unindexed = {row["session_id"] for row in rows if row["index_status"] != "ready"}
+        return self.history.hidden_session_ids() | unindexed
 
     def _resolve_session_dir(self, session_id: str, stored_dir: Optional[str] = None) -> Path:
         if stored_dir:
@@ -593,10 +623,12 @@ class SessionStore:
         return self.workspace / "data" / "analysis_results" / "control_panel" / session_id
 
     def get_swing_trajectory(self, session_id: str, event_id: int) -> Dict[str, Any]:
-        self.list_sessions(include_deleted=True)
         sid = str(session_id or "").strip()
         if not sid or not _SESSION_ID_SAFE_PATTERN.match(sid):
             raise ValueError(f"非法 session_id: {sid}")
+        sessions = self.list_sessions(include_deleted=True)
+        if any(row["session_id"] == sid and row["index_status"] != "ready" for row in sessions):
+            raise ValueError("场次索引不可用，请核对分析文件后刷新")
         rec = self.db.get_swing_event_record(sid, int(event_id))
         if rec is None:
             raise FileNotFoundError(f"未找到挥拍记录: {sid} #{event_id}")

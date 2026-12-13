@@ -31,10 +31,7 @@ def _unique(pairs):
     return result
 
 
-def responses(instructions: str, facts: dict, schema: dict, images=(), timeout=150):
-    """Images are (label, jpeg_base64) pairs. Never log payloads or provider error bodies."""
-    if not configured():
-        raise RuntimeError('请在本机配置 OPENAI_API_KEY，再启动 Astra 复核')
+def request_body(instructions, facts, schema, images):
     content = [{'type': 'input_text', 'text': json.dumps(facts, ensure_ascii=False, allow_nan=False)}]
     for label, encoded in images:
         content.extend([{'type': 'input_text', 'text': label},
@@ -44,7 +41,14 @@ def responses(instructions: str, facts: dict, schema: dict, images=(), timeout=1
                'input': [{'role': 'user', 'content': content}],
                'text': {'format': {'type': 'json_schema', 'name': 'tennis_review',
                                    'schema': schema, 'strict': True}}}
-    body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    return json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
+
+
+def responses(instructions: str, facts: dict, schema: dict, images=(), timeout=150):
+    """Images are (label, jpeg_base64) pairs. Never log payloads or provider error bodies."""
+    if not configured():
+        raise RuntimeError('请在本机配置 OPENAI_API_KEY，再启动 Astra 复核')
+    body = request_body(instructions, facts, schema, images)
     req = request.Request(ENDPOINT, data=body, headers={
         'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY'].strip()})
     started = time.monotonic()

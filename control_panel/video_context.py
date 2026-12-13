@@ -112,7 +112,8 @@ def _profiles(store, sessions, streams, digest):
                 continue
             key = hashlib.sha256((digest + json.dumps(profile, sort_keys=True, allow_nan=False)).encode()).hexdigest()
             profile["label"] = names[profile["stream_id"]]
-            yield key, profile, row, local_source(store.workspace, capture.get("source"))
+            source = capture.get("source") or (manifest.get("session") or {}).get("source")
+            yield key, profile, row, local_source(store.workspace, source)
         except (KeyError, TypeError, ValueError, AttributeError, OSError, cv2.error):
             continue
 
@@ -124,6 +125,38 @@ def resolve_history(store, streams, source, key, camera):
             if token == key and profile["stream_id"] == camera:
                 return profile
     raise ValueError("历史标定已失效或与视频、机位不符，请重新匹配")
+
+
+def _reference_key(key, digest):
+    return hashlib.sha256((key + digest).encode()).hexdigest()
+
+
+def reference_frame(store, streams, source, payload):
+    """Revalidate the specific visible recording that supplied this suggestion."""
+    digest = store._file_sha256(str(source))
+    if not digest or not payload.get("reference_key"):
+        raise ValueError("请先重新匹配历史标定")
+    for key, profile, row, path in _profiles(store, store.list_sessions(), streams, digest):
+        original = row.get("source_sha256")
+        if (key != payload.get("history_key") or profile["stream_id"] != payload.get("mapped_stream_id")
+                or not path or not original or original == digest
+                or _reference_key(key, original) != payload["reference_key"]
+                or store._file_sha256(str(path)) != original):
+            continue
+        capture = cv2.VideoCapture(str(path))
+        try:
+            ok, frame = capture.read()
+        finally:
+            capture.release()
+        if not ok:
+            continue
+        height, width = frame.shape[:2]
+        if width > 1600:
+            frame = cv2.resize(frame, (1600, round(height * 1600 / width)), interpolation=cv2.INTER_AREA)
+        ok, image = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 86])
+        if ok:
+            return image.tobytes()
+    raise ValueError("历史原片已更改、不可读取或不再可见，请重新匹配")
 
 
 def video_context(store, streams, source):
@@ -147,6 +180,9 @@ def video_context(store, streams, source):
         elif path and (key, path) not in seen and not item["aligned"]:
             seen.add((key, path))
             item["aligned"] = aligned_points(upload, features(path))
+            if row.get("source_sha256") and (item["aligned"] or not item.get("reference_key")):
+                item["reference_key"] = _reference_key(key, row["source_sha256"])
+                item["reference_date"] = datetime.fromtimestamp(row["timestamp"]).strftime("%Y/%m/%d %H:%M")
     exact = [key for key, item in options.items() if item["exact"]]
     candidates = exact or [key for key, item in options.items() if item["aligned"]]
     return {"profiles": list(options.values()), "suggested": candidates[0] if len(candidates) == 1 else None,

@@ -16,102 +16,19 @@
       return false;
     }
 
-    function extractSubScoresFromEvent(ev) {
-      const sqs = ev?.extended_biomechanics?.swing_quality_score || ev?.swing_quality_score || {};
-      if (sqs.sub_scores && Object.keys(sqs.sub_scores).length > 0) return sqs.sub_scores;
-      const bio = ev?.biomechanics || {};
-      const metrics = bio.metrics || {};
-      const ext = ev?.extended_biomechanics || bio.extended_biomechanics || {};
-      const getVal = (m, key) => {
-        if (!m) return null;
-        let v = key ? m[key] : (typeof m === 'object' && 'value' in m ? m.value : m);
-        if (typeof v === 'object' && v !== null && 'value' in v) v = v.value;
-        const n = parseFloat(v);
-        return Number.isFinite(n) ? n : null;
-      };
-      const curveScore = (val, pts) => {
-        if (val <= pts[0][0]) return pts[0][1];
-        if (val >= pts[pts.length - 1][0]) return pts[pts.length - 1][1];
-        for (let i = 0; i < pts.length - 1; i++) {
-          const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
-          if (val >= x0 && val <= x1) return y0 + (y1 - y0) * ((val - x0) / Math.max(1e-9, x1 - x0));
-        }
-        return pts[pts.length - 1][1];
-      };
-      const sub = {};
-      const stc = getVal(metrics.shoulder_turn_change) ?? getVal(ext.shoulder_turn_change) ?? getVal(metrics.shoulder_turn);
-      if (stc != null) sub.shoulder_turn = Math.round(curveScore(stc, [[0, 35], [12, 50], [30, 80], [45, 100]]));
-      const tb = getVal(metrics.takeback_depth) ?? getVal(ext.takeback_depth) ?? getVal(metrics.scapular_retraction);
-      if (tb != null) sub.takeback = Math.round(curveScore(tb, [[0.0, 35], [0.6, 50], [1.2, 75], [1.8, 90], [2.2, 100]]));
-      const ae = getVal(metrics.arm_extension) ?? getVal(ext.arm_extension);
-      if (ae != null) sub.arm_extension = Math.round(curveScore(ae, [[60, 35], [120, 62], [145, 80], [165, 100]]));
-      const rkt = ext.racket_head_speed || ev.racket_speed || {};
-      const spd = getVal(rkt, 'max_px_s') ?? getVal(rkt, 'contact_px_s') ?? getVal(metrics.racket_head_speed);
-      if (spd != null) sub.racket_speed = Math.round(curveScore(spd, [[0, 30], [800, 50], [1600, 70], [2400, 85], [3200, 100]]));
-      const pkf = getVal(metrics.preparation_knee_flexion) ?? getVal(ext.preparation_knee_flexion);
-      const legRatio = getVal(ext.leg_drive, 'drive_ratio') ?? getVal(metrics.leg_drive);
-      if (pkf != null) sub.leg_drive = Math.round(curveScore(pkf, [[0, 35], [12, 50], [25, 75], [45, 100]]));
-      else if (legRatio != null) sub.leg_drive = Math.round(curveScore(legRatio, [[0.0, 35], [0.03, 55], [0.06, 75], [0.10, 100]]));
-      return sub;
-    }
-
-    function generateRadarSvg(ev) {
-      if (isShadowEvent(ev)) {
-        return `<div class="radar-box"><span style="color:var(--muted);font-size:11px;text-align:center;">空挥试拍<br><small>无球免除</small></span></div>`;
+    function providerStatus(events) {
+      const badges = [];
+      for (const [field,label] of [["llm_advice","Astra"],["deepseek_advice","DeepSeek"]]) {
+        const rows = events.map(e=>e[field]).filter(r=>r?.status);
+        if (!rows.length) continue;
+        const count = status => rows.filter(r=>r.status===status).length;
+        const blocked = rows.filter(r=>r.reason==="evidence_rejected").length;
+        const waits = rows.map(r=>r.total_latency_ms).filter(Number.isFinite).sort((a,b)=>a-b);
+        const n = waits.length;
+        const p50 = n ? Math.round((waits[Math.floor((n-1)/2)]+waits[Math.floor(n/2)])/2) : null;
+        badges.push(`<span>${label} · 已返回 ${count("ready")} · 处理中 ${count("pending")} · 证据拒绝 ${blocked} · 跳过 ${count("skipped")} · 其他失败 ${count("failed")+count("unavailable")-blocked}${n?" · 耗时中位 "+p50+" ms":""}</span>`);
       }
-      const sub = extractSubScoresFromEvent(ev);
-      const axes = [
-        ["shoulder_turn", "转肩"],
-        ["takeback", "引拍"],
-        ["arm_extension", "延展"],
-        ["racket_speed", "挥速"],
-        ["leg_drive", "蹬地"]
-      ];
-      const hasAny = axes.some(([k]) => sub[k] != null);
-      if (!hasAny) {
-        return `<div class="radar-box"><span style="color:var(--muted);font-size:11px;text-align:center;">5维力学雷达<br><small>待动作识别</small></span></div>`;
-      }
-      const width = 192, height = 146;
-      const cx = width / 2, cy = height / 2 + 3, rMax = 42;
-      const rLabel = rMax + 10;
-      const n = axes.length;
-      let ringsSvg = [0.33, 0.66, 1.0].map(lvl => {
-        let pts = [];
-        for (let i = 0; i < n; i++) {
-          let ang = -Math.PI / 2 + i * (2 * Math.PI / n);
-          pts.push(`${(cx + rMax * lvl * Math.cos(ang)).toFixed(1)},${(cy + rMax * lvl * Math.sin(ang)).toFixed(1)}`);
-        }
-        let dash = lvl < 1.0 ? ' stroke-dasharray="2,2"' : '';
-        let col = lvl < 1.0 ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.18)';
-        return `<polygon points="${pts.join(' ')}" fill="none" stroke="${col}" stroke-width="1"${dash}/>`;
-      }).join('');
-
-      let dataPts = [], spokes = [], dots = [], labels = [];
-      for (let i = 0; i < n; i++) {
-        let [k, label] = axes[i];
-        let ang = -Math.PI / 2 + i * (2 * Math.PI / n);
-        let cosA = Math.cos(ang), sinA = Math.sin(ang);
-        let ox = cx + rMax * cosA, oy = cy + rMax * sinA;
-        spokes.push(`<line x1="${cx.toFixed(1)}" y1="${cy.toFixed(1)}" x2="${ox.toFixed(1)}" y2="${oy.toFixed(1)}" stroke="rgba(255,255,255,0.1)" stroke-width="1"/>`);
-        let score = sub[k] != null ? Number(sub[k]) : 50;
-        let clamped = Math.max(0, Math.min(100, score));
-        let rVal = Math.max(5, rMax * (clamped / 100));
-        let dx = cx + rVal * cosA, dy = cy + rVal * sinA;
-        dataPts.push(`${dx.toFixed(1)},${dy.toFixed(1)}`);
-        dots.push(`<circle cx="${dx.toFixed(1)}" cy="${dy.toFixed(1)}" r="2.5" fill="#00f0ff" stroke="#0a0f1a" stroke-width="1"/>`);
-        let lx = cx + rLabel * cosA, ly = cy + rLabel * sinA;
-        let anchor = Math.abs(cosA) < 0.15 ? "middle" : (cosA > 0 ? "start" : "end");
-        let displayScore = sub[k] != null ? Math.round(score) : '—';
-        labels.push(`<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" dominant-baseline="central" font-size="8.5" font-weight="600" fill="#94a3b8">${escapeHtml(label)} ${displayScore}</text>`);
-      }
-      const poly = `<polygon points="${dataPts.join(' ')}" fill="rgba(0, 240, 255, 0.22)" stroke="#00f0ff" stroke-width="1.8"/>`;
-      return `
-        <div class="radar-box">
-          <div style="font-size:9.5px;font-weight:600;color:var(--muted);margin-bottom:1px;letter-spacing:0.3px;">五维模型观测雷达</div>
-          <svg viewBox="0 0 ${width} ${height}" style="width:100%;max-width:168px;height:auto;display:block;">
-            ${ringsSvg}${spokes.join('')}${poly}${dots.join('')}${labels.join('')}
-          </svg>
-        </div>`;
+      return badges.length ? `<div class="coach-provider-stats">${badges.join("")}</div>` : "";
     }
 
     function renderSessionSummary(summary, events, sessionId) {
@@ -130,14 +47,7 @@
             </div>
           `;
           const returnBtn = document.getElementById("btn-return-live");
-          if (returnBtn) {
-            returnBtn.onclick = () => {
-              const sel = document.getElementById("history-session-select");
-              if (sel) sel.value = "";
-              selectedSessionId = "";
-              pollSwings(true);
-            };
-          }
+          if (returnBtn) returnBtn.onclick = () => jumpToSession("");
           return;
         }
         box.hidden = true;
@@ -161,7 +71,7 @@
         const svgH = 110;
         const padX = 35;
         const padY = 20;
-        const minS = 40;
+        const minS = 0;
         const maxS = 100;
         const rangeS = maxS - minS;
 
@@ -228,8 +138,8 @@
         ` : ""}
         <div class="summary-top-row">
           <div class="summary-title-group">
-            <h3>📊 训练会话全景宏观诊断 <span>(Session Coaching Summary)</span></h3>
-            <p>事件窗口指标统计与教练建议；二维代理指标仅供回放参考</p>
+            <h3>本场训练概览</h3>
+            <p>二维观测供回放核对，教练签分在整段核查中完成。</p>
           </div>
           <div class="summary-stats-pills">
             <span class="stat-pill highlight">可评分击球: ${valid}次</span>
@@ -239,6 +149,7 @@
           </div>
         </div>
 
+        ${providerStatus(events)}
         <div class="dist-bar-wrapper">
           <div class="dist-bar-labels">
             <span>正手: ${dist.forehand_count || 0}球 (${dist.forehand_ratio || 0}%)</span>
@@ -255,7 +166,7 @@
         <div class="summary-body-grid">
           <div class="trend-chart-box">
             <div class="chart-header">
-              <strong>📈 击球质量得分稳定性趋势 (Score Stability)</strong>
+              <strong>评分趋势</strong>
               <span>Std: ±${qm.score_std != null ? qm.score_std : '—'}分</span>
             </div>
             ${trendSvgHtml}
@@ -263,7 +174,7 @@
 
           <div class="macro-diagnosis-box">
             <div class="chart-header">
-              <strong>🎯 学员共性技术短板归纳 (Common Weaknesses)</strong>
+              <strong>本场复核重点</strong>
             </div>
             <div class="macro-deficiencies-list">
               ${defPills}
@@ -277,30 +188,33 @@
       `;
 
       const returnBtn = document.getElementById("btn-return-live");
-      if (returnBtn) {
-        returnBtn.onclick = () => {
-          const sel = document.getElementById("history-session-select");
-          if (sel) sel.value = "";
-          selectedSessionId = "";
-          pollSwings(true);
-        };
-      }
+      if (returnBtn) returnBtn.onclick = () => jumpToSession("");
     }
 
     let activeDisplayedSessionId = "";
     let cachedSessionsList = [];
+    let feedRequest = 0;
+    let feedVersion = null;
+    let sessionListRequest = 0;
+    let assigningPlayer = false;
 
     function handleSwingsData(data, force = false) {
-      if (!data) return;
+      if (!data || (selectedSessionId && data.session_id !== selectedSessionId)) return;
+      // A pushed update supersedes any older poll, including a round trip A → B → A.
+      feedRequest++;
+      feedVersion = data.feed_version || null;
       const events = data.events || [];
       const summary = data.summary || {};
-      latestRawEvents = events;
-      if (data.session_id) {
-        activeDisplayedSessionId = data.session_id;
+      const sid = data.session_id || "";
+      if (activeDisplayedSessionId !== sid) {
+        activeDisplayedSessionId = sid;
+        visibleSwingLimit = 20;
+        activeVideoPlayers.clear();
+        $("swings-feed-list")?.replaceChildren();
         syncSessionPlayerDropdown();
       }
-      const currentSid = typeof selectedSessionId !== "undefined" ? selectedSessionId : "";
-      const currentHash = JSON.stringify([data.session_id, events, summary, filterOnlyValidSwings, currentSid]);
+      latestRawEvents = events;
+      const currentHash = JSON.stringify([sid, feedVersion || [events, summary], filterOnlyValidSwings, selectedSessionId]);
       if (!force && currentHash === lastEventsJson) return;
       lastEventsJson = currentHash;
       renderSessionSummary(summary, events, data.session_id);
@@ -308,43 +222,50 @@
     }
 
     async function pollSwings(force = false) {
+      const request = ++feedRequest;
+      const requestedSession = selectedSessionId;
       try {
-        const requestedSession = selectedSessionId;
         const url = requestedSession
           ? `/api/session/events?session_id=${encodeURIComponent(requestedSession)}`
           : "/api/session/events";
-        const response = await api(url);
-        if (!response.ok) return;
+        const headers = feedVersion && !force ? {"If-None-Match": `"${feedVersion}"`} : {};
+        const response = await api(url, {headers});
+        if (response.status === 304 || !response.ok) return;
         const data = await response.json();
-        if (requestedSession !== selectedSessionId) return;
+        if (request !== feedRequest || requestedSession !== selectedSessionId) return;
         handleSwingsData(data, force);
-      } catch (err) {}
+      } catch (err) {
+        if (request === feedRequest && force) showToast("读取挥拍失败。" + err.message, true);
+      }
     }
 
     async function loadSessionList() {
       const select = document.getElementById("history-session-select");
       if (!select) return;
+      const request = ++sessionListRequest;
       try {
         const response = await api("/api/sessions");
         if (!response.ok) return;
         const sessions = await response.json();
+        if (request !== sessionListRequest) return;
         cachedSessionsList = Array.isArray(sessions) ? sessions : [];
-        const prevVal = selectedSessionId || select.value;
         select.innerHTML = '<option value="">⚡ 实时 / 最新会话</option>';
         cachedSessionsList.forEach(s => {
           const opt = document.createElement("option");
           opt.value = s.session_id;
-          const activeTag = s.is_active ? " [进行中]" : "";
-          const viewTag = s.view_mode === "dual_view" ? " [双视角]" : " [单视角]";
-          const playerTag = (s.player_name && s.player_id && s.player_id !== "default") ? ` [${s.player_name}]` : "";
-          const sourceTag = s.source_name ? ` · ${s.source_name}` : "";
-          opt.textContent = `${s.display_time}${activeTag}${viewTag}${playerTag} (${s.event_count}拍)${sourceTag}`;
+          const active = s.is_active && state.status === "running";
+          const view = s.view_mode === "dual_view" ? "双视角" : "单视角";
+          opt.textContent = `${sessionLabel(s)} · ${view}${active ? " · 进行中" : ""}`;
           opt.title = `${s.session_id}`;
           select.appendChild(opt);
         });
-        if (prevVal && Array.from(select.options).some(o => o.value === prevVal)) {
-          select.value = prevVal;
+        if (selectedSessionId && !cachedSessionsList.some(s => s.session_id === selectedSessionId)) {
+          const external = document.createElement("option");
+          external.value = selectedSessionId;
+          external.textContent = "历史记录 · " + selectedSessionId;
+          select.appendChild(external);
         }
+        select.value = selectedSessionId;
         syncSessionPlayerDropdown();
       } catch (err) {
         console.error("加载历史会话列表异常:", err);
@@ -361,12 +282,12 @@
     function syncSessionPlayerDropdown() {
       const playerSel = document.getElementById("session-player-select");
       if (!playerSel) return;
+      const matched = cachedSessionsList.find(s => s.session_id === activeDisplayedSessionId);
+      const hasOwner = matched && Array.from(playerSel.options).some(o => o.value === matched.player_id);
       if (activeDisplayedSessionId) {
-        const matched = cachedSessionsList.find(s => s.session_id === activeDisplayedSessionId);
-        if (matched && matched.player_id && Array.from(playerSel.options).some(o => o.value === matched.player_id)) {
-          playerSel.value = matched.player_id;
-        }
+        playerSel.value = hasOwner ? matched.player_id : "";
       }
+      playerSel.disabled = assigningPlayer || Boolean(activeDisplayedSessionId && !hasOwner);
       syncPlayerCompareLink();
     }
 
@@ -465,41 +386,47 @@
     }
 
     async function assignCurrentSessionPlayer(playerId) {
-      const targetSid = selectedSessionId || activeDisplayedSessionId;
-      syncPlayerCompareLink();
-      if (!targetSid || !playerId) return;
+      const session = cachedSessionsList.find(s => s.session_id === activeDisplayedSessionId);
+      if (!session?.player_id || !playerId || assigningPlayer) return;
+      assigningPlayer = true;
+      $("session-player-select").disabled = true;
       try {
-        const res = await api("/api/sessions/assign-player", {
+        await api("/api/sessions/assign-player", {
           method: "POST",
-          body: JSON.stringify({ session_id: targetSid, player_id: playerId }),
+          body: JSON.stringify({
+            session_id: session.session_id, player_id: playerId, expected_player_id: session.player_id
+          }),
         });
-        if (res.ok) {
-          await loadSessionList();
-          await loadPlayers();
-        }
       } catch (err) {
-        syncSessionPlayerDropdown();
         showToast("绑定学员失败。" + err.message, true);
+      } finally {
+        await Promise.all([loadSessionList(), loadPlayers()]);
+        assigningPlayer = false;
+        syncSessionPlayerDropdown();
       }
     }
 
-    function jumpToSession(sid) {
+    function selectSwingSession(sid) {
       const sel = document.getElementById("history-session-select");
       if (sel) sel.value = sid;
       selectedSessionId = sid;
-      visibleSwingLimit = 20;
-      pollSwings(true);
+      const url = new URL(window.location.href);
+      if (sid) url.searchParams.set("session_id", sid);
+      else url.searchParams.delete("session_id");
+      window.history.replaceState(window.history.state, "", url);
+      handleSwingsData({session_id:sid, events:[]}, true);
+    }
+
+    function jumpToSession(sid) {
+      selectSwingSession(sid);
+      return pollSwings(true);
     }
 
     function initSessionHistorySelector() {
       const select = document.getElementById("history-session-select");
       if (select && !select.dataset.bound) {
         select.dataset.bound = "true";
-        select.addEventListener("change", (e) => {
-          selectedSessionId = e.target.value;
-          visibleSwingLimit = 20;
-          pollSwings(true);
-        });
+        select.addEventListener("change", e => jumpToSession(e.target.value));
       }
       const playerSel = document.getElementById("session-player-select");
       if (playerSel && !playerSel.dataset.bound) {
@@ -647,16 +574,124 @@
       return `<p class="ground-reference" style="color:var(--muted);font-size:13px">${escapeHtml(text.join('；'))}</p>`;
     }
 
-    function renderEventMeasurements(event) {
+    const replayMetrics = {
+      hip_shoulder_separation: ["转体与准备", "肩和髋怎么配合？", "引拍到头时先停一下。再慢放，看腰带和双肩各从哪一刻开始往前转。"],
+      shoulder_turn: ["转体与准备", "准备时侧过身了吗？", "对比准备姿势和引拍末端，看前肩有没有转向来球。画面里的肩宽还受站位影响。"],
+      shoulder_turn_change: ["转体与准备", "肩膀怎么带着球拍往前走？", "盯住两边肩头，从引拍看到击球。分清是转过身来，还是一侧肩膀抬高了。"],
+      preparation_knee_flexion: ["转体与准备", "落脚后，膝盖怎么缓冲？", "停在最后一步落地时，看膝盖有没有顺势弯曲。再往后放，看什么时候开始伸腿。"],
+      takeback_depth: ["转体与准备", "引拍收到哪里？", "在镜子里找持拍手离身体最远的一刻，再看手从哪里开始往前走。"],
+      scapular_retraction: ["转体与准备", "两边肩头都看清了吗？", "正面看肩膀变窄时，对照镜子里的背影。先看清转身过程，别凭肩宽判断有没有夹背。"],
+      arm_extension: ["击球与挥拍", "击球时手臂伸到哪里？", "停在球最靠近拍框的那一帧，看持拍肘还弯着多少。再放两三帧，看手臂往哪儿伸。"],
+      contact_lateral_distance: ["击球与挥拍", "给挥拍留了多少空间？", "先找球和球拍最接近的一帧，看球离身体侧面有多远。下一拍用相似来球再比一次。"],
+      racket_head_speed: ["击球与挥拍", "球快到拍上时，挥拍节奏怎样？", "只看触球前后几帧，跟着拍框中心看它怎么穿过击球区。这里量的是画面移动速度，不能换算成球速。"],
+      racket_max_speed: ["击球与挥拍", "整拍哪一段挥得最快？", "从引拍看到收拍，找拍框移动最快的一段。若跟踪框突然跳开，先看原片，别把峰值当成击球速度。"],
+      brush_angle: ["击球与挥拍", "球拍从哪里挥向哪里？", "从拍框最低点放到球拍接近球的那一刻，看球拍往前走时怎样向上走。仅凭这条线看不出球的旋转。"],
+      drop_depth_ratio: ["击球与挥拍", "球拍从低点抬了多少？", "分别停在拍框最低点和可能触球的那一刻，对照两次拍框中心的高度。"],
+      kinematic_sequence: ["击球与挥拍", "转髋、转肩和挥拍怎么衔接？", "把腰带、肩头和拍框各看一遍。相邻几帧分不清先后时，先看动作是否连贯。"],
+      weight_transfer: ["支撑与回位", "挥拍时身体往哪边移？", "盯住胸口，从落脚看到挥拍，再看脚下支撑怎么变。只看横移距离，分不出哪只脚更用力。"],
+      balance_drift: ["支撑与回位", "收拍后怎么站回去？", "从收拍放到下一步落地，看身体是跟着脚步回位，还是脚停了、上身还在晃。"],
+      stance: ["支撑与回位", "击球前两脚怎么站？", "停在最后一步落地时，看看哪只脚靠前、两脚相隔多远，再看身体朝向。"],
+      leg_drive: ["支撑与回位", "伸腿和起身配得上吗？", "盯住膝盖和腰带，看腿伸直时腰带是否跟着抬高。抬得高低不能说明蹬地力量。"],
+    };
+
+    function confidenceText(m) {
+      if (m.source === "extended_biomechanics" || m.observability === "unvalidated_extended_proxy") return "原始参考 · 无置信度";
+      const value = m.confidence;
+      if (!Number.isFinite(value) || value < 0 || value > 1) return "置信度未提供";
+      return "置信度 " + (value === 0 ? "0 · 仅供回看" : String(value));
+    }
+
+    function evidenceCoverage(ev) {
+      const q = ev.quality_flags || {};
+      const parts = [];
+      for (const [key, name] of [["pose_frame_ratio","人体"],["racket_frame_ratio","球拍"],["ball_frame_ratio","网球"]]) {
+        const v = q[key];
+        if (Number.isFinite(v) && v >= 0 && v <= 1) parts.push(name+" "+Number((100*v).toFixed(1))+"%");
+      }
+      const n = q.ball_contact_window_frames, seen = q.ball_contact_window_detection_frames;
+      const windowCount = Number.isInteger(n) && n > 0 && Number.isInteger(seen) && seen >= 0 && seen <= n
+        ? `触球窗口检出球 ${seen}/${n} 帧` : "";
+      return [parts.length ? "整拍检出帧占比 · "+parts.join("　") : "", windowCount].filter(Boolean).join("　|　");
+    }
+
+    function dimensionEvidenceHtml(ev) {
+      const blocks = ev.scoring_blockers || [];
+      if (!blocks.length || signedRatings(ev)) return "";
+      if (isShadowEvent(ev)) return '<p class="evidence-note">空挥练习 · 仅保留动作记录，不评触球和五维成绩。</p>';
+      const names = {shoulder_turn_change:"肩线变化", takeback_depth:"引拍位置", weight_transfer:"躯干横移",
+        contact_lateral_distance:"击球横向距离", kinematic_sequence:"髋、肩和球拍的先后", balance_drift:"回位横移"};
+      const metrics = new Map((ev.analysis_metrics || []).filter(m=>m.source !== "extended_biomechanics").map(m=>[m.key,m]));
+      const prompts = {
+        preparation:"停在前挥开始前，看转身和引拍是否已经完成。",
+        positioning:"从最后一步落地看到击球，留意脚步调整后身体和球的间距。",
+        contact:metrics.get("contact_lateral_distance")?.sample_count === 1
+          ? "只有一个距离样本。逐帧核对球和拍框最近的位置，再用相似来球比较击球空间。"
+          : "在球拍接近球时暂停，看球在身体哪一侧，肘部还有多少空间。",
+        coordination:"分三遍看腰带、肩头和球拍，分不清先后时先不判断发力顺序。",
+        recovery:"从收拍看到下一步，检查双脚和球拍是否回到准备位置。",
+      };
+      const pending = ev.human_contact_review !== "confirmed" && blocks.some(b=>b.reasons?.includes("contact_not_confirmed"));
+      const coverage = evidenceCoverage(ev);
+      const rows = blocks.map(b=>{
+        const missing = new Set(b.missing_observations || []);
+        const keys = [...new Set([...(b.observation_keys || []), ...missing])];
+        const entries = keys.map(k=>{
+          const m = metrics.get(k);
+          const name = Object.hasOwn(names,k) ? names[k] : escapeHtml(m?.label || "相关观测");
+          if (!m || missing.has(k) || m.value == null) return `<span class="evidence-missing">${name} · 缺少有效观测</span>`;
+          const samples = Number.isInteger(m.sample_count) && m.sample_count >= 0 ? ` · ${m.sample_count} 个样本` : "";
+          const limit = m.display_eligible === false ? " · 未通过观测检查" : m.display_eligible !== true ? " · 未核验" : "";
+          return `<span>${name} · ${confidenceText(m)}${samples}${limit}</span>`;
+        });
+        return `<div class="dimension-evidence"><strong>${escapeHtml(b.label)}</strong><div>
+          ${entries.join("") || "未记录分项置信度"}
+          <p>${Object.hasOwn(prompts,b.dimension) ? prompts[b.dimension] : "对照原片核对动作。"}</p></div></div>`;
+      });
+      return `<details class="coach-evidence"><summary>教练五维评审 · 数据置信度与复核重点</summary>
+        ${coverage ? `<p class="frame-coverage">${coverage}</p>` : ""}
+        <p class="evidence-note">${pending ? "触球待教练确认。检出球不代表已经触球。" : ""}置信度（0–1）反映观测质量，不能当作准确概率或动作得分。部分指标按规则固定为 0。自动评分标准待标定，五维由教练评定。</p>
+        ${rows.join("")}</details>`;
+    }
+
+    function renderEventMeasurements(event, expanded = false) {
       const rows = event.analysis_metrics || [];
       const ground = renderGroundReference(event);
       if (!rows.length) return ground;
-      return ground + `<details class="event-measurements" style="margin:12px 0"><summary>全部分析指标 · 事件窗口统计 (${rows.length}项)</summary>
-        <p style="font-size:12px;color:var(--muted)">来自当前事件 JSON；视频底部为逐帧数值，统计窗口不同。代理指标不直接代表真实力学或技术评分。</p>
-        <div class="swing-telemetry-grid">${rows.map(m => `<div class="telemetry-cell">
-          <span class="t-label">${escapeHtml(m.label || m.key)}</span><span class="t-val">${measurementValue(m.value, m.unit)}</span>
-          <small style="color:var(--muted)" title="${escapeHtml((m.source_frames || []).join(', '))}">${escapeHtml(m.method_label || "观测参考")} · ${m.display_eligible === true ? "观测资格通过 · 准确性未验证" : m.display_eligible === false ? "资格不通过" : "观测未验证"} · ${m.coach_eligible ? "需复核" : "不用于纠错"}${m.sample_count != null ? ` · ${m.sample_count}个样本` : ""}</small>
-        </div>`).join("")}</div></details>`;
+      const groups = new Map();
+      for (const m of rows) {
+        const [group, question, cue] = Object.hasOwn(replayMetrics, m.key) ? replayMetrics[m.key] :
+          ["其他观测", "这段动作看清了吗？", "对照同一动作的原片和采样帧，先核对追踪点是否连续。"];
+        if (!groups.has(group)) groups.set(group, []);
+        const samples = Number.isInteger(m.sample_count) ? ` · ${m.sample_count} 个样本` : "";
+        const status = m.display_eligible === false ? "未通过观测检查" :
+          m.display_eligible !== true ? "观测未验证" : m.accuracy_validated === true ? "准确性已验证" : "可观测 · 准确性未验证";
+        groups.get(group).push(`<div class="telemetry-cell">
+          <strong>${question}</strong>
+          <div class="metric-reading"><span class="t-label">${escapeHtml(m.label || m.key)}</span> <span class="t-val">${measurementValue(m.value, m.unit)}</span></div>
+          <span>${cue}</span>
+          <small title="${escapeHtml((m.source_frames || []).join(', '))}">${confidenceText(m)}${samples}<br>${escapeHtml(m.method_label || "观测参考")} · ${status} · ${m.coach_eligible ? "需复核" : "不用于纠错"}</small>
+        </div>`);
+      }
+      return ground + `<details class="event-measurements"${expanded ? " open" : ""}><summary>全部分析指标 · 教练解读（${rows.length} 项）</summary>
+        <p>先选一个问题，慢放看一遍，再用下一拍做对照。卡片看整拍或某个阶段，视频下方看单帧。置信度反映观测质量，不是准确概率，不计分。</p>
+        ${Array.from(groups, ([name, cells]) => `<h4>${name}</h4><div class="metric-replay-grid">${cells.join("")}</div>`).join("")}</details>`;
+    }
+
+    function localReplayHtml(ev) {
+      if (isShadowEvent(ev)) return "";
+      const flags = ev.quality_flags || {};
+      const ids = (flags.ball_contact_window_frame_ids || []).filter(Number.isInteger);
+      const n = flags.ball_contact_window_frames, seen = flags.ball_contact_window_detection_frames;
+      const hints = [];
+      if (ev.human_contact_review !== "confirmed" && Number.isInteger(ev.contact_frame) && ev.contact_frame >= 0) {
+        const range = ids.length && ids.includes(ev.contact_frame) ? `F${Math.min(...ids)}–${Math.max(...ids)}` : `F${ev.contact_frame} 前后`;
+        hints.push(`慢放 ${range}，核对球与拍框是否在 F${ev.contact_frame} 附近靠近再分开。`);
+        if (Number.isInteger(n) && n > 0 && Number.isInteger(seen) && seen >= 0 && seen <= n)
+          hints.push(`窗口内 ${seen}/${n} 帧检出球，触球仍待确认。`);
+      }
+      if (flags.warnings?.includes("source_end_without_settle_confirmation"))
+        hints.push("录像结束前未确认回位完成，暂不判断回位快慢。");
+      return hints.length ? `<div class="coach-detail">${hints.join("")}</div>` : "";
     }
 
     function renderMeasurementSummary(rows) {
@@ -674,20 +709,81 @@
 
     let visibleSwingLimit = 20;
 
+    function astraReviewHtml(ev) {
+      // Only the published revision carries active coaching. Never revive a superseded draft.
+      const coach = ev.astra_coaching;
+      if (!coach?.dimensions || isShadowEvent(ev)) return "";
+      const labels = {preparation:"准备与引拍", positioning:"移动到位", contact:"击球位置",
+        coordination:"身体协调", recovery:"随挥回位"};
+      const keys = Object.keys(labels).filter(k => coach.dimensions[k]?.observation);
+      if (!keys.length) return "";
+      const focus = keys.includes(coach.focus) ? coach.focus : null;
+      const observation = key => {
+        const d = coach.dimensions[key];
+        const frames = (d.evidence || []).filter(Number.isInteger).map(n => "F"+n).join(" ");
+        return `<p><b>${labels[key]}</b> ${escapeHtml(d.observation)} <small>${frames}</small></p>`;
+      };
+      const sid = activeDisplayedSessionId || selectedSessionId || ev.session_id;
+      const link = sid && Number.isInteger(ev.astra_case) ?
+        `<a href="/astra?session_id=${encodeURIComponent(sid)}&amp;case=${ev.astra_case}">查看复核原片 ↗</a>` : "";
+      const rest = keys.filter(k => k !== focus);
+      return `<section class="astra-swing-review">
+        <header><strong>GPT-6.3 Astra · 赛后复核</strong>${link}</header>
+        ${focus ? observation(focus) : ""}
+        ${coach.drill ? `<p><b>下一组怎么练</b> ${escapeHtml(coach.drill)}</p>` : ""}
+        ${coach.check ? `<p><b>复测标准</b> ${escapeHtml(coach.check)}</p>` : ""}
+        ${coach.limitation ? `<p class="review-limit">判断限制 · ${escapeHtml(coach.limitation)}</p>` : ""}
+        ${rest.length ? `<details><summary>其余观察与证据帧（${rest.length} 项）</summary>${rest.map(observation).join("")}</details>` : ""}
+      </section>`;
+    }
+
     function remoteCoachHtml(ev) {
       const result = ev.llm_advice || ev.deepseek_advice;
       if (!result) return "";
       const label = result.source === "astra_sidecar" ? "GPT-6.3 Astra" : "DeepSeek";
-      const reasons = {missing_api_key:"未配置密钥", evidence_rejected:"建议未通过证据核查",
-        provider_error:"服务超时或响应异常",
-        stale_request:"排队超时", session_closed:"场次已结束", astra_backlog:"队列已满", deepseek_backlog:"队列已满"};
-      const message = result.status === "ready" ? result.message :
-        result.status === "pending" ? "正在分析…" :
-        (reasons[result.reason] || "旁路暂不可用") + "，保留本地结果";
+      const reasons = {missing_api_key:"未配置密钥，未发送", evidence_rejected:"建议未通过证据核查",
+        provider_error:"请求超时或响应异常", stale_request:"排队超时，未发送",
+        session_closed:"场次结束时仍在排队，未发送", astra_backlog:"队列已满，未发送", deepseek_backlog:"队列已满，未发送"};
+      const categories = {review:"回看建议", capture:"拍摄建议", technique:"动作建议", positive:"值得保持"};
+      const ready = result.status === "ready" && result.message;
+      const status = ready ? categories[result.category] || "模型反馈" :
+        result.status === "pending" ? "正在分析…" : result.status === "failed" ? "无可用反馈" : "未获得反馈";
+      const message = ready ? result.message : result.status === "pending" ? "" :
+        (reasons[result.reason] || "旁路暂不可用") + (ev.astra_coaching ? "。赛后复核见上方。" : "，保留本地结果");
       const latency = result.total_latency_ms ?? result.latency_ms;
       const frames = (result.evidence_frames || []).filter(Number.isInteger).map(n=>"F"+n).join(" ");
-      return `<div class="swing-coach-box remote-advice"><span class="coach-label">${label} · 旁路</span>
-        <span>${escapeHtml(message)}</span><small>${frames} ${latency>0 ? Number(latency)+" ms" : ""}</small></div>`;
+      const guide = ready && result.replay_guide;
+      const anchors = guide ? (guide.frames || []).filter(Number.isInteger).map(f => "F"+f).join("、") : "";
+      return `<div class="swing-coach-box remote-advice"><span class="coach-label">${label} · 旁路（实时）</span>
+        <b>${escapeHtml(status)}${guide ? " · "+escapeHtml(guide.title) : ""}</b>
+        <small>${frames ? "引用 "+frames : ""} ${latency>0 ? Number(latency)+" ms" : ""}</small>
+        ${message ? `<div class="coach-detail">${escapeHtml(message)}</div>` : ""}
+        ${guide ? `<div class="coach-detail replay-guide"><b>本地回看提示</b> ${anchors ? anchors+" · " : ""}${escapeHtml(guide.action)}<br><b>复测时看</b> ${escapeHtml(guide.check)}</div>` : ""}</div>`;
+    }
+
+    function signedRatings(ev) {
+      const score = ev.human_practice_score;
+      if (isShadowEvent(ev) || ev.event_revision_source !== "manual" || ev.human_contact_review !== "confirmed" ||
+          score?.status !== "coach_confirmed" || score.method !== "coach_manual") return null;
+      const keys = ["preparation", "positioning", "contact", "coordination", "recovery"];
+      const values = keys.map(k => score.ratings?.[k]);
+      if (!values.every(n => Number.isInteger(n) && n >= 1 && n <= 5) ||
+          score.score !== values.reduce((a,b)=>a+b,0) * 4) return null;
+      return values;
+    }
+
+    function reviewEvidenceHtml(ev) {
+      const values = signedRatings(ev);
+      if (!values) {
+        const contact = isShadowEvent(ev) ? "空挥 · 不计分" :
+          ev.human_contact_review === "confirmed" ? "已确认触球" :
+          ev.human_contact_review === "uncertain" ? "触球看不清" : "触球待核对";
+        return `<div class="radar-box review-evidence"><b>${contact}</b>
+          <small>${isShadowEvent(ev)?"保留动作记录":"尚无正式五维评分"}</small></div>`;
+      }
+      return `<div class="radar-box review-evidence"><b>教练签分 · 5 分制</b>
+        ${["准备与引拍","移动到位","击球位置","身体协调","随挥回位"].map((label,i)=>
+          `<div><span>${label}</span><meter min="0" max="5" value="${values[i]}"></meter>${values[i]}</div>`).join("")}</div>`;
     }
 
     function buildSwingCardHtml(ev) {
@@ -696,28 +792,12 @@
         const cardClass = isShadow ? "swing-item-card is-shadow-card" : "swing-item-card";
         const strokeType = ev.stroke_type || "Swing";
         const strokeText = strokeType === "Forehand" ? "正手 (Forehand)" : (strokeType === "Backhand" ? "反手 (Backhand)" : strokeType);
-        const score = ev.swing_score ?? "—";
-        const grade = ev.swing_grade || "REVIEW_REQUIRED";
-        const badgeClass = isShadow ? "badge-shadow" : (score === "—" ? "badge-provisional" : `badge-${grade.toLowerCase()}`);
-        const badgeText = isShadow ? "空挥试拍 · 无来球" : (score === "—" ? "诊断参考 · 待教练评分" : `${grade} · ${score}分`);
+        const score = signedRatings(ev) ? ev.human_practice_score.score : "—";
+        const badgeClass = isShadow ? "badge-shadow" : (score === "—" ? "badge-provisional" : "badge-signed");
+        const badgeText = isShadow ? "空挥试拍 · 无来球" : (score === "—" ? "诊断参考 · 待教练评分" : `教练签署 · ${score}分`);
 
         const ext = ev.extended_biomechanics || {};
-        const reasonNames = {
-          automatic_rubric_not_independently_validated: "自动评分标准待教练独立标定",
-          contact_not_confirmed: "触球为视觉候选推断（待人工确认）",
-          missing_observations: "缺少相关专项观测",
-          shadow_swing: "空挥试拍"
-        };
-        const blockersHtml = (ev.scoring_blockers || []).length ? `
-          <details style="margin:10px 0; background:rgba(255,255,255,0.02); border:1px solid rgba(255,255,255,0.07); border-radius:6px; padding:6px 10px;">
-            <summary style="cursor:pointer; color:var(--muted); font-size:12px;">教练五维评审 · 待评定说明 (人工专项)</summary>
-            <div style="font-size:12px; margin-top:8px; line-height:1.6;">
-              ${ev.scoring_blockers.map(b => `<p style="margin:4px 0;"><strong>${escapeHtml(b.label)}</strong>：${(b.reasons || []).map(r => escapeHtml(reasonNames[r] || r)).join('；')}${b.missing_observations?.length ? `（待测：${escapeHtml(b.missing_observations.join(', '))}）` : ''}</p>`).join('')}
-              <div style="color:var(--muted); font-size:11px; margin-top:6px; border-top:1px dashed rgba(255,255,255,0.08); padding-top:6px;">
-                💡 五维综合评分（准备、到位、击球、协调、随挥）属于教练人工专项评审；单目视觉已在右侧【五维模型观测雷达】中完整透出转肩、引拍、延展、挥速、蹬地等像面代理参考，不能代替人工教练评分。
-              </div>
-            </div>
-          </details>` : "";
+        const blockersHtml = dimensionEvidenceHtml(ev);
         const speed = ext.racket_head_speed || {};
         const speedContact = speed.contact_px_s != null
           ? `${speed.contact_px_s.toFixed(0)} <small>px/s · 候选触球帧<br>事件峰值 ${speed.max_px_s?.toFixed(0) ?? "—"} px/s（未标定）</small>`
@@ -750,7 +830,7 @@
         if (hipRise != null) {
           legText = `${hipRise} <small>px · 像面髋中心</small>`;
         } else if (leg?.measurement_evidence?.reasons?.includes("below_motion_resolution_guard")) {
-          legText = `平立击球 <small>· 无显著下蹲蓄力 (上移极微)</small>`;
+          legText = `上移幅度低于分辨范围 <small>· 暂不判断蹬地</small>`;
         } else {
           legText = escapeHtml(observationReason(leg));
         }
@@ -758,8 +838,9 @@
         const advices = ev.coach_advices || [];
         const coachHtml = advices.length > 0 ? `
           <div class="swing-coach-box">
-            <span class="coach-label">本地教练建议</span>
-            ${advices.map(a => `<span class="coach-pill">🎯 ${escapeHtml(a.message || a.code)}</span>`).join("")}
+            <span class="coach-label">本地规则 · 教练提示</span>
+            ${advices.map(a => `<span class="coach-pill">🎯 ${escapeHtml((a.code === "insufficient_technique_evidence" && ev.local_review_priority) || a.message || a.code)}</span>`).join("")}
+            ${localReplayHtml(ev)}
           </div>
         ` : (isShadow ? `
           <div class="swing-coach-box" style="background: rgba(255,255,255,0.02); border-color: rgba(255,255,255,0.06);">
@@ -808,9 +889,10 @@
                   <span class="t-val">${legText}</span>
                 </div>
               </div>
-              ${generateRadarSvg(ev)}
+              ${reviewEvidenceHtml(ev)}
             </div>
 
+            ${astraReviewHtml(ev)}
             ${renderEventMeasurements(ev)}
             ${coachHtml}
             <div class="remote-slot">${remoteCoachHtml(ev)}</div>
@@ -957,10 +1039,6 @@
         listEl.appendChild(moreWrap);
       }
 
-    }
-
-    function handleLogsData() {
-      // Compatibility anchor for test slicing if needed
     }
 
     if (typeof window !== "undefined") {

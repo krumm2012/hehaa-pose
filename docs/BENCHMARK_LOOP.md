@@ -21,8 +21,7 @@
 
 ## 解释器
 
-`./venv_yolo26/bin/python` 目前指向已移除的 Xcode 路径。`scripts/bench.sh` 依次尝试 `$TENNIS_PYTHON`、可运行的 `venv_yolo26`、
-`~/.venvs/tennis_yolo26/bin/python`（用 Command Line Tools 的 Python 3.9.6 建 `--without-pip` 环境，并用 `.pth` 复用原环境依赖，见 `LOCAL_STARTUP_GUIDE.md`）。
+`scripts/bench.sh` 的所有子命令使用同一个解释器。优先读取 `$TENNIS_PYTHON`，否则选择可运行的 `./venv_yolo26/bin/python`，再回退到 `~/.venvs/tennis_yolo26/bin/python`。环境修复方法见 [本机启动指南](LOCAL_STARTUP_GUIDE.md)。
 
 ## 日常用法
 
@@ -32,6 +31,8 @@ scripts/bench.sh compare <run-id>          # 只重新对比
 scripts/bench.sh check                     # 参考集哈希完整性 + 基准单测，不跑模型
 ./scripts/run_fast_tests.sh --bench        # 快测 + 完整基准
 ```
+
+`scripts/bench.sh manifest --count 1 --output /tmp/tennis-manifest.json` 从样本池选一段居中录像并保留固定录像，便于检查生成流程。用 `--count 0` 只生成固定录像。
 
 改参数的三种方式（都会写入 `effective_config.json`，任何一次运行可由它复现）：
 

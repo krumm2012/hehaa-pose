@@ -167,13 +167,20 @@
     }
     .history-row {
       display: grid;
-      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-columns: auto minmax(0, 1fr) fit-content(64%);
       align-items: center;
       gap: 12px;
       padding: 10px 0;
       border-bottom: 1px solid var(--line);
     }
     .history-row:last-child { border-bottom: 0; }
+    .history-row .history-actions { justify-content: flex-end; }
+    .history-removal { display:grid; gap:12px; padding:14px; border:1px solid #744340; border-radius:10px; background:#271d23; font-size:13px; line-height:1.6; }
+    .history-removal[hidden] { display:none; }
+    .history-removal p { margin:0; overflow-wrap:anywhere; }
+    .history-removal input[type="checkbox"] { accent-color:var(--red); }
+    .history-removal label { cursor:pointer; }
+    .history-removal input[type="text"] { width:100%; margin-top:6px; }
     .history-row[aria-current="true"] { background: rgba(103, 168, 255, .06); }
     .history-description { min-width: 0; overflow-wrap: anywhere; }
     .history-detail-text { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
@@ -410,6 +417,15 @@
       <div class="history-confirm-body">
         <p id="history-confirm-summary" class="history-confirm-summary"></p>
         <p id="history-confirm-notice" class="history-detail-text" hidden></p>
+        <div id="history-removal" class="history-removal" hidden>
+          <p id="history-removal-size" role="status"></p>
+          <label id="history-source-option" hidden><input type="checkbox" id="history-remove-source">
+            同时删除上传原片 <span id="history-source-size"></span></label>
+          <p id="history-source-notice"></p>
+          <label for="history-removal-text">输入「彻底删除」确认，操作无法撤销
+            <input type="text" class="compare-select" id="history-removal-text" autocomplete="off" disabled>
+          </label>
+        </div>
         <label id="history-confirm-target-field" class="history-form-field" for="history-confirm-target" hidden>
           目标学员
           <select id="history-confirm-target" class="compare-select" required disabled></select>

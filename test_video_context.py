@@ -96,6 +96,22 @@ class VideoContextTests(unittest.TestCase):
         self.assertTrue(ctx["ambiguous"])
         self.assertIsNone(ctx["suggested"])
 
+    def test_history_frame_bound_to_current_upload_camera_and_visible_original(self):
+        self.upload.write_bytes(self.upload.read_bytes()+b"new container")
+        profile = self.controller.video_context(self.payload)["profiles"][0]
+        req = dict(self.payload, history_key=profile["key"], reference_key=profile["reference_key"])
+        frame = self.controller.video_reference(req)
+        self.assertEqual(cv2.imdecode(np.frombuffer(frame, dtype=np.uint8), 1).shape, (450, 800, 3))
+        _, size = self.controller.preview_with_size(req)
+        self.assertEqual(size, (800, 450))
+        for change in (dict(history_key="wrong"), dict(mapped_stream_id="another"),
+                       dict(reference_key="bad"), dict(video_id=self.original.name)):
+            with self.assertRaises(ValueError):
+                self.controller.video_reference(dict(req, **change))
+        self.original.write_bytes(b"changed reference")
+        with self.assertRaises(ValueError):
+            self.controller.video_reference(req)
+
     def test_unique_owner_and_failed_run_counts(self):
         a,b = [self.store.create_or_update_player({"display_name":n})["player_id"] for n in ("one","two")]
         self.store.assign_session_player({"player_id":a,"session_id":"first"})

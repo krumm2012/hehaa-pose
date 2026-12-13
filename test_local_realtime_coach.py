@@ -12,6 +12,23 @@ from local_realtime_coach import LocalRealtimeCoach
 
 
 class LocalRealtimeCoachTests(unittest.TestCase):
+    def test_review_priorities_never_imply_technique_or_contact_confirmation(self):
+        from local_realtime_coach import review_priority
+        event = dict(contact_status="candidate", confidence=.91,
+                     quality_flags=dict(ball_contact_window_frames=8, ball_contact_window_detection_frames=0))
+        self.assertIn("遮住", review_priority(event))
+        event["quality_flags"]["ball_contact_window_detection_frames"] = 7
+        advice = LocalRealtimeCoach().advise(event)
+        self.assertEqual(advice["category"], "review")
+        self.assertIn("拍框", advice["message"])
+        self.assertEqual(advice["confidence"], 0)
+        event["human_contact_review"] = "confirmed"
+        event["biomechanics"] = {"metrics": {"kinematic_sequence": {"value": None}}}
+        self.assertIn("转髋", review_priority(event))
+        event["quality_flags"]["warnings"] = ["source_end_without_settle_confirmation"]
+        self.assertIn("回位", review_priority(event))
+
+
     @patch("coach_rule_contract.VALIDATED_TECHNIQUE_RULES", SYNTHETIC_RULES)
     def test_returns_up_to_three_ranked_biomechanical_corrections_with_confidence_with_synthetic_rule_approval(self):
         coach = LocalRealtimeCoach(

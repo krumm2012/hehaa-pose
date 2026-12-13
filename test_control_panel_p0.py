@@ -1,6 +1,7 @@
 """Regression scenarios use private temporary clips, profiles and a fresh database."""
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 import urllib.error
@@ -152,6 +153,38 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(self.panel.get_player_global_profile('p')['total_swings'],1)
         mf.write_text(json.dumps(dict(doc,status='completed')))
         self.assertEqual(self.panel.get_player_global_profile('p')['total_swings'],11)
+
+    def test_failed_event_upsert_excludes_stale_counts_and_retries(self):
+        manifest = self.session('sample', self.a)
+        events_path = manifest.with_name('test_swing_events.json')
+        events_path.write_text(json.dumps({'events': []}))
+        with patch.object(self.store.db, 'upsert_session', side_effect=sqlite3.OperationalError('busy')):
+            with self.assertLogs('control_panel.session_store', level='WARNING'):
+                self.assertEqual(self.panel.list_sessions()[0]['index_status'], 'deferred')
+                self.assertEqual(self.panel.get_player_global_profile('p')['total_recordings'], 0)
+                self.assertEqual(self.panel.compare_player_sessions('p')['session_count'], 0)
+                self.assertEqual(self.panel.player_growth('p')['sessions'], [])
+        self.assertEqual(self.panel.list_sessions()[0]['index_status'], 'ready')
+        profile = self.panel.get_player_global_profile('p')
+        self.assertEqual(profile['total_recordings'], 1)
+        self.assertEqual(profile['total_swings'], 0)
+        self.assertEqual(self.panel.player_growth('p')['sessions'][0]['session_id'], 'sample')
+
+    def test_source_cache_reuses_unchanged_media_and_retries_backfill(self):
+        self.session('sample', {'video_id': 'missing.avi'})
+        with patch.object(self.store, '_extract_manifest_source_meta', wraps=self.store._extract_manifest_source_meta) as read:
+            self.assertIsNone(self.store.list_sessions()[0]['source_sha256'])
+            read.assert_not_called()
+            (self.uploads / 'missing.avi').write_bytes((self.uploads / self.a['video_id']).read_bytes())
+            with patch.object(self.store.db, 'update_session_source_meta', side_effect=sqlite3.OperationalError('busy')):
+                with self.assertLogs('control_panel.session_store', level='WARNING'):
+                    self.assertEqual(self.store.list_sessions()[0]['index_status'], 'deferred')
+            row = self.store.list_sessions()[0]
+            self.assertEqual(row['index_status'], 'ready')
+            self.assertTrue(row['source_sha256'])
+            self.assertEqual(self.store.db.get_session_source_status()['sample']['source_sha256'], row['source_sha256'])
+            self.assertEqual(self.store.list_sessions()[0], row)
+            self.assertEqual(read.call_count, 2)
 
     def test_cross_owner_and_unverified_names_are_never_merged_or_cleaned(self):
         self.session('first',self.a)

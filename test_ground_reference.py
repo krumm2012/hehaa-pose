@@ -285,6 +285,13 @@ const setTimeout=callback=>callback();
                 self.assertEqual(status,200)
                 doc=calibration();doc['binding']=preview['binding']
                 request={**payload,'context_id':preview['context_id'],'calibration':doc}
+                doc['check_points']=[{'view':'front','image':[60,120],'world_m':[.7,1]}]
+                status,checked=post('/api/ground/check',request)
+                self.assertEqual(status,200)
+                self.assertAlmostEqual(checked['check_points'][0]['error_m'],.2)
+                self.assertFalse(checked['accuracy_validated'])
+                self.assertIsNone(controller.ground_info(payload)['calibration'])
+                self.assertEqual(post('/api/ground/check',{**request,'context_id':'unknown'})[0],400)
                 self.assertEqual(post('/api/ground/save',request)[0],200)
                 before=controller.ground_info(payload)['calibration']
                 doc['binding']['source_id']='b'*64

@@ -17,7 +17,9 @@ function page() {
     document: { getElementById: element, addEventListener(){} },
     fetch: () => new Promise(() => {}),
   });
+  vm.runInContext(readFileSync(join(root, 'static/js/session_label.js'), 'utf8'), ctx);
   vm.runInContext(readFileSync(join(root, 'static/js/student_picker.js'), 'utf8'), ctx);
+  vm.runInContext(readFileSync(join(root,'static/js/coach_workspace.js'),'utf8'),ctx);
   vm.runInContext(code, ctx);
   const row = {
     case: { case: 2, original: [12, 17, 24], candidates: [17] }, event_id: 2,
@@ -347,4 +349,105 @@ test("analysis links use the published event ID even when queue positions differ
   ctx.query = new URLSearchParams("event_id=32");
   assert.equal(vm.runInContext("requestedCase(query)",ctx),undefined);
   assert.match(element("notice").textContent,/找不到指定动作/);
+});
+
+test('Review tasks use the same filters as the queue and hide during whole-session review', () => {
+  const {ctx,element}=page();
+  vm.runInContext(`current.items.push({...row,case:{case:3},priority:"reviewed"},
+    {...row,case:{case:4},priority:"reviewed",reassessment:{},advice_active:false});
+    current.pending=[3];renderTasks("pending")`,ctx);
+  const bar=element('review-tasks');
+  assert.match(bar.innerHTML,/必须复核 · 1/);
+  assert.match(bar.innerHTML,/重评存疑 · 1/);
+  assert.match(bar.innerHTML,/aria-pressed="true">待重评 · 1/);
+  assert.equal(vm.runInContext('current.items.find(r=>matchesQueue(r,"pending")).case.case',ctx),3);
+  vm.runInContext('current.manual=true;renderTasks("all")',ctx);
+  assert.equal(bar.hidden,true);
+});
+
+test('A candidate contact, manual decision, confirmed contact and signed score are distinct', () => {
+  const {ctx,element}=page();
+  vm.runInContext(`row.human={action:"confirm"};current.events=[{contact_frame:17},{human_contact_review:"confirmed"}];overview()`,ctx);
+  assert.match(element('summary').innerHTML,/确认触球 1 拍/);
+  assert.match(element('summary').innerHTML,/人工签署评分 0 拍/);
+  vm.runInContext('current.events[1].human_practice_score={status:"coach_confirmed"};overview()',ctx);
+  assert.match(element('summary').innerHTML,/人工签署评分 1 拍/);
+});
+
+test("未提交的复核按学员、拍次和版本恢复，不替教练确认喂球条件", () => {
+  const {ctx,element}=page(), cache=new Map();
+  Object.assign(ctx,{window:{sessionStorage:{getItem:k=>cache.get(k),setItem:(k,v)=>cache.set(k,v),removeItem:k=>cache.delete(k)}}});
+  ctx.document.createElement=()=>({append(...children){this.children=children;}});
+  element("student").value="player";element("session").value="abc";
+  function draft(version){
+    const controls={};
+    for(const [id,type,value] of [["note","textarea",""],["valid","checkbox",true],["same","checkbox",false],
+                                    ["target","select-one",""],["follow-up","select-one","pending"]]){
+      controls[id]={id,type,value,checked:value,addEventListener(n,handler){this[n]=handler;}};
+    }
+    const container={querySelectorAll:()=>Object.values(controls),append(n){this.note=n;},prepend(n){this.old=n;},closest(){return null;}};
+    ctx.keepDraft(container,"feedback",version);
+    return {container,...controls};
+  }
+  const original=draft("r1");
+  original.note.value="左侧有遮挡";
+  original.valid.checked=false;original.same.checked=true;
+  original.target.value="prior";original["follow-up"].value="complete";original.note.input();
+  assert.equal(cache.size,1);
+  vm.runInContext("selected=3",ctx);
+  assert.equal(draft("r1").note.value,"");
+  vm.runInContext("selected=2",ctx);
+  const restored=draft("r1");
+  assert.equal(restored.note.value,"左侧有遮挡");
+  assert.equal(restored.valid.checked,false);
+  assert.equal(restored.same.checked,false);
+  assert.equal(restored.target.value,"");
+  assert.equal(restored["follow-up"].value,"pending");
+  const changed=draft("r2");
+  assert.equal(changed.note.value,"");
+  assert.match(changed.container.old.children[1].textContent,/左侧有遮挡/);
+  element("student").value="another";
+  assert.equal(draft("r1").note.value,"");
+  restored.container.clearDraft();
+  assert.equal(cache.size,0);
+});
+
+test("待办与复测只渲染转义文字，历史练习只带入同动作的文字",()=>{
+  const {ctx}=page();
+  vm.runInContext(readFileSync(join(__dirname,'..','static/js/growth.js'),'utf8'),ctx);
+  const markup=ctx.taskLine({kind:"practice",source:"manual",player_id:"owner",session_id:"raw&case=7",
+      positions:[3],stroke:"Forehand",focus:"contact",drill:"<img src=x>",ready:1,timestamp:1},
+      {player_id:"owner",player_name:"<b>student</b>"});
+  assert.doesNotMatch(markup,/<img|<b>student/);
+  assert.match(markup,/raw%26case%3D7&amp;case=3/);
+  assert.match(markup,/记录复测/);
+  const pending=ctx.taskLine({kind:"signed_missing",session_id:"s",positions:[],timestamp:1,
+    contacts:4,grades:2,player_id:"owner"},{player_name:"学员"});
+  assert.match(pending,/待核触球 4 拍 · 待补评分 2 拍/);
+  assert.match(pending,/&amp;view=editor/);
+  assert.match(pending,/核对触球 →/);
+  const targets=ctx.targetFields([{reason:"标定不同<script>",session_id:"b"}],"manual");
+  assert.match(targets,/标定不同&lt;script&gt;/);
+  assert.doesNotMatch(targets,/type="submit"/);
+  vm.runInContext('current={source:"manual",practice:{plans:[],signed:[{event_id:1,stroke:"Forehand",ratings:{contact:4}}],previous_drills:{8:{stroke:"Forehand",focus:"contact",drill:"原练习"}}}}',ctx);
+  assert.match(ctx.signedView({event_id:1,source_event_id:8,stroke_type:"Forehand"}),/沿用原练习文字/);
+  assert.doesNotMatch(ctx.signedView({event_id:1,source_event_id:7,stroke_type:"Forehand"}),/沿用原练习文字/);
+});
+
+test("缺少实测时间时，按动作核对表显示缺口，不填零误差",()=>{
+  const {ctx}=page();
+  vm.runInContext(readFileSync(join(__dirname,'..','static/js/growth.js'),'utf8'),ctx);
+  const row={stroke:"Forehand", reference:2,predicted:3,missed:1,extra:2,different:0,confirmed:1,
+             uncertain:1,timed:0,mean_error_ms:null};
+  const text=ctx.coverageMarkup({pending:1,skipped:0,groups:[{method:"assisted",recordings:1,excluded:1,rows:[row]}]});
+  assert.match(text,/模型辅助复核/);
+  assert.match(text,/1 \/ 2/);
+  assert.match(text,/独立准确率尚未验证/);
+  assert.doesNotMatch(text,/0 ms|undefined/);
+  const legacy=ctx.coverageMarkup({pending:0,skipped:1,skip_reasons:{unverified:1},
+    groups:[{legacy:true,unidentified:1,method:"assisted",recordings:1,excluded:1,rows:[{...row,unreviewed:1}]}]});
+  assert.match(legacy,/旧版存档/);
+  assert.match(legacy,/待核对 1 拍/);
+  assert.match(legacy,/1 份缺少原片摘要/);
+  assert.match(legacy,/核验未通过 1/);
 });

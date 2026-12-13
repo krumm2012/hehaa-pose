@@ -452,6 +452,8 @@ def matching_drill(replay, item):
 
 def train(directory, payload, session, target=None):
     import statistics
+    if not session.get('player_id') or session['player_id'] == 'default':
+        raise ValueError('请先绑定学员，再建立复测任务')
     paths, expected, state, item = _edit_context(directory, payload)
     coach = current_coach(item)
     if not item['advice_active'] or coach['focus'] == 'none':
@@ -488,16 +490,26 @@ def train(directory, payload, session, target=None):
                 or state['video_sha256'] == other['video_sha256']
                 or other_paths['state'].exists() or other_paths['annotations'].exists()):
             raise ValueError('需要新的同机位录像、相同标定版本和有效的 Astra 复核')
+        if 'target_revision' in payload and payload['target_revision'] != event_version(other):
+            raise ValueError('复测录像已更新，请刷新后核对')
+        if any(r['session_id'] == target['session_id'] and r['revision_id'] == event_version(other)
+               for r in training['results']):
+            raise ValueError('这段录像的当前版本已复测，请选择后续录像')
         after = _ratings(other, stroke, focus)
         if not after:
             raise ValueError('没有相同动作、相同维度的可比拍次')
-        if _ratings(baseline, stroke, focus) != training['baseline']:
+        if (training.get('baseline_revision') != event_version(state)
+                or _ratings(baseline, stroke, focus) != training['baseline']):
             raise ValueError('基线已变化，请重新建立任务')
         follow_up = payload.get('follow_up', 'pending')
         if follow_up not in ('pending', 'continue', 'adjust', 'complete'):
             raise ValueError('未知的下一步训练安排')
         result = {'session_id': target['session_id'], 'revision_id': event_version(other), 'follow_up': follow_up,
                   'practice_note': _text(payload, 'practice_note'), 'after': after, 'at': time.time()}
+        result['target_position'] = next(i['case']['case'] for i in other['items']
+                                         if i['event_id'] == after[0]['event_id'])
+        if follow_up == 'adjust':
+            result['adjustment'] = _text(payload, 'adjustment')
         for label, points in [('before', training['baseline']), ('after', after)]:
             result[label + '_median'] = statistics.median(p['rating'] for p in points)
         result['delta'] = result['after_median'] - result['before_median']

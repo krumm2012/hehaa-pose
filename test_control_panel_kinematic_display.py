@@ -14,19 +14,6 @@ class ControlPanelKinematicDisplayTests(unittest.TestCase):
     def render_event(self, event):
         static_feed = Path(__file__).parent / 'static' / 'js' / 'swing_feed.js'
         page = static_feed.read_text(encoding='utf-8') if static_feed.exists() else Path(__file__).with_name('local_control_panel.html').read_text()
-        start = page.find('    function kinematicDisplay(')
-        if start < 0:
-            start = page.find('function kinematicDisplay(')
-        if start < 0:
-            start = page.index('function renderSwingsFeed(')
-        if '    function handleLogsData(' in page:
-            end = page.index('    function handleLogsData(', start)
-            code = page[start:end]
-        elif 'function handleLogsData(' in page:
-            end = page.index('function handleLogsData(', start)
-            code = page[start:end]
-        else:
-            code = page[start:]
         harness = '''
 const elements = {};
 const makeEl = (id = '') => ({
@@ -71,13 +58,10 @@ const document = {
       }
     : makeEl(),
 };
-const filterOnlyValidSwings = false;
-const activeVideoPlayers = new Set();
-const isShadowEvent = () => false;
-const generateRadarSvg = () => '';
+filterOnlyValidSwings = false;
 const escapeHtml = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 '''
-        result = subprocess.run(['node', '-e', harness + code + '\nrenderSwingsFeed(' + json.dumps([event]) + ");process.stdout.write(elements['swings-feed-list'].innerHTML);"],
+        result = subprocess.run(['node', '-e', page + harness + '\nrenderSwingsFeed(' + json.dumps([event]) + ");process.stdout.write(elements['swings-feed-list'].innerHTML);"],
                                 capture_output=True, text=True, check=True)
         return result.stdout
 

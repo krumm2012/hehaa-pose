@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="header-actions">
+        <a class="button" href="/astra?view=coach" target="_blank" rel="noopener">教练待办 ↗</a>
         <button type="button" data-mirror-open class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;">
           🪞 镜面与人像遮挡标定
         </button>
@@ -68,9 +69,24 @@
               摄像头凭据仅用于本机 RTSP 连接，不会写入页面状态。
             </div>
             <img id="preview-image" alt="ROI preview" hidden>
+            <img id="history-image" alt="历史原片首帧" hidden>
             <canvas id="roi-canvas" style="position: absolute; pointer-events: none; z-index: 20; touch-action: none;" hidden></canvas>
             <div id="preview-loading" class="preview-loading">正在连接码流并提取画面…</div>
           </div>
+          <div id="reference-tools" class="reference-tools" hidden>
+            <button type="button" class="button" id="compare-reference" aria-pressed="false">叠加历史画面</button>
+            <label id="reference-alpha" hidden>历史画面占比
+              <input id="reference-opacity" type="range" min="0" max="100" step="5" value="45">
+              <output for="reference-opacity" id="reference-value">45%</output>
+            </label>
+            <small id="reference-description" role="status"></small>
+          </div>
+          <section class="calibration-status" aria-label="分析前的标定核对">
+            <div><h3>真人检测区域</h3><strong id="court-summary"></strong><small id="court-origin"></small></div>
+            <div><h3>镜面与遮挡</h3><strong id="mirror-summary"></strong><small id="mirror-origin"></small></div>
+            <div><h3>地面投影 <button type="button" id="inspect-ground">核对实测点 ↗</button></h3>
+              <strong id="ground-summary"></strong><small id="ground-origin"></small></div>
+          </section>
           <div class="preview-footer">
             <div id="stream-meta" class="stream-meta">
               <strong>尚未加载球场</strong>
@@ -296,12 +312,12 @@
           </div>
 
           <div class="section">
-            <div class="section-title"><h3>ROI 参数</h3><span>本次运行</span></div>
+            <div class="section-title"><h3>球场区域与地面标定</h3><span>本次运行</span></div>
             <div class="switches" style="margin-top: 0; margin-bottom: 10px; grid-template-columns: 1fr;">
-              <label class="switch"><input id="roi_enabled" type="checkbox">启用 ROI 推理</label>
+              <label class="switch"><input id="roi_enabled" type="checkbox">仅分析选定的球场区域（ROI）</label>
             </div>
             <button type="button" class="button" id="open-ground-calibration" style="width: 100%;">地面四点标定 / 双视角参考</button>
-            <p class="help" style="font-size:12px;color:var(--muted);margin:6px 0 0;">独立保存地面标定；脚踝投影仅供核对。</p>
+            <p class="help" style="font-size:12px;color:var(--muted);margin:6px 0 0;">ROI 限定分析范围。地面四点单独保存，用于核对脚踝投影。</p>
             <details id="roi-advanced-details" style="margin-top: 10px; padding: 8px 10px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px;">
               <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">📐 ROI 坐标微调与叠加样式</summary>
               <div class="fields" style="margin-top: 10px;">
@@ -356,12 +372,12 @@
           </div>
 
           <div class="section">
-            <div class="section-title"><h3>算法 2.0 虚拟双机位</h3><span>镜面与人像隐私标定</span></div>
+            <div class="section-title"><h3>镜面与遮挡标定</h3><span>单机双视角</span></div>
             <div class="switches" style="margin-top: 0; margin-bottom: 10px; grid-template-columns: 1fr;">
-              <label class="switch"><input id="algo2_dual_view" type="checkbox">启用算法 2.0 虚拟双机位 (Side-by-Side)</label>
+              <label class="switch"><input id="algo2_dual_view" type="checkbox">同时分析真人与镜中动作</label>
             </div>
             <button type="button" data-mirror-open class="button" style="text-decoration:none;display:flex;align-items:center;justify-content:center;gap:8px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;padding:10px;">
-              🪞 打开镜面与人像遮挡标定工具 ↗
+              设置镜面区域与人像遮挡 ↗
             </button>
             <details id="dual-view-geometry-details" style="margin-top: 10px; padding: 8px 10px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px;">
               <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">ℹ️ 查看空间光路与虚像深度说明</summary>
@@ -504,33 +520,37 @@
         <button type="button" class="button" style="padding: 4px 10px;" onclick="closeClipModal()">✕ 关闭</button>
       </div>
       <div class="clip-modal-body">
-        <video id="modal-clip-video" class="modal-video-el" controls loop playsinline></video>
-        <div id="modal-event-metrics"></div>
-        <div class="player-controls-bar" style="width: 100%; justify-content: space-between;">
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <span>慢放倍速：</span>
-            <button class="btn-speed btn-modal-speed" data-speed="1.0" type="button" onclick="setModalSpeed(1.0)">1.0x (1)</button>
-            <button class="btn-speed btn-modal-speed active" data-speed="0.5" type="button" onclick="setModalSpeed(0.5)">0.5x (2)</button>
-            <button class="btn-speed btn-modal-speed" data-speed="0.25" type="button" onclick="setModalSpeed(0.25)">0.25x (3)</button>
+        <div class="clip-playback">
+          <video id="modal-clip-video" class="modal-video-el" controls loop playsinline></video>
+          <div class="player-controls-bar" style="width: 100%; justify-content: space-between;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <span>慢放倍速：</span>
+              <button class="btn-speed btn-modal-speed" data-speed="1.0" type="button" onclick="setModalSpeed(1.0)">1.0x (1)</button>
+              <button class="btn-speed btn-modal-speed active" data-speed="0.5" type="button" onclick="setModalSpeed(0.5)">0.5x (2)</button>
+              <button class="btn-speed btn-modal-speed" data-speed="0.25" type="button" onclick="setModalSpeed(0.25)">0.25x (3)</button>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <button class="btn-frame" type="button" onclick="stepModalFrame(-0.2)">⏪ -5帧</button>
+              <button class="btn-frame" type="button" onclick="stepModalFrame(-0.04)">⏮ -1帧 (←)</button>
+              <button class="btn-frame" type="button" onclick="stepModalFrame(0.04)">+1帧 (→) ⏭</button>
+              <button class="btn-frame" type="button" onclick="stepModalFrame(0.2)">+5帧 ⏩</button>
+            </div>
           </div>
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <button class="btn-frame" type="button" onclick="stepModalFrame(-0.2)">⏪ -5帧</button>
-            <button class="btn-frame" type="button" onclick="stepModalFrame(-0.04)">⏮ -1帧 (←)</button>
-            <button class="btn-frame" type="button" onclick="stepModalFrame(0.04)">+1帧 (→) ⏭</button>
-            <button class="btn-frame" type="button" onclick="stepModalFrame(0.2)">+5帧 ⏩</button>
+          <div style="font-size: 11px; color: var(--muted); width: 100%; text-align: left; padding: 0 4px;">
+            ⌨️ 键盘快捷键：<code>空格</code> 播放/暂停 · <code>← / →</code> 单帧逐帧步进 · <code>Shift + ← / →</code> 5帧步进 · <code>1 / 2 / 3</code> 切换倍速 · <code>Esc</code> 退出复盘
           </div>
         </div>
-        <div style="font-size: 11px; color: var(--muted); width: 100%; text-align: left; padding: 0 4px;">
-          ⌨️ 键盘快捷键：<code>空格</code> 播放/暂停 · <code>← / →</code> 单帧逐帧步进 · <code>Shift + ← / →</code> 5帧步进 · <code>1 / 2 / 3</code> 切换倍速 · <code>Esc</code> 退出复盘
-        </div>
+        <div id="modal-event-metrics" tabindex="0" role="region" aria-label="本拍指标和教练解读"></div>
       </div>
     </div>
   </div>
 
   <!-- Modular Scripts -->
   <script src="/static/js/video_context.js"></script>
+  <script src="/static/js/calibration_status.js"></script>
   <script src="/static/js/control_panel_core.js"></script>
   <script src="/static/js/video_modal.js"></script>
+  <script src="/static/js/session_label.js"></script>
   <script src="/static/js/swing_feed.js"></script>
   <script src="/static/js/roi_editor.js"></script>
 </body>

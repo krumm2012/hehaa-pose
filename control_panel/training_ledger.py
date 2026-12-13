@@ -10,7 +10,8 @@ from pathlib import Path
 from astra_evidence import geometry_key
 from astra_review import snapshot
 from control_panel.db_common import DEFAULT_PLAYER_ID, _SESSION_ID_SAFE_PATTERN
-from control_panel.training_policy import canonical_rank
+from control_panel.training_policy import canonical_rank, eligible_for_training
+from control_panel.coach_practice import PracticeBook, SCHEMA as PRACTICE_SCHEMA
 from control_panel.recording_time import apply_clocks, training_time
 from control_panel.effective_events import effective_review_signature, load_effective_event_revision
 from manual_review_workflow import _load_json, _sha256_json
@@ -182,7 +183,9 @@ class TrainingLedger:
         self.cache = {}
         self.lock = threading.RLock()
         with db._lock, closing(db._connect()) as conn, conn:
-            conn.executescript(_SCHEMA)
+            conn.executescript(_SCHEMA + PRACTICE_SCHEMA)
+            if 'adjustment' not in {r[1] for r in conn.execute('PRAGMA table_info(coach_retests)')}:
+                conn.execute('ALTER TABLE coach_retests ADD COLUMN adjustment TEXT')
 
     def _comparisons(self):
         result = {}
@@ -203,18 +206,25 @@ class TrainingLedger:
                 sid = row['session_id']
                 if not _SESSION_ID_SAFE_PATTERN.fullmatch(sid):
                     continue
+                if row.get('index_status', 'ready') != 'ready':
+                    self.cache.pop(sid, None)
+                    continue
                 directory = self.root/'control_panel'/sid
                 path = next(directory.glob('*_swing_events.json'), None)
                 if path is None:
+                    self._invalidate(sid)
                     continue
                 try:
                     self._sync(path, comparisons.get(sid, []))
                 except (ValueError, TypeError, KeyError, AttributeError, OSError, sqlite3.Error) as exc:
                     # Never display a stale head as a current result. Retry on the next read.
-                    self.cache.pop(sid, None)
                     LOG.warning('Growth sync deferred: %s (%s)', sid, type(exc).__name__)
-                    with self.db._lock, closing(self.db._connect()) as conn, conn:
-                        conn.execute('DELETE FROM training_heads WHERE session_id=?', (sid,))
+                    self._invalidate(sid)
+
+    def _invalidate(self, sid):
+        self.cache.pop(sid, None)
+        with self.db._lock, closing(self.db._connect()) as conn, conn:
+            conn.execute('DELETE FROM training_heads WHERE session_id=?', (sid,))
 
     def _sync(self, path, comparisons):
         sid = path.parent.name
@@ -232,12 +242,15 @@ class TrainingLedger:
             raise ValueError('会话与路径不匹配')
         manifest = _load_json(mf) if mf else {}
         if mf and manifest.get('status') not in (None,'completed','stopped','failed'):
+            self._invalidate(sid)
             return
         revision = load_effective_event_revision(path)
         current, draft, versions = _versions(path, doc, revision, manifest, comparisons)
         with self.db._lock, closing(self.db._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             if signature() != sig or not conn.execute('SELECT 1 FROM sessions WHERE session_id=?',(sid,)).fetchone():
+                self.cache.pop(sid, None)
+                conn.execute('DELETE FROM training_heads WHERE session_id=?', (sid,))
                 return
             for version in versions:
                 inserted = conn.execute('INSERT INTO training_versions VALUES(?,?,?,?,?,?,?,?) '
@@ -261,7 +274,7 @@ class TrainingLedger:
         return (row['source_sha256'] or '').strip().lower() or 'session:'+row['session_id']
 
     def recording_counts(self, visible):
-        allowed = {s['session_id']:s['player_id'] for s in visible if s.get('training_status','eligible') == 'eligible'}
+        allowed = {s['session_id']:s['player_id'] for s in visible if eligible_for_training(s)}
         clips = {}
         with self.db._lock, closing(self.db._connect()) as conn:
             for row in conn.execute("""
@@ -287,7 +300,8 @@ class TrainingLedger:
                 FROM sessions s JOIN players p USING(player_id) JOIN training_heads h USING(session_id)
                 JOIN training_versions v USING(session_id, version_id)
                 WHERE s.player_id=? ORDER BY s.timestamp DESC,s.session_id DESC
-            """, (player,)) if r['session_id'] in allowed]
+            """, (player,)) if r['session_id'] in allowed
+                    and allowed[r['session_id']].get('index_status','ready') == 'ready']
             if session_id:
                 if not any(r['session_id']==session_id for r in rows):
                     raise ValueError('该场次不属于当前学员或版本待同步')
@@ -299,6 +313,7 @@ class TrainingLedger:
             rows = [row for row in rows if allowed[row['session_id']].get('training_status','eligible') == 'eligible']
             unindexed = len(allowed) - len(rows) - len(failed)
             current = {r['session_id']:r for r in rows}
+            practice = PracticeBook(conn, visible, self.root/'control_panel', player)
             groups = {}
             for r in rows:
                 moves = conn.execute("""SELECT * FROM training_swings
@@ -320,23 +335,39 @@ class TrainingLedger:
                     r['drills'].append(dict(position=move['position'], focus=coach['focus'], drill=advice.get('drill'),
                                             planned=planned, check=advice.get('check')))
                     if planned:
+                        completed = False
                         for result in plan.get('results', []):
                             target = current.get(result['session_id'])
-                            if (target and not target['draft'] and r['geometry']
+                            if (target and target['session_id'] in practice.rows
+                                    and not practice.rows[target['session_id']]['source_changed']
+                                    and not practice.rows.get(r['session_id'], {}).get('source_changed')
+                                    and not target['draft'] and target['kind'] != 'manual' and r['geometry']
                                     and training_time(target) > training_time(r)
                                     and target['geometry']==plan.get('baseline_geometry', r['geometry'])
                                     and result['revision_id']==target['metadata'].get('event_revision_id')
                                     and r['source_sha256'] and target['source_sha256']
                                     and r['source_sha256'] != target['source_sha256']):
+                                completed = result['follow_up'] == 'complete'
+                                if result.get('adjustment'):
+                                    r['drills'][-1]['drill'] = result['adjustment']
                                 r['retests'].append(dict(focus=coach['focus'], stroke=stroke,
+                                    source='ai', position=move['position'], adjustment=result.get('adjustment'),
+                                    target_position=result.get('target_position'),
                                     before=result['before_median'], after=result['after_median'],
                                     n_before=len(plan['baseline']), n_after=len(result['after']),
                                     target=target['session_id'], note=result['practice_note'], follow_up=result['follow_up']))
+                        if completed:
+                            r['drills'].pop()
                 key = self._clip_key(r)
                 groups.setdefault(key, []).append(r)
             result = []
             for group in groups.values():
                 best = max(group, key=lambda r:canonical_rank(allowed[r['session_id']]))
+                practice.add_to_timeline(best)
+                for retest in best['retests']:
+                    target = current[retest['target']]
+                    retest['target_timestamp'] = training_time(target)
+                    retest['target_time_basis'] = target.get('time_basis')
                 item = {k:v for k,v in best.items() if k not in ('metadata','source_sha256')}
                 item['runs'] = [dict(session_id=r['session_id'], timestamp=r['timestamp'], versions=r['versions'],
                                      count=r['count'], kind=r['kind']) for r in group]

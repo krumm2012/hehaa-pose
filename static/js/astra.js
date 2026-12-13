@@ -18,7 +18,7 @@ async function get(url, options) {
 }
 function request(operation, extra={}) {
   return get("/api/astra",{method:"POST", headers:{"Content-Type":"application/json","X-Control-Token":token},
-    body:JSON.stringify({operation,session_id:sid(),revision_id:current?.revision_id,case:selected,...extra})});
+    body:JSON.stringify({operation,session_id:sid(),revision_id:current?.revision_id,case:selected,include_practice:true,...extra})});
 }
 function fail(e){el("error").textContent=e.message;el("error").hidden=false;}
 function showFrame(n,force=false){
@@ -123,10 +123,10 @@ function replayControls(row,[start,,end]){
     button.textContent=button.disabled?"正在加载视频…":`▶ 回看第 ${row.case.case} 拍 · 0.5×`;
     button.onclick=()=>playSwing(start,end,row.case.case);
   }
-  if(!current.manual&&row.advice_active&&activeCoach(row)?.focus!=="none"&&!pending(row)){
+  if(current.source==="manual"&&current.practice||!current.manual&&row.advice_active&&activeCoach(row)?.focus!=="none"&&!pending(row)){
     const plan=el("practice-link");
     plan.hidden=false;
-    plan.textContent=`查看练习 · ${dimensions[activeCoach(row).focus]} ↓`;
+    plan.textContent=current.source==="manual"?"签分练习与复测 ↓":`查看练习 · ${dimensions[activeCoach(row).focus]} ↓`;
     plan.onclick=()=>{
       const target=el("practice-plan");
       if(!target)return;
@@ -140,15 +140,6 @@ function replayControls(row,[start,,end]){
 el("prev").onclick=()=>jump(frames[frameIndex()-1]);
 el("next").onclick=()=>jump(frames[frameIndex()+1]);
 function options(data, value){return Object.entries(data).map(([k,v])=>`<option value="${escapeText(k)}" ${k===value?"selected":""}>${escapeText(v)}</option>`).join("");}
-function trainingTime(s){return s.recorded_at||s.timestamp||0;}
-function timeBasis(s){return ({osd:"OSD",osd_inferred:"OSD 回推",analysis:"分析时间"})[s.time_basis]||"";}
-function sessionLabel(s){
-  const local=trainingTime(s)?new Date(trainingTime(s)*1000).toLocaleString("zh-CN",{hour12:false,timeZone:"Asia/Shanghai"}):s.display_time;
-  const file=s.source_name||"";
-  const readable=file&&!file.includes("://")&&!/^[\da-f]{32}\./i.test(file);
-  const status={failed:"失败 · 不计入",pending:"未完成 · 不计入",invalid:"清单异常 · 不计入"}[s.training_status];
-  return [local,timeBasis(s),status,s.player_name||"未绑定学员",s.event_count+" 拍",readable?file:""].filter(Boolean).join(" · ");
-}
 const activeCoach=row=>row.reassessment?.coaching||row.coaching;
 const effective=row=>current.events.find(e=>e.event_id===row.event_id);
 const pending=row=>(current.pending||[]).includes(row.case.case);
@@ -174,11 +165,41 @@ function requestedCase(query){
   if(!match)el("notice").textContent="当前版本已找不到指定动作，已打开本场列表，请按源帧核对。";
   return match?.case.case;
 }
+function matchesQueue(row,filter){
+  return filter==="all"||row.readonly||filter===row.priority||
+    (filter==="pending"&&pending(row))||(filter==="conflict"&&conflict(row));
+}
+function renderTasks(filter){
+  const bar=el("review-tasks");
+  const rows=current.manual?[]:current.items||[];
+  const groups=[["required","必须复核"],["conflict","重评存疑"],["pending","待重评"],["recommended","建议复核"],["sample","抽查"]];
+  const tasks=groups.map(([key,label])=>[key,label,rows.filter(r=>matchesQueue(r,key)).length])
+    .filter(([, ,count])=>count);
+  bar.hidden=!rows.length||(!tasks.length&&filter==="all");
+  if(bar.hidden)return;
+  tasks.unshift(["all","全部",rows.length]);
+  bar.innerHTML=tasks.map(([key,label,count])=>
+    `<button type="button" data-filter="${key}" aria-controls="queue" aria-pressed="${key===filter}">${label} · ${count}</button>`).join("");
+  for(const button of bar.children)button.onclick=()=>{
+    el("filter").value=button.dataset.filter;
+    showQueue();
+  };
+}
 function showQueue(){
   const filter=el("filter").value;
-  const rows=reportRows().filter(r=>filter==="all"||r.readonly||filter===r.priority||
-    (filter==="pending"&&pending(r))||(filter==="conflict"&&conflict(r)));
+  renderTasks(filter);
+  const rows=reportRows().filter(r=>matchesQueue(r,filter));
   if(!rows.some(r=>r.case.case===selected))selected=rows[0]?.case.case;
+  if(typeof history!=="undefined"&&typeof URL!=="undefined"&&typeof location!=="undefined"&&location.href&&sid()){
+    const url=new URL(location.href);
+    if(!url.searchParams.has("view")||url.searchParams.get("view")==="review"){
+      url.searchParams.set("session_id",sid());
+      if(selected)url.searchParams.set("case",selected);else url.searchParams.delete("case");
+      if(filter&&filter!=="all")url.searchParams.set("filter",filter);else url.searchParams.delete("filter");
+      url.searchParams.delete("event_id");
+      history.replaceState(null,"",url);
+    }
+  }
   el("queue").innerHTML=rows.map(r=>{
     const event=effective(r), [tone,label]=rowTag(r);
     return `<button class="${selected===r.case.case?"active":""}" aria-pressed="${selected===r.case.case}" data-case="${r.case.case}">
@@ -199,7 +220,6 @@ function showQueue(){
 }
 function openCase(id){
   selected=id;
-  history.replaceState(null,"",`?session_id=${encodeURIComponent(sid())}&case=${selected}`);
   showQueue();
   el("review-tools").scrollIntoView({block:"start"});
 }
@@ -238,6 +258,7 @@ function overview(){
   const option=el("session").selectedOptions?.[0];
   const session=sessions.find(s=>s.session_id===sid());
   if(option&&session)option.textContent=sessionLabel({...session,event_count:hits.length});
+  const confirmed=hits.filter(e=>e.human_contact_review==="confirmed").length;
   const signed=hits.filter(e=>e.human_practice_score?.status==="coach_confirmed").length;
   const types=[...new Set(hits.map(e=>side[e.stroke_type]||"未知"))];
   const counts=types.map(name=>name+" "+hits.filter(e=>(side[e.stroke_type]||"未知")===name).length).join(" · ");
@@ -245,9 +266,13 @@ function overview(){
   const heading=d.stream_id==="court01-main"?"球道 1":(d.stream_id||"训练记录");
   const focus=adopted.map(r=>activeCoach(r).focus);
   const unique=[...new Set(focus)];
+  const plans=d.practice?.plans?.filter(p=>!["closed","complete","stale"].includes(p.status))||[];
+  const ready=plans.filter(p=>p.targets.some(t=>!t.reason)).length;
   const metrics=[["纳入挥拍",hits.length+" 拍",counts||"暂无有效拍次"],
-    ["逐拍人工复核",all.length?assessed+" / "+all.length:"—",all.length?(all.filter(conflict).length+" 拍重评存疑 · "+(d.pending?.length||0)+" 拍待重评"):d.manual?"以整段记录为准":"未开启逐拍复核"],
-    ["整段核查",status,"人工签署评分 "+signed+" 拍"],
+    d.source==="manual"?["教练签分",signed+" / "+hits.length+" 拍",signed===hits.length&&hits.length?"纳入拍次均已签署":"仅统计正式签署的拍次"]:
+    ["逐拍人工复核",all.length?assessed+" / "+all.length:"—",d.manual?"以整段记录为准":all.length?"含排除和证据不足的决定":"未开启逐拍复核"],
+    ["整段核查 · "+status,"确认触球 "+confirmed+" 拍",d.source==="manual"?"待确认 "+(hits.length-confirmed)+" 拍":"人工签署评分 "+signed+" 拍"],
+    d.source==="manual"?["签分练习",plans.length+" 项",plans.length?(ready?ready+" 项可复测":"等待同条件的下一场"):signed?"在已签署拍次安排练习":"等待教练签分"]:
     ["可用练习",adopted.length+" 拍",unique.map(k=>dimensions[k]).join(" · ")||"暂无可用练习"]];
   el("summary").innerHTML=`<div class="meta"><b>${escapeText(heading)}</b><span>${d.source==="manual"?"整段人工定稿":assessed?"已采用人工修订":d.source==="ai"?"Astra 复核版":"原始检测"}</span>
    ${d.updated_at?`<span>更新于 ${new Date(d.updated_at*1000).toLocaleString('zh-CN',{hour12:false})}</span>`:""}</div>
@@ -263,24 +288,23 @@ function trainingView(r){
   if(!r.advice_active||c.focus==="none"||current.manual)return "";
   const base=sessions.find(x=>x.session_id===sid());
   if (!base || (base.training_status && base.training_status!=="eligible")) return "";
-  const targets=sessions.filter(s=>(!s.training_status||s.training_status==="eligible")&&s.player_id===base.player_id && trainingTime(s)>trainingTime(base) &&
-    (!base.source_sha256||s.source_sha256!==base.source_sha256));
+  if(current.practice?.canonical===false)return '<p class="block">请在学员成长中选择当前采用的有效原片建立复测。</p>';
+  if(base.player_id==="default")return '<p class="block">请先在<a href="/player-compare?view=history">历史管理</a>中绑定学员，再安排复测。</p>';
+  const targets=current.practice?.ai_targets?.[r.case.case]||[];
   const advice=t&&!t.stale?t:c;
+  const adjustment=advice.results?.filter(r=>!r.stale&&r.adjustment).at(-1)?.adjustment;
   return `<section class="block" id="practice-plan" tabindex="-1"><h3>下一场 · ${dimensions[c.focus]}</h3>
-    <div class="callout">${escapeText(advice.drill)}</div><p>${escapeText(advice.check)}</p>
+    <div class="callout">${escapeText(adjustment||advice.drill)}</div>${adjustment?`<small>初始练习　${escapeText(advice.drill)}</small>`:""}<p>${escapeText(advice.check)}</p>
     ${!t||t.stale?`${t?.stale?"<p>基线或学员已变化，重新建立将归档原任务。</p>":""}<label>记录本场喂球与练习条件<input id="conditions" maxlength="500" placeholder="例如定点正手，同高度中速喂球"></label>
       ${r.replay_option?`<label class="baseline"><input type="checkbox" id="use-replay" value="${escapeText(r.replay_option.revision_id)}"> 使用完整标定的重跑结果建立基线（适合新版录像）</label>
       <small>重跑复测标准　${escapeText(r.replay_option.check)}</small>`:""}
       ${current.legacy_geometry?'<p class="muted">原分析只记录了部分机位信息，原基线只能匹配相同旧版标定。</p>':""}
       <div class="decision"><button data-op="plan">建立复测任务</button></div>`:
     `<p>${t.baseline_replay?"完整标定重跑":"原分析"}基线 ${t.baseline.length} 拍 · ${escapeText(t.conditions)}</p>
-    ${t.results.map(result=>result.stale?"<p>复测记录已变化，请重新对比。</p>":`<p><a href="/astra?session_id=${encodeURIComponent(result.session_id)}" target="_blank" rel="noopener">复测 ${result.after.length} 拍 ↗</a> · 暂定中位分 ${result.before_median} → ${result.after_median} · ${followUp[result.follow_up]||"待观察"}</p><small>${escapeText(result.practice_note)}</small>`).join("")}
+    ${t.results.map(result=>result.stale?"<p>复测记录已变化，请重新对比。</p>":`<p><a href="${reviewUrl(result.session_id,result.target_position)}" target="_blank" rel="noopener">复测 ${result.after.length} 拍 ↗</a> · 暂定中位分 ${result.before_median} → ${result.after_median} · ${followUp[result.follow_up]||"待观察"}</p><button type="button" data-pair="${escapeText(result.session_id)}">对照两场动作</button> <small>${escapeText(result.practice_note)}${result.adjustment?" · 调整为 "+escapeText(result.adjustment):""}</small>`).join("")}
     <p class="muted">只比较同一学员、机位版本、击球侧和维度的可评拍次。分数变化不能单独证明训练有效。</p>
-    ${targets.length?`<label>复测录像<select id="target">${options(Object.fromEntries(targets.map(s=>[s.session_id,sessionLabel(s)])))}</select></label>
-      <label>实际练习记录<input id="practice" maxlength="500"></label>
-      <label>下一步安排<select id="follow-up">${options(followUp,"pending")}</select></label>
-      <label><input id="same" type="checkbox"> 确认喂球条件相同</label>
-      <button data-op="retest">保存复测对比</button>`:"<small>等待同一学员的下一场录像。</small>"}`}
+    ${t.results.filter(result=>!result.stale).at(-1)?.follow_up==="complete"?"<p>本项练习已完成。</p>":targetFields(targets,"ai")}`}
+    <p class="plan-message" role="status" hidden></p>
   </section>`;
 }
 function detail(row){
@@ -299,7 +323,8 @@ function detail(row){
     const review=actual.human_coach_review||{}, score=actual.human_practice_score;
     el("detail").innerHTML=`<section class="block">${head}</section>
       <section class="block"><h3>教练意见</h3><p>${escapeText(review.observed_fact||"暂无人工观察记录")}</p>
-      <p>${escapeText(review.suggestion)}</p><small>${score?.status==="coach_confirmed"?"已签署评分 "+escapeText(score.score)+" / 100":"尚未签署正式评分"}</small></section>${measures(actual)}`;
+      <p>${escapeText(review.suggestion)}</p><small>${score?.status==="coach_confirmed"?"已签署评分 "+escapeText(score.score)+" / 100":"尚未签署正式评分"}</small></section>${signedView(actual)}${measures(actual)}`;
+    wirePractice(actual);
     return;
   }
   const c=row.calibration, a=row.reassessment?.audit||row.audit, coach=activeCoach(row), draft=saved?.decision||c;
@@ -322,7 +347,7 @@ function detail(row){
     </section>`}
     ${trainingView(row)}
     ${measures(actual)}
-  ${current.manual?"":`<details ${saved?"":"open"} class="block"><summary>人工复核</summary><div class="fields">
+  ${current.manual?"":`<details ${saved?"":"open"} class="block"><summary>人工复核</summary><div id="review-fields" class="fields">
     <label>审核人（必填）<input id="reviewer" required maxlength="100" value="${escapeText(saved?.reviewer)}"></label>
     <label>证据帧（必填）<input id="proof" type="number" required min="${row.case.original[0]}" max="${row.case.original[2]}" value="${saved?.evidence_frame??draft.contact??original[1]}"></label>
     <label>动作<select id="stroke">${options(side,draft.stroke)}</select></label>
@@ -337,14 +362,29 @@ function detail(row){
     <p id="review-error" role="alert" hidden></p><p id="review-saved" role="status" hidden></p>
     <small>确认不等于签署人工五维评分。拒绝会恢复原始事件。更改判断会归档原复测任务。</small></details>`}
   `;
+  if(el("target"))el("target").onchange=()=>{
+    el("same").checked=false;
+    el("practice-plan").querySelector('button[data-pair=""]').hidden=!el("target").value;
+  };
+  wireAdjustment(el("follow-up"),el("adjustment"));
+  keepDraft(el("review-fields"),"feedback",current.event_revision_id);
+  keepDraft(el("practice-plan"),"ai-plan",current.revision_id);
   for(const b of el("detail").querySelectorAll("button")){
+    if(b.dataset.pair!==undefined)continue;
     if(b.dataset.pick)b.onclick=()=>pickFrame(b.dataset.pick);
     else b.onclick=()=>save(b).catch(e=>{
       if(!b.isConnected)return;
       if(b.dataset.action)reviewError(e.message);
-      else fail(e);
+      else practiceMessage(e.message,true);
     });
   }
+}
+function practiceMessage(text,error=false){
+  const message=el("practice-plan")?.querySelector?.(".plan-message");
+  if(!message){if(error)fail(Error(text));return;}
+  message.hidden=false;message.textContent=text;
+  message.setAttribute("role",error?"alert":"status");
+  message.scrollIntoView({block:"nearest"});
 }
 function reviewError(message,fields=[]){
   el("review-saved").hidden=true;
@@ -362,6 +402,7 @@ function pickFrame(field){
   const n=frames[frameIndex()];
   if(n==null)return reviewError("当前画面无法定位到源帧。");
   el(field).value=String(n);
+  el(field).dispatchEvent?.(new Event("input"));
   reviewError("");
 }
 function validateReview(data){
@@ -392,14 +433,26 @@ async function save(b){
     {action:b.dataset.action,reviewer:v("reviewer"),note:v("note"),evidence_frame:number("proof"),stroke:v("stroke"),
      valid:el("valid").checked,start:number("start"),contact:number("contact"),end:number("end"),suggestion:v("suggestion")};
   if(op==="feedback"&&!validateReview(extra))return;
+  if(op==="retest"){
+    if(extra.follow_up==="adjust"){
+      extra.adjustment=v("adjustment").trim();
+      if(!extra.adjustment)return practiceMessage("请写下调整后的练习内容。",true);
+    }
+    extra.target_revision=current.practice?.ai_targets?.[selected]?.find(t=>t.session_id===extra.target)?.revision_id;
+    if(!extra.target_revision||!extra.practice_note.trim()||!extra.same_conditions)
+      return practiceMessage("请选择可比录像、填写实际练习记录，并确认喂球条件相同。",true);
+  }
   b.disabled=true;
   const turn=++serial;
   const submitted=selected;
+  const draft=el(op==="feedback"?"review-fields":"practice-plan");
   try{
     const data=await request(op,extra);
+    draft?.clearDraft?.();
     if(turn!==serial)return;
     current=data;el("error").hidden=true;overview();showQueue();
     el("notice").textContent="已保存 · "+summary();
+    if(op!=="feedback"&&submitted===selected)practiceMessage(op==="plan"?"已建立复测任务。":"复测已保存，学员成长已更新。");
     if(op==="feedback"&&el("review-saved")){
       const status=el("review-saved");
       status.textContent=`第 ${submitted} 拍已保存 · ${actionNames[extra.action]}`;
@@ -417,22 +470,36 @@ function summary(){
 }
 function setView(name){
   if(name!=="review")hideReplay();
-  el("session").hidden=el("session-label").hidden=el("tools").hidden=name==="growth";
+  const across=["growth","coach"].includes(name);
+  el("session").hidden=el("session-label").hidden=el("editor-tab").hidden=el("snapshot-tab").hidden=across;
   for(const button of document.querySelectorAll("[data-view]"))button.setAttribute("aria-pressed",String(button.dataset.view===name));
-  el("tools").open=false;
-  el("summary").hidden=name==="growth";
+  el("summary").hidden=across;
+  el("coach-queue").hidden=name!=="coach";
   el("growth").hidden=name!=="growth";
   el("review").hidden=name!=="review";
-  el("advanced").hidden=el("report").hidden=["review","growth"].includes(name);
+  el("advanced").hidden=el("report").hidden=across||name==="review";
   video.pause();
   if(el("advanced").hidden){
     el("legacy").removeAttribute("src");
     if(name==="growth")showGrowth(sessions.find(s=>s.session_id===sid()));
+    if(name==="coach")showCoachQueue();
     return;
   }
-  el("context").textContent=name==="editor"?"整段核查用于查漏、连续帧确认和正式评分。提交后由整段审核管理本场，逐拍重评将暂停。":"以下为录制结束时的原始诊断。帧号与数值保留初次分析结果，不会修改当前复核记录。";
+  editorContext(name);
   el("report").href=current.report+"?view="+name;
   el("legacy").src=el("report").href;
+}
+function editorContext(name){
+  const activity=current.practice?.impact;
+  const plans=activity?.ai_plans??(current.items||[]).filter(r=>r.training&&!r.training.stale).length;
+  const signed=activity?.signed_plans??(current.practice?.plans||[]).filter(p=>!p.stale).length;
+  const impact=(plans?"本场有 "+plans+" 项 AI 练习，提交后退出当前比较。":
+    signed?"本场有 "+signed+" 项签分练习，重新发布会使原基线过期。":"")+
+    (activity?.comparisons?"另有 "+activity.comparisons+" 条复测引用本场，版本变化后需重新核对。":"");
+  el("context").textContent=name==="editor"?
+    (current.source==="manual"?"已定稿。返回「本场复盘」即可在有签分的拍次安排练习。":
+    "先查漏拍、重复拍，再逐帧确认触球，最后签署五维评分。首次提交后将暂停逐拍修订、重评及关联的 AI 复测。")+impact:
+    "以下为录制结束时的原始诊断。帧号与数值保留初次分析结果，不会修改当前复核记录。";
 }
 async function updateOverview(event){
   if(event.origin!==location.origin||event.source!==el("legacy").contentWindow||
@@ -442,6 +509,7 @@ async function updateOverview(event){
   if(turn!==serial||el("advanced").hidden)return;
   current=data;
   overview();
+  editorContext("editor");
 }
 document.defaultView?.addEventListener("message",event=>updateOverview(event).catch(fail));
 function renderUsage(){
@@ -455,23 +523,32 @@ function noVideo(){
   el("media-error").hidden=false;
   el("media-error").textContent="本场原片或源帧时间不可用，可在「原始分析」查看已有片段。";
 }
-async function load(reset=true,toGrowth=false){
+async function load(reset=true,view="review"){
   const turn=++serial;clearTimeout(timer);el("error").hidden=true;
   hideReplay();
   if(reset){
     current=null;selected=null;el("overview").hidden=true;el("workspace").hidden=true;
-    el("filter").value="all";el("review-start").hidden=el("reassess-panel").hidden=true;
+    el("filter").value="all";el("interrupted").hidden=el("review-start").hidden=el("reassess-panel").hidden=true;
     el("notice").textContent="读取录像证据…";video.removeAttribute("src");times={};frames=[];
     setView("review");
   }
-  if(toGrowth){el("overview").hidden=false;setView("growth");return;}
+  if(["growth","coach"].includes(view)){el("overview").hidden=false;setView(view);return;}
   const data=await request("state");if(turn!==serial)return;
   current=data;
   const working=["queued","running"].includes(data.job.status);
   overview();
+  if(["editor","snapshot"].includes(view)){setView(view);return;}
   el("review-start").hidden=working||!!data.items||data.manual||!data.has_media;
   el("run").disabled=!data.configured;
   el("reassess").disabled=working||!data.configured;
+  const retry=["interrupted","failed"].includes(data.job.status)&&!data.manual;
+  el("interrupted").hidden=!retry;
+  if(retry){
+    const stage=(data.job.last_stage||data.job.stage||"排队中").replace(/[a-z]+/g,k=>stages[k]||k);
+    el("interrupted").textContent=`上次复核停在「${stage}」。本机保留 ${Number(data.job.saved||0)} 个已校验结果。重试时只复用请求完全相同的结果，其余请求可能再次计费。`;
+  }
+  el("run").textContent=retry?"核对并重试本场复核":"发送本场动作帧并开始复核";
+  el("reassess").textContent=retry?"核对并重试修订重评":"按修订重新评估";
   el("notice").textContent=working?data.job.stage.replace(/[a-z]+/g,k=>stages[k]||k):
     data.manual_status==="draft"?"本场已有整段审核草稿，请在「整段核查与评分」继续。":
     !data.configured&&(data.pending.length||!data.items&&!data.manual)?"本机未配置 OPENAI_API_KEY":summary();
@@ -493,7 +570,11 @@ async function load(reset=true,toGrowth=false){
       video.src="/api/astra/video"+query;
     }catch(e){if(turn!==serial)return;noVideo();fail(e);}
   }else noVideo();
-  if(!selected)selected=requestedCase(new URLSearchParams(location.search));
+  const params=new URLSearchParams(location.search);
+  if(!selected)selected=requestedCase(params);
+  const filter=params.get("filter");
+  if(reset&&data.items&&filter&&[...el("filter").options].some(o=>o.value===filter)&&
+      data.items.some(r=>matchesQueue(r,filter)))el("filter").value=filter;
   el("workspace").hidden=false;
   renderUsage();
   showQueue();
@@ -538,7 +619,7 @@ async function init(){
     el("session").selectedIndex=-1;
     throw Error("未找到对应场次，请选择其他录像。");
   }
-  await load(true,query.get("view")==="growth");
+  await load(true,query.get("view"));
 }
 el("filter").onchange=()=>{if(current?.items)showQueue();};
 el("student").onchange=()=>{
@@ -547,28 +628,34 @@ el("student").onchange=()=>{
 };
 el("session").onchange=()=>{
   ++initSerial;
-  const growth=!el("growth").hidden;
-  history.replaceState(null,"","?session_id="+encodeURIComponent(sid())+(growth?"&view=growth":""));
-  load(true,growth).catch(fail);
+  const view=!el("growth").hidden?"growth":!el("coach-queue").hidden?"coach":"review";
+  history.replaceState(null,"","?session_id="+encodeURIComponent(sid())+(view==="growth"?"&view=growth":view==="coach"?"&view=coach&scope=student":""));
+  load(true,view).catch(fail);
 };
 el("reload").onclick=()=>init().catch(fail);
 for(const button of el("overview").querySelectorAll("[data-view]")){
   button.onclick=()=>{
+    if(button.getAttribute("aria-pressed")==="true")return;
+    const view=button.dataset.view;
     const url=new URL(location.href);
     url.searchParams.delete("player_id");
     url.searchParams.set("session_id",sid());
-    if(button.dataset.view==="growth")url.searchParams.set("view","growth");
+    if(view!=="review")url.searchParams.set("view",view);
     else url.searchParams.delete("view");
+    if(view!=="coach")url.searchParams.delete("scope");
+    url.hash="";
     history.replaceState(null,"",url);
-    if(button.dataset.view==="review"&&(!el("advanced").hidden||!el("growth").hidden))load().catch(fail);
-    else {clearTimeout(timer);setView(button.dataset.view);}
+    if(view==="review")load().catch(fail);
+    else {++serial;clearTimeout(timer);setView(view);}
   };
 }
 async function launch(operation,b){
+  const retry=["failed","interrupted"].includes(current.job?.status);
+  if(retry&&!confirm(`将对${operation==="reassess"?"待重评的 "+current.pending.length+" 拍":"本场未完成的复核"}重试。已校验且请求相同的结果会复用。其余裁剪帧和数值将发送至 OpenAI，可能重复计费。继续吗？`))return;
   b.disabled=true;
   const turn=++serial;
   try{
-    await request(operation,{send_frames:true});
+    await request(operation,{send_frames:true,confirm_retry:retry});
     if(turn===serial)await load(false);
   }catch(e){if(turn===serial){fail(e);b.disabled=false;}}
 }

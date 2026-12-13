@@ -23,7 +23,7 @@ export TENNIS_PYTHON="$PY"
 cmd="${1:-}"; shift || true
 
 case "$cmd" in
-  manifest) python3 scripts/bench/build_manifest.py "$@" ;;
+  manifest) "$PY" scripts/bench/build_manifest.py "$@" ;;
   run)      id="${1:?run-id required}"; shift; "$PY" scripts/bench/run_benchmark.py --run-id "$id" --python "$PY" "$@" ;;
   ref)      id="${1:?run-id required}"; shift; "$PY" scripts/bench/build_reference.py --run-id "$id" "$@" ;;
   compare)  id="${1:?run-id required}"; shift; "$PY" scripts/bench/compare_runs.py --run-id "$id" "$@" ;;

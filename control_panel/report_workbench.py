@@ -41,7 +41,13 @@ def archive_view(html, sid, mode):
     link = '<a href="' + workbench_url(sid) + '" target="_top">← 返回训练复盘</a>'
     if mode == 'editor':
         title = '整段核查与正式评分 · 影片和技术图表为原始检测记录'
-        extension = ('<script defer src="/static/js/review_import.js" data-session="' +
+        # The embedded renderer starts its initial GET before the deferred editor runs.
+        # Await that exact request so a slow response cannot replace a newer draft.
+        html = html.replace('loadManualReviewState();',
+                            'window.workbenchReviewReady = loadManualReviewState();', 1)
+        extension = ('<link rel="stylesheet" href="/static/css/review_navigation.css">'
+                     '<script defer src="/static/js/review_navigation.js"></script>'
+                     '<script defer src="/static/js/review_import.js" data-session="' +
                      escape(sid, quote=True) + '"></script>')
         style = ('header,.live-mirror-depth-card,#live-coach-feed,.session-dashboard,.session-monitor,.stream-card,#live-mirror-depth-card{display:none!important}')
     else:

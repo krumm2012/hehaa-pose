@@ -239,6 +239,9 @@ class PlayerHistoryWorkflow:
         if not missing_ids:
             return []
         referenced = set()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coach_plans'").fetchone():
+            referenced.update(r[0] for r in conn.execute(
+                "SELECT session_id FROM coach_plans UNION SELECT target FROM coach_retests WHERE target IS NOT NULL"))
         for review in conn.execute("SELECT session_ids_json, evidence_json FROM coach_reviews"):
             try:
                 session_ids = json.loads(review["session_ids_json"] or "[]")

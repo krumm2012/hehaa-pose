@@ -60,6 +60,8 @@ echo "[3/3] Running fast Python unit tests..."
   test_pipeline_performance_controls.py \
   test_effective_config.py \
   test_astra_review.py \
+  test_coach_practice.py \
+  test_review_progress.py \
   test_effective_swing_events.py \
   test_player_review_evidence.py \
   test_benchmark_camera_geometry.py \

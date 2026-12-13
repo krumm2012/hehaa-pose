@@ -53,21 +53,27 @@ def read_session(directory):
         if len(items) != 1 or items[0].get('sha256') != digest(path):
             raise ValueError('原片、逐帧日志或事件与证据清单不匹配')
     records = _load_jsonl(paths['frames'])
+    times = reported_timeline(records, directory.name)
+    return paths, doc, records, manifest, times, video
+
+
+def reported_timeline(records, session_id):
+    """Only reported, strictly ordered source frames are usable for time comparisons."""
     times = {}
     for r in records:
         fid = require_manual_frame_id(r['frame_id'])
         st = r.get('source_time') or {}
         pts = st.get('timestamp_seconds')
-        if (r.get('session_id') != directory.name or require_manual_frame_id(st.get('source_frame_id')) != fid
+        if (r.get('session_id') != session_id or require_manual_frame_id(st.get('source_frame_id')) != fid
                 or st.get('basis') != 'media_pts' or st.get('quality') != 'reported'
                 or type(pts) not in (int, float) or not math.isfinite(pts) or pts < 0
                 or times and (fid <= last or pts <= times[last])):
             raise ValueError('需要同一会话、严格递增的源帧号和原片 PTS')
         times[fid] = pts
         last = fid
-    if not records:
+    if not times:
         raise ValueError('缺少逐帧观测')
-    return paths, doc, records, manifest, times, video
+    return times
 
 
 def geometry_key(manifest):

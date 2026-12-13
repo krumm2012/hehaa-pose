@@ -1,5 +1,7 @@
 """Bounded, opt-in Astra workers for completed local uploads."""
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+import sqlite3
 import threading
 from urllib.parse import quote
 
@@ -7,9 +9,12 @@ from astra_evidence import manifest_path, read_session
 from astra_review import (_ratings, camera_view, current_coach, event_version, feedback, matching_drill,
                           pending_reassessment, reassess, replay_baselines, run_review, snapshot, train)
 from astra_transport import configured
-from manual_review_workflow import _load_json, discover_session_paths
+from manual_review_workflow import _load_json, discover_session_paths, review_edit_version
 from control_panel.effective_events import load_effective_event_revision
 from control_panel.recording_time import training_time
+from control_panel.training_policy import eligible_for_training
+from control_panel.coach_practice import WRITES, practice_read, save_practice
+from control_panel.review_progress import ReviewProgress, ResumableTransport
 from analysis_metric_delivery import event_analysis_metrics
 
 
@@ -29,8 +34,11 @@ class ReviewCenter:
     def __init__(self, controller):
         self.controller = controller
         self.root = (controller.workspace / 'data/analysis_results/control_panel').resolve()
-        self.jobs = {}
-        self._media = None
+        store = getattr(controller, '_session_store', None)
+        self.progress = ReviewProgress(store.db) if store else None
+        self.jobs = self.progress.recover() if self.progress else {}
+        self._media = OrderedDict()
+        self._media_lock = threading.Lock()
         self.lock = threading.Lock()
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='astra')
 
@@ -45,7 +53,18 @@ class ReviewCenter:
 
     def _set(self, sid, status, stage):
         with self.lock:
-            self.jobs[sid] = {'status': status, 'stage': stage}
+            old = self.jobs.get(sid, {})
+            revision = old.get('revision')
+            checkpoint = old.get('stage', '检查录像') if status == 'failed' else stage
+            try:
+                saved = self.progress.update(sid, revision, status, checkpoint) if self.progress else 0
+            except (sqlite3.Error, OSError) as exc:
+                if status == 'running':
+                    raise RuntimeError('无法保存复核进度，已停止发送。请检查本机存储。') from exc
+                # A storage failure must never leave a completed worker marked as running.
+                saved = old.get('saved', 0)
+                stage += '（进度未能写入，请检查本机存储）'
+            self.jobs[sid] = dict(status=status, stage=stage, last_stage=checkpoint, revision=revision, saved=saved)
 
     def _run(self, sid, revision=None):
         try:
@@ -54,10 +73,11 @@ class ReviewCenter:
             def progress(stage):
                 self._directory(sid)
                 self._set(sid, 'running', stage)
+            transport = ResumableTransport(self.progress.db, sid) if self.progress else None
             if revision:
-                reassess(path, revision, progress)
+                reassess(path, revision, progress, transport=transport)
             else:
-                run_review(path, progress)
+                run_review(path, progress, transport=transport)
             self.controller.list_sessions()
         except (ValueError, RuntimeError) as exc:
             self._set(sid, 'failed', str(exc)[:180])
@@ -78,9 +98,15 @@ class ReviewCenter:
         if not configured():
             raise ValueError('本机未配置 OPENAI_API_KEY')
         with self.lock:
+            if not directory.is_dir():
+                raise ValueError('此训练记录已移除，请刷新')
             if self.jobs.get(sid, {}).get('status') in ('running', 'queued'):
                 return self.jobs[sid]
-            self.jobs[sid] = {'status': 'queued', 'stage': '排队中'}
+            try:
+                saved = self.progress.update(sid, revision, 'queued', '排队中') if self.progress else 0
+            except (sqlite3.Error, OSError) as exc:
+                raise ValueError('无法保存复核进度，未发送。请检查本机存储。') from exc
+            self.jobs[sid] = dict(status='queued', stage='排队中', revision=revision, saved=saved)
             self.pool.submit(self._run, sid, revision)
             return self.jobs[sid]
 
@@ -89,13 +115,16 @@ class ReviewCenter:
         paths = discover_session_paths(directory)
         with self.lock:
             job = self.jobs.get(sid, {})
-        result = {'job': job, 'configured': configured(), 'session_id': sid,
+        result = {'job': job, 'configured': configured(), 'session_id': sid, 'edit_version': review_edit_version(paths),
                   'manual': paths['state'].exists() or paths['annotations'].exists(),
                   'report': '/artifacts/' + quote(str(paths['report'].relative_to(self.controller.workspace)))}
         doc = _load_json(paths['events'])
         revision = load_effective_event_revision(paths['events'])
         source = revision['revision_source'] if revision else 'raw'
         finalized = source == 'manual'
+        if job.get('status') in ('failed', 'interrupted') and (
+                result['manual'] or job.get('revision') != (revision or {}).get('publication_id')):
+            result['job'] = {}
         result.update(source=source, camera_view=camera_view(doc), stream_id=doc.get('session', {}).get('stream_id'),
                       manual_status='finalized' if finalized else ('draft' if result['manual'] else 'none'),
                       event_revision_id=revision['revision_id'] if revision else None,
@@ -124,9 +153,13 @@ class ReviewCenter:
                 if task:
                     if sessions is None:
                         sessions = {s['session_id']: s for s in self.controller.list_sessions()
-                                    if s.get('training_status','eligible') == 'eligible'}
+                                    if eligible_for_training(s)}
+                    if sessions.get(sid, {}).get('player_id') != task['player_id']:
+                        row['training'] = {'stale': True}
+                        continue
                     origin = replays.get(task['baseline_replay']) if task.get('baseline_replay') else state
-                    task['stale'] = (result['manual'] or sessions.get(sid, {}).get('player_id') != task['player_id'] or not origin
+                    task['stale'] = (result['manual'] or not origin
+                                     or task.get('baseline_revision') != event_version(state)
                                      or _ratings(origin, task['stroke'], task['focus']) != task['baseline'])
                     for comparison in task['results']:
                         try:
@@ -139,14 +172,39 @@ class ReviewCenter:
                                                    or other_paths['state'].exists() or other_paths['annotations'].exists())
                         except (ValueError, OSError):
                             comparison['stale'] = True
+                        if comparison['stale']:
+                            comparison.clear()
+                            comparison['stale'] = True
         return result
 
     def request(self, payload):
         sid = payload.get('session_id')
         action = payload.get('operation')
+        if action == 'coach_queue':
+            with self.lock:
+                jobs = self.jobs.copy()
+            return practice_read(self.controller._session_store, jobs)
+        if action == 'reference_coverage':
+            from control_panel.reference_summary import reference_coverage
+            return reference_coverage(self.controller._session_store, payload.get('player_id'))
         if action == 'state':
-            return self.state(sid)
+            result = self.state(sid)
+            if (payload.get('include_practice') is True and result['source'] != 'raw'
+                    and getattr(self.controller, '_session_store', None)):
+                result['practice'] = practice_read(self.controller._session_store, {}, sid)
+            return result
         directory = self._directory(sid)
+        if action == 'practice_clips':
+            return practice_read(self.controller._session_store, {}, sid, comparison=payload)
+        if action in WRITES:
+            save_practice(self.controller._session_store, payload)
+            self.controller._notify_change()
+            return self.request(dict(operation='state', session_id=sid, include_practice=True))
+        job = self.jobs.get(sid, {})
+        if (action in ('start','reassess') and job.get('status') in ('failed','interrupted')
+                and job.get('revision') == (payload.get('revision_id') if action == 'reassess' else None)):
+            if payload.get('confirm_retry') is not True:
+                raise ValueError('上次任务未完成，请确认重试范围和可能产生的费用')
         if action == 'start' and payload.get('send_frames') is True:
             return self.start(sid)
         if action == 'reassess' and payload.get('send_frames') is True:
@@ -156,8 +214,7 @@ class ReviewCenter:
         if action == 'feedback':
             feedback(directory, payload)
         elif action in ('plan', 'retest'):
-            sessions = {s['session_id']: s for s in self.controller.list_sessions()
-                                    if s.get('training_status','eligible') == 'eligible'}
+            sessions = {s['session_id']: s for s in self.controller.list_sessions() if eligible_for_training(s)}
             target = None
             if action == 'retest':
                 self._directory(payload.get('target'))
@@ -166,12 +223,24 @@ class ReviewCenter:
                     raise ValueError('复测场次不存在')
             if sid not in sessions:
                 raise ValueError('未找到基线场次')
+            if getattr(self.controller, '_session_store', None):
+                context = practice_read(self.controller._session_store, {}, sid)
+                if not context['canonical']:
+                    raise ValueError('请使用当前有效原片和版本建立复测任务')
+                if target:
+                    choices = context.get('ai_targets', {}).get(str(payload.get('case')), [])
+                    selected = next((t for t in choices if t['session_id'] == target['session_id']), None)
+                    if not selected or selected['reason']:
+                        raise ValueError('请重新选择尚未使用、晚于上次复测的同条件录像')
+                    if payload.get('target_revision', selected['revision_id']) != selected['revision_id']:
+                        raise ValueError('复测录像已更新，请刷新后重新核对')
+                    payload = dict(payload, target_revision=selected['revision_id'])
             train(directory, payload, sessions[sid], target)
         else:
             raise ValueError('请确认仅向 OpenAI 发送所选训练的动作帧和数值证据')
         self.controller.list_sessions()
         self.controller._notify_change()
-        return self.state(sid)
+        return self.request(dict(operation='state', session_id=sid, include_practice=payload.get('include_practice')))
 
     def source(self, sid):
         directory = self._directory(sid)
@@ -179,10 +248,15 @@ class ReviewCenter:
         def stamp(video):
             return tuple(self.controller._file_stamp(p) for p in
                          (video, paths['events'], paths['frames'], manifest_path(directory)))
-        # Browser seeking issues repeated Range requests. Reuse only a validated, unchanged source.
-        cached = self._media
-        if cached and cached[0] == sid and stamp(cached[1]) == cached[3]:
-            return cached[1], cached[2]
-        _, _, _, _, times, video = read_session(directory)
-        self._media = (sid, video, times, stamp(video))
-        return video, times
+        # Two players seek alternately. Share the verified timelines between range requests,
+        # never video bytes, and invalidate on any source or evidence file change.
+        with self._media_lock:
+            cached = self._media.pop(sid, None)
+            if cached and stamp(cached[0]) == cached[2]:
+                self._media[sid] = cached
+                return cached[0], cached[1]
+            _, _, _, _, times, video = read_session(directory)
+            self._media[sid] = (video, times, stamp(video))
+            if len(self._media) > 2:
+                self._media.popitem(last=False)
+            return video, times

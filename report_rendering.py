@@ -846,10 +846,17 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         deepseek_status = str(deepseek_advice.get("status") or "")
         deepseek_content = ""
         if deepseek_status == "ready" and deepseek_advice.get("message"):
+            guide = deepseek_advice.get("replay_guide") or {}
+            refs = " ".join(f"F{f}" for f in deepseek_advice.get("evidence_frames") or [] if type(f) is int)
+            guide_html = ""
+            if guide:
+                guide_html = (f'<small>模型关注 · {html.escape(str(guide.get("title", "")))}</small>'
+                              f'<small>本地回看提示 · {html.escape(str(guide.get("action", "")))} '
+                              f'{html.escape(str(guide.get("check", "")))}</small>')
             deepseek_content = (
                 f'<div class="deepseek-advice"><span>{provider_label}旁路</span>'
                 f'<strong>{html.escape(str(deepseek_advice["message"]))}</strong>'
-                f'<small>{int(deepseek_advice.get("latency_ms") or 0)} ms</small></div>'
+                f'<small>{refs} {int(deepseek_advice.get("latency_ms") or 0)} ms</small>{guide_html}</div>'
             )
         elif deepseek_status == "pending":
             deepseek_content = (
@@ -857,9 +864,10 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
                 '<strong>分析中…</strong></div>'
             )
         elif deepseek_status == "skipped":
+            reason = "场次结束时仍在排队，未发送" if deepseek_advice.get("reason") == "session_closed" else "本次已跳过"
             deepseek_content = (
                 f'<div class="deepseek-advice unavailable"><span>{provider_label}旁路</span>'
-                '<small>本次已跳过，本地建议继续生效</small></div>'
+                f'<small>{reason}，本地建议继续生效</small></div>'
             )
         elif deepseek_status in {"failed", "unavailable"}:
             deepseek_content = (

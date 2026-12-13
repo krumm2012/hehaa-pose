@@ -10,6 +10,30 @@ from event_source_timing import PHASE_RULE_EXCLUSION
 from coach_rule_contract import OBSERVABLE_2D_THRESHOLDS, automatic_coach_policy, technique_rule_approved
 
 
+def review_priority(event):
+    """Route an abstention to one replay check without assigning a technique grade."""
+    quality = event.get("quality_flags") or {}
+    if "pose_gaps" in (quality.get("warnings") or []):
+        return "先看肩髋和双脚是否清晰入镜"
+    if event.get("human_contact_review") == "confirmed":
+        contact = "confirmed"
+    else:
+        contact = event.get("contact_status")
+    if contact in ("candidate", "unknown") or event.get("human_contact_review") == "uncertain":
+        total = quality.get("ball_contact_window_frames")
+        seen = quality.get("ball_contact_window_detection_frames")
+        if type(total) is int and total > 0 and type(seen) is int and seen == 0:
+            return "先看原片里球有没有被遮住"
+        return "先核对球和拍框靠近的那一刻"
+    if "source_end_without_settle_confirmation" in (quality.get("warnings") or []):
+        return "下次多录到回位完成"
+    metrics = (event.get("biomechanics") or {}).get("metrics") or {}
+    sequence = metrics.get("kinematic_sequence")
+    if isinstance(sequence, dict) and sequence.get("value") in (None, "UNRESOLVED_AT_FRAME_RATE"):
+        return "分开回看转髋、转肩和挥拍"
+    return "动作证据不足需复核"
+
+
 class LocalRealtimeCoach:
     """Return one to three concise, evidence-ranked Chinese corrections."""
 
@@ -174,7 +198,7 @@ class LocalRealtimeCoach:
             from practice_score_adapter import resolve_practice_score
             score_info = resolve_practice_score(event)
         if score_info.get("score") is None or not technique_rule_approved('maintain_form'):
-            return [self._advice(code="insufficient_technique_evidence", message="动作证据不足需复核",
+            return [self._advice(code="insufficient_technique_evidence", message=review_priority(event),
                                  category="review", confidence=0.0,
                                  evidence={"reason": "no_eligible_technique_score",
                                            "phase_rule_exclusion_reason": PHASE_RULE_EXCLUSION,

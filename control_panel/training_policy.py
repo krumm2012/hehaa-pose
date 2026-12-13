@@ -30,6 +30,11 @@ def training_status(directory):
         return "invalid"
 
 
+def eligible_for_training(row):
+    """Legacy rows predate both the manifest state and the local index status."""
+    return row.get("training_status", "eligible") == "eligible" and row.get("index_status", "ready") == "ready"
+
+
 def canonical_rank(row):
     """Prefer reviewed runs, then dual view and coverage. OSD never breaks a tie."""
     reviewed = {"manual": 2, "ai": 1}.get(row.get("event_revision_source"), 0)

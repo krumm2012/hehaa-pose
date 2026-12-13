@@ -1,6 +1,6 @@
 """Draw the ROI / mirror overlay preview frame.
 
-Moved verbatim from local_control_panel.LocalPipelineController; bound back as a method."""
+Bound to LocalPipelineController as a method."""
 
 from __future__ import annotations
 
@@ -76,18 +76,6 @@ def draw_roi_preview(
         cv2.fillPoly(m_overlay, [m_pts], (0, 0, 200))
         preview = cv2.addWeighted(m_overlay, 0.22, preview, 0.78, 0)
         cv2.polylines(preview, [m_pts], True, (0, 0, 255), max(2, int(round(width / 900))), cv2.LINE_AA)
-        tx = int(np.min(m_pts[:, 0])) + 15
-        ty = int(np.min(m_pts[:, 1])) + 28
-        cv2.putText(
-            preview,
-            "MIRROR EXCLUSION (BALL/RACKET BLOCKED)",
-            (tx, ty),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.62,
-            (0, 60, 255),
-            2,
-            cv2.LINE_AA,
-        )
         sorted_m_pts = sort_points_tl_tr_br_bl(m_pts.tolist()) if len(m_pts) == 4 else m_pts
         for index, point in enumerate(sorted_m_pts, start=1):
             x, y = int(point[0]), int(point[1])
@@ -114,35 +102,7 @@ def draw_roi_preview(
         preview = cv2.addWeighted(overlay, .32, preview, .68, 0)
         cv2.polylines(preview, [zone], True, (255, 105, 215), 4, cv2.LINE_AA)
 
-    header_height = max(64, int(round(height * 0.075)))
-    cv2.rectangle(
-        preview,
-        (0, 0),
-        (width, header_height),
-        (9, 15, 25),
-        -1,
-    )
-    cv2.putText(
-        preview,
-        ("HISTORICAL ROI | " + stream["historical_profile"]["label"]
-         if stream.get("historical_profile") else f"ROI PREVIEW | {stream['label']}"),
-        (24, int(header_height * 0.48)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.72,
-        (0, 235, 255),
-        2,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        preview,
-        stream.get("public_source") or stream["source"],
-        (24, int(header_height * 0.82)),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.48,
-        (205, 214, 226),
-        1,
-        cv2.LINE_AA,
-    )
+    # Keep every landmark visible. Source and revision are shown outside the image.
     max_width = 1600
     if width > max_width:
         scale = max_width / width

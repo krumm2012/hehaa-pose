@@ -20,6 +20,8 @@ def _protected(conn):
         SELECT session_id FROM player_history_avatars
         UNION SELECT session_id FROM training_versions WHERE kind != 'raw'
         UNION SELECT session_id FROM training_swings WHERE signed_score IS NOT NULL
+        UNION SELECT session_id FROM coach_plans
+        UNION SELECT target FROM coach_retests WHERE target IS NOT NULL
     """)}
     try:
         for ids, evidence in conn.execute("SELECT session_ids_json, evidence_json FROM coach_reviews"):
@@ -44,6 +46,8 @@ def _check_run(store, row, visible, protected):
     if (not _SESSION_ID_SAFE_PATTERN.fullmatch(sid) or sid not in visible or directory.is_symlink()
             or not directory.is_dir() or Path(row.get("session_dir") or directory) != directory):
         return "场次文件不可用", None
+    if visible[sid].get("index_status", "ready") != "ready":
+        return "场次索引尚未同步", None
     source = local_source(store.workspace, row.get("source_path"))
     if (not source or not re.fullmatch("[0-9a-f]{64}", row["source_sha256"]) or
             visible[sid]["source_sha256"] != row["source_sha256"]):

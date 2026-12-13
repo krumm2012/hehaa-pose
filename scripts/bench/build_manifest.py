@@ -2,7 +2,7 @@
 """Build benchmarks/manifest.json: pinned regression videos (path, SHA-256, probe info, stream_id)
 and a fingerprint of the currently effective configs. Stdlib only; needs ffprobe on PATH.
 
-Usage: python3 scripts/bench/build_manifest.py [--count 8] [--output benchmarks/manifest.json]
+Usage: ./scripts/bench.sh manifest [--count 8] [--output benchmarks/manifest.json]
 """
 import argparse
 import hashlib
@@ -60,8 +60,12 @@ def probe(path: Path) -> dict:
 
 
 def pick_even(items, n):
+    if n == 0:
+        return []
     if len(items) <= n:
         return items
+    if n == 1:
+        return [items[(len(items) - 1) // 2]]
     step = (len(items) - 1) / (n - 1)
     return [items[round(i * step)] for i in range(n)]
 
@@ -71,6 +75,8 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=8)
     ap.add_argument("--output", default=str(DEFAULT_MANIFEST))
     args = ap.parse_args()
+    if args.count < 0:
+        ap.error("--count must be nonnegative")
 
     entries = []
     for directory, stream_id, _ in POOLS:

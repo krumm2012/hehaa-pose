@@ -444,11 +444,24 @@ def _comparison_rows(event_document: Dict, manual_document: Optional[Dict]) -> L
     return rows
 
 
+def review_edit_version(paths):
+    """Guard edits across drafts, signed publications, and AI practice-only revisions."""
+    from control_panel.effective_events import effective_review_signature
+    return _sha256_json([paths['session_dir'].name, _review_source_revision(paths),
+                         effective_review_signature(paths['events'])])
+
+
 def process_manual_review(paths: Dict[str, Path], annotation_document: Dict) -> Dict:
     with _REVIEW_LOCK, (paths['session_dir'] / '.manual_review.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             _recover_review_publication(paths)
+            if isinstance(annotation_document, dict) and '_expected_edit_version' in annotation_document:
+                annotation_document = annotation_document.copy()
+                if annotation_document.pop('_expected_edit_version') != review_edit_version(paths):
+                    raise ValueError('本场已在其他页面更新，请保留草稿并重新核对，未覆盖已有记录')
+                published = _process_manual_review(paths, annotation_document)
+                return dict(published, edit_version=review_edit_version(paths))
             return _process_manual_review(paths, annotation_document)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -1001,12 +1014,17 @@ def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) ->
     return state
 
 
-def load_review_state(paths: Dict[str, Path]) -> Dict:
+def load_review_state(paths: Dict[str, Path], *, include_edit_version: bool = False) -> Dict:
     with _REVIEW_LOCK, (paths['session_dir'] / '.manual_review.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             _recover_review_publication(paths)
-            return _load_review_state(paths)
+            state = _load_review_state(paths)
+            # Sample the version while the same lock still protects these annotations.
+            # This belongs to the editing response only, never to the signed archive.
+            if include_edit_version:
+                return dict(state, edit_version=review_edit_version(paths))
+            return state
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 

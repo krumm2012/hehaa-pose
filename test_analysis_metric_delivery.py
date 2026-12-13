@@ -45,6 +45,22 @@ class MetricDeliveryTests(unittest.TestCase):
         event['practice_review']={'confirmed':True,'ratings':{k:3 for k in DIMENSIONS}}
         self.assertEqual(scoring_blockers(event),[])
 
+    def test_replay_priority_and_diagnostic_keys_do_not_change_saved_advice(self):
+        from analysis_metric_delivery import normalize_swing_event_for_delivery
+        original = {"code": "insufficient_technique_evidence", "message": "动作证据不足需复核"}
+        event = {"contact_status": "candidate", "coach_advices": [original],
+                 "quality_flags": {"ball_contact_window_frames": 8, "ball_contact_window_detection_frames": 7},
+                 "biomechanics": {"metrics": {"balance_drift": {"value": 0, "confidence": 0.8}}}}
+        delivered = normalize_swing_event_for_delivery(event)
+        self.assertIn("拍框", delivered["local_review_priority"])
+        self.assertEqual(original["message"], "动作证据不足需复核")
+        rows = {b["dimension"]: b for b in delivered["scoring_blockers"]}
+        self.assertEqual(rows["coordination"]["observation_keys"], ["kinematic_sequence", "balance_drift"])
+        self.assertEqual(rows["coordination"]["missing_observations"], ["kinematic_sequence"])
+        self.assertIsNone(rows["recovery"]["score"])
+        event["is_shadow_swing"] = True
+        self.assertNotIn("local_review_priority", normalize_swing_event_for_delivery(event))
+
     def test_unqualified_video_proxies_are_visible_without_becoming_valid_metrics(self):
         event = {'biomechanics': {'metrics': {'racket_head_speed': {'value': None, 'confidence': 0}}},
                  'extended_biomechanics': {'racket_head_speed': {'contact_px_s': 435},
@@ -59,30 +75,15 @@ class MetricDeliveryTests(unittest.TestCase):
     def test_real_page_renders_metrics_and_refreshes_updates_to_same_event(self):
         static_feed = Path(__file__).parent / 'static' / 'js' / 'swing_feed.js'
         page = static_feed.read_text(encoding='utf-8') if static_feed.exists() else Path(__file__).with_name('local_control_panel.html').read_text()
-        helpers_start = page.find('    function measurementValue(')
-        if helpers_start < 0:
-            helpers_start = page.index('function measurementValue(')
-        helpers_end = page.find('    function renderSwingsFeed(')
-        if helpers_end < 0:
-            helpers_end = page.index('function renderSwingsFeed(')
-        helpers = page[helpers_start:helpers_end]
-
-        handler_start = page.find('    function handleSwingsData(')
-        if handler_start < 0:
-            handler_start = page.index('function handleSwingsData(')
-        handler_end = page.find('    async function pollSwings(')
-        if handler_end < 0:
-            handler_end = page.index('async function pollSwings(')
-        handler = page[handler_start:handler_end]
         summary = build_session_coaching_summary([{'event_id': 2, 'stroke_type': 'Backhand',
             'biomechanics': {'metrics': {'arm_extension': {'value': 88.67, 'unit': 'deg_2d'}}}}])
         harness = '''
-let latestRawEvents = [], lastEventsJson = '', filterOnlyValidSwings = false, calls = 0;
+let calls = 0;
 const escapeHtml = value => String(value).replaceAll('<','&lt;');
-const renderSessionSummary = () => calls++;
-const renderSwingsFeed = () => calls++;
+renderSessionSummary = () => calls++;
+renderSwingsFeed = () => calls++;
 '''
-        script = harness + helpers + handler + '\nconst summary = ' + json.dumps(summary) + ''';
+        script = page + harness + '\nconst summary = ' + json.dumps(summary) + ''';
 const event = {event_id:2, analysis_metrics:[{label:'手臂伸展角',value:88.67,unit:'deg_2d'}]};
 console.log(renderEventMeasurements(event)); console.log(renderMeasurementSummary(summary.analysis_metrics));
 handleSwingsData({events:[event],summary});

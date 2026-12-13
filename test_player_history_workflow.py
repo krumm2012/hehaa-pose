@@ -77,6 +77,133 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
     def history(self, **params):
         return self.request("/api/players/training-history", {"player_id": self.player, **params})
 
+    def managed_session(self, sid, *, empty=False):
+        place = self.session(sid, 'Forehand')
+        source = self.root.resolve() / "data/control_uploads" / ("1" * 32 + ".mp4")
+        source.parent.mkdir(exist_ok=True)
+        if not source.exists():
+            source.write_bytes(b"original video")
+        events = place / 'test_swing_events.json'
+        doc = json.loads(events.read_text())
+        doc['session']['source'] = str(source)
+        if empty:
+            doc['events'] = []
+        events.write_text(json.dumps(doc))
+        (place/'test_evidence_manifest.json').write_text(json.dumps({
+            'session':doc['session'], 'capture':{'source':str(source)},
+            'artifacts':[dict(role='source_video', path=os.path.relpath(source,place.resolve()),
+                              sha256=sha256(source.read_bytes()).hexdigest())]}))
+        with patch("control_panel.recording_time.probe_file", return_value=None):
+            self.controller.list_sessions()
+        self.controller.assign_session_player({'session_id':sid,'player_id':self.player})
+        return place,source,dict(session_id=sid, expected_player_id=self.player)
+
+    preview_route = '/api/players/training-history/purge-preview'
+    remove_route = '/api/players/training-history/purge-session'
+
+    def test_session_purge_zero_shots_keeps_upload_and_does_not_reindex(self):
+        place, source, body = self.managed_session('sample_one', empty=True)
+        self.controller._artifacts.update(session_id='sample_one')
+        self.controller.review_center.progress.update('sample_one', None, 'failed', 'review')
+        plan = self.request(self.preview_route, body=body)
+        self.assertTrue(plan['source_allowed'], plan)
+        self.assertEqual(plan['event_count'], 0)
+        self.assertTrue(place.exists())
+        confirmed = dict(body, confirmation='彻底删除',revision=plan['revision'])
+        for invalid,auth in [(confirmed,False), (body,True), (dict(confirmed, confirmation=''),True),
+                             (dict(confirmed, remove_source='true'),True), (dict(confirmed,session_id='../sample_one'),True)]:
+            with self.assertRaises(HTTPError):
+                self.request(self.remove_route,body=invalid,token=auth)
+            self.assertTrue(place.exists() and source.exists())
+        result = self.request(self.remove_route,body=confirmed)
+        self.assertFalse(result['source_deleted'])
+        self.assertFalse(place.exists())
+        self.assertTrue(source.exists())
+        self.assertFalse(self.controller._artifacts)
+        self.controller.list_sessions()
+        self.request('/api/players/training-history/reindex',body={})
+        self.assertEqual(self.history()['total'],0)
+        with self.controller._session_store.db._connect() as conn:
+            for table in ('sessions','training_heads','training_versions','astra_jobs'):
+                self.assertEqual(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=confirmed)
+
+    def test_session_purge_can_remove_exclusive_verified_upload(self):
+        place,source,body = self.managed_session('sample_raw')
+        plan = self.request(self.preview_route,body=body)
+        result = self.request(self.remove_route,body=dict(body,confirmation='彻底删除',
+                             revision=plan['revision'],remove_source=True))
+        self.assertTrue(result['source_deleted'])
+        self.assertFalse(place.exists() or source.exists())
+        with self.controller._session_store.db._connect() as conn:
+            for table in ('swing_metrics','swing_events','training_swings'):
+                self.assertEqual(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+            self.assertFalse(conn.execute('PRAGMA foreign_key_check').fetchall())
+
+    def test_session_purge_blocks_shared_upload_and_changed_files(self):
+        place,source,body = self.managed_session('sample_first')
+        plan = self.request(self.preview_route,body=body)
+        remove = dict(body,confirmation='彻底删除', revision=plan['revision'],remove_source=True)
+        (place/'clip.mp4').write_bytes(b'changed')
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=remove)
+        other,_,_ = self.managed_session('sample_second')
+        shared = self.request(self.preview_route,body=body)
+        self.assertFalse(shared['source_allowed'])
+        remove.update(revision=shared['revision'])
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=remove)
+        self.assertTrue(place.exists() and source.exists())
+        self.request(self.remove_route,body=dict(remove,remove_source=False))
+        self.assertTrue(source.exists() and other.exists())
+        self.assertEqual(self.history()['total'],1)
+
+    def test_session_purge_protects_active_reassigned_and_linked_records(self):
+        place,source,body = self.managed_session('sample_links')
+        sid = body['session_id']
+        self.controller.review_center.jobs[sid] = dict(status='running')
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=body)
+        self.controller.review_center.jobs.clear()
+        link = place/'unsafe'
+        link.symlink_to(source)
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=body)
+        link.unlink()
+        plan = self.request(self.preview_route,body=body)
+        self.controller.assign_session_player(dict(session_id=sid,player_id=self.other))
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=dict(body,revision=plan['revision'],confirmation='彻底删除'))
+        with self.controller._session_store.db._connect() as conn:
+            conn.execute('INSERT INTO player_history_avatars(player_id,session_id) VALUES (?,?)',(self.other,sid))
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=dict(body,expected_player_id=self.other))
+        self.assertTrue(place.exists() and source.exists())
+
+    def test_session_purge_rechecks_original_digest_before_commit(self):
+        place, source, body = self.managed_session('sample_changed')
+        source.write_bytes(b'replaced upload')
+        plan = self.request(self.preview_route, body=body)
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route, body=dict(body, revision=plan['revision'],
+                         confirmation='彻底删除', remove_source=True))
+        self.assertEqual(source.read_bytes(), b'replaced upload')
+        self.assertTrue((place / 'test_swing_events.json').is_file())
+        self.assertEqual(self.history()['total'], 1)
+
+    def test_session_purge_rollback_restores_directory_and_source(self):
+        from control_panel.session_purge import purge_session
+        place,source,body = self.managed_session('sample_rollback')
+        plan = self.request(self.preview_route,body=body)
+        with self.controller._session_store.db._connect() as conn:
+            conn.execute("CREATE TRIGGER reject_purge BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'test'); END")
+        with self.assertRaisesRegex(ValueError, '已恢复'):
+            purge_session(self.controller,dict(body,revision=plan['revision'],confirmation='彻底删除',remove_source=True),preview=False)
+        self.assertTrue((place/'clip.mp4').is_file())
+        self.assertEqual(source.read_bytes(),b'original video')
+        self.assertEqual(self.history()['total'],1)
+
     def test_missing_record_moves_to_deleted_and_can_be_restored(self):
         missing = "demo_20261128T090000Z_missing"
         available = "demo_20261128T100000Z_available"

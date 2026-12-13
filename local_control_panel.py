@@ -73,7 +73,12 @@ from control_panel.http_handler import create_handler
 from control_panel.session_store import SessionStore
 from control_panel.astra import ReviewCenter
 
+_CONTROL_ROOT = Path(__file__).resolve().parent
 _CONTROL_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+_CONTROL_MODULE_SHA256 = {
+    path.relative_to(_CONTROL_ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+    for path in sorted((_CONTROL_ROOT / "control_panel").glob("*.py"))
+}
 _CONTROL_IMPORTED_AT_UNIX_NS = time.time_ns()
 _RESIDENT_SOCKET_ENV = "TENNIS_RESIDENT_COREML_SOCKET"
 
@@ -447,6 +452,7 @@ class LocalPipelineController:
                     "pid": os.getpid(),
                     "loaded_at_unix_ns": _CONTROL_IMPORTED_AT_UNIX_NS,
                     "control_source_sha256": _CONTROL_SOURCE_SHA256,
+                    "control_module_sha256": dict(_CONTROL_MODULE_SHA256),
                     "hash_semantics": "source files at module import; restart required after source edits",
                     "analysis_build": analysis_build_info(),
                 },
@@ -467,7 +473,15 @@ class LocalPipelineController:
             return suggest_player(self._session_store, source)
         return video_context(self._session_store, self.streams, source)
 
+    def video_reference(self, payload):
+        from control_panel.video_context import reference_frame
+        stream = self._stream_from_payload({"stream_id": LOCAL_VIDEO_ID, "video_id": payload.get("video_id")})
+        return reference_frame(self._session_store, self.streams, Path(stream["source"]), payload)
+
     def preview(self, payload: Dict[str, Any]) -> bytes:
+        return self.preview_with_size(payload)[0]
+
+    def preview_with_size(self, payload):
         stream = self._stream_from_payload(payload)
         source = self._authenticated_source(stream, payload)
         config = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
@@ -476,6 +490,7 @@ class LocalPipelineController:
             config,
             warmup_frames=3,
         )
+        source_size = (frame.shape[1], frame.shape[0])
         clean = bool(payload.get("clean") or payload.get("raw"))
         if clean:
             height, width = frame.shape[:2]
@@ -497,7 +512,7 @@ class LocalPipelineController:
         )
         if not ok:
             raise RuntimeError("ROI 预览图编码失败")
-        return encoded.tobytes()
+        return encoded.tobytes(), source_size
 
     def _ground_binding(self, payload):
         from ground_calibration_store import source_binding
@@ -563,7 +578,7 @@ class LocalPipelineController:
                 'image_base64': base64.b64encode(encoded).decode(), 'calibration': document,
                 'application': resolved['application'], 'calibration_unavailable_reason': reason}
 
-    def save_ground_calibration(self, payload):
+    def save_ground_calibration(self, payload, *, check_only=False):
         from ground_calibration_store import GroundCalibrationStore
         from ground_reference import normalize_calibration
         document = normalize_calibration(payload.get('calibration'))
@@ -576,6 +591,8 @@ class LocalPipelineController:
                 raise ValueError('输入已改变，请重新加载标定原图')
             if document['image_size'] != context['image_size']:
                 raise ValueError('标定原图尺寸不匹配')
+            if check_only:
+                return {'check_points': document['check_points'], 'accuracy_validated': False}
             result = GroundCalibrationStore(self.workspace).save(document, binding)
         return {'calibration': result, 'message': '已保存独立标定版本；下次分析加载。着地与准确性仍待核验。'}
 

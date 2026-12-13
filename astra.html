@@ -5,8 +5,11 @@
 <title>训练复盘 · Tennis Analyzer</title>
 <link rel="stylesheet" href="/static/css/student_picker.css">
 <link rel="stylesheet" href="/static/css/astra.css">
+<script src="/static/js/session_label.js" defer></script>
 <script src="/static/js/student_picker.js" defer></script>
 <script src="/static/js/growth.js" defer></script>
+<script src="/static/js/coach_workspace.js" defer></script>
+<script src="/static/js/retest_comparison.js" defer></script>
 <script src="/static/js/astra.js" defer></script>
 </head>
 <body>
@@ -32,21 +35,22 @@
 <div id="overview" hidden>
   <nav aria-label="复盘视图" class="tabs">
     <button data-view="review" aria-pressed="true">本场复盘</button>
+    <button data-view="coach" aria-pressed="false">教练待办</button>
+    <button id="editor-tab" data-view="editor" aria-pressed="false">整段核查与评分</button>
     <button data-view="growth" aria-pressed="false">学员成长</button>
-    <details id="tools"><summary>更多工具</summary><div>
-      <button data-view="editor" aria-pressed="false">整段核查与评分</button>
-      <button data-view="snapshot" aria-pressed="false">原始分析快照</button>
-    </div></details>
+    <button id="snapshot-tab" data-view="snapshot" aria-pressed="false">原始分析快照</button>
     <a id="report" target="_blank" rel="noopener" hidden>独立打开 ↗</a>
   </nav>
   <section id="summary" aria-label="当前采用的复盘结果"></section>
 </div>
 <section id="growth" hidden aria-label="学员成长记录"></section>
+<section id="coach-queue" hidden aria-label="教练待办"></section>
 <section id="advanced" hidden>
   <p id="context"></p>
   <iframe title="整段核查与原始分析" id="legacy"></iframe>
 </section>
 <section id="review">
+<div id="interrupted" class="block review-help" role="status" hidden></div>
 <div id="review-start" class="block" hidden><h2>GPT-6.3 Astra 视频复核</h2>
 <p>向 OpenAI 发送本场裁剪动作帧和数值进行动作校订、五维暂评和质检。画面仍可能识别个人，按 API 用量计费。</p>
 <button class="primary" id="run">发送本场动作帧并开始复核</button></div>
@@ -59,6 +63,7 @@
   <p id="notice" role="status"></p>
 </div>
 <div id="workspace" hidden>
+<div id="review-tasks" class="flex" aria-label="按待办筛选拍次" hidden></div>
 <div class="cols">
 <div class="left">
 <section class="media">
@@ -82,4 +87,34 @@
 </div>
 </section>
 </main>
+<dialog id="comparison" aria-labelledby="comparison-title">
+  <div class="bar-head"><h2 id="comparison-title">双场动作对照</h2>
+    <form method="dialog"><button autofocus>关闭对照</button></form></div>
+  <p id="comparison-info"></p>
+  <p id="comparison-status" role="status"></p>
+  <div id="comparison-view" hidden>
+    <div class="comparison-grid">
+      <section>
+        <div class="clip-label"><label for="before-case">基线录像</label><small id="before-date"></small></div>
+        <select id="before-case" aria-describedby="before-date"></select>
+        <video id="before-clip" muted playsinline aria-label="练习基线原片"></video>
+        <div class="bar-head"><output id="before-time"></output><a id="before-open" target="_blank" rel="noopener">查看基线拍 ↗</a></div>
+      </section>
+      <section>
+        <div class="clip-label"><label for="after-case">复测录像</label><small id="after-date"></small></div>
+        <select id="after-case" aria-describedby="after-date"></select>
+        <video id="after-clip" muted playsinline aria-label="复测原片"></video>
+        <div class="bar-head"><output id="after-time"></output><a id="after-open" target="_blank" rel="noopener">查看复测拍 ↗</a></div>
+      </section>
+    </div>
+    <input id="comparison-range" type="range" min="0" step="1" aria-label="按基线帧移动两场画面">
+    <div class="comparison-buttons">
+      <button type="button" id="comparison-play" class="primary">对齐慢放 · 0.5×</button>
+      <button type="button" id="comparison-prev">前一帧</button>
+      <button type="button" id="comparison-anchor">回到触球</button>
+      <button type="button" id="comparison-next">后一帧</button>
+    </div>
+    <small>以两拍触球为零点。逐帧时按基线原片的时间戳，取复测录像中最接近的可用帧。选拍只改变回看画面，复测仍按全部可比拍次取中位分。</small>
+  </div>
+</dialog>
 </body></html>

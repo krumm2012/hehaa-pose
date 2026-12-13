@@ -44,7 +44,17 @@ function rowMarkup(row,max){
     <div><strong>${focus|| (row.kind==="raw"?"待复核":note)}</strong>
       <small>${row.signed?"正式评分 "+row.signed+" 拍":focus?(action.planned?"已安排复测":"可建立复测"):"暂无签署评分"}</small></div>
     <a href="${reviewUrl(row.session_id,action?.position)}">${action?"回看第 "+action.position+" 拍":"查看复盘"} ↗</a></div>
-    ${row.retests.map(t=>`<p>${side[t.stroke]||"动作"} · ${dimensions[t.focus]}暂评中位数　${t.before}（${t.n_before} 拍）→ ${t.after}（${t.n_after} 拍）　<a href="${reviewUrl(t.target)}">${followUp[t.follow_up]} ↗</a><br>${escapeText(t.note)}</p>`).join("")}
+    ${row.retests.map(t=>`<div class="retest-outcome">
+      <span class="tag">${t.source==="manual"?"教练签分":"AI 暂评"}</span> ${side[t.stroke]||"动作"} · ${dimensions[t.focus]}
+      <b>中位分 ${t.before} → ${t.after} / 5</b><small>${t.n_before} 拍 → ${t.n_after} 拍 · ${followUp[t.follow_up]}</small>
+      <div class="comparison-links">
+        <button type="button" data-origin="${escapeText(row.session_id)}" data-pair="${escapeText(t.target)}"
+          data-position="${Number(t.position)}" data-revision="${escapeText(row.version_id)}"
+          data-plan="${escapeText(t.plan_id)}" data-binding="${escapeText(t.binding)}">双场对照</button>
+        <a href="${reviewUrl(row.session_id,t.position)}#practice-plan">基线练习 ↗</a>
+        <a href="${reviewUrl(t.target,t.target_position)}">复测录像 ↗</a></div>
+      ${t.target_timestamp?`<small class="target-date">复测录像　${dateText(t.target_timestamp)} · ${timeBasis({time_basis:t.target_time_basis})||"分析时间"}</small>`:""}
+      <p>${escapeText(t.note)}</p>${t.adjustment?`<p>调整为　${escapeText(t.adjustment)}</p>`:""}</div>`).join("")}
     <details class="runs"><summary>查看 ${countBy(row.runs,"versions")} 个版本</summary>
       ${row.runs.map(r=>`<div class="run" data-run="${escapeText(r.session_id)}" data-analyzed="${Number(r.timestamp)}"></div>`).join("")}
     </details></article>`;
@@ -52,7 +62,9 @@ function rowMarkup(row,max){
 
 function renderGrowth(data){
   const rows=data.sessions, retests=rows.flatMap(r=>r.retests);
-  const focusRow=rows.find(r=>r.drills.length), drill=focusRow?.drills[0];
+  const focusRow=rows.find(r=>r.drills.some(d=>d.planned))||rows.find(r=>r.drills.length);
+  const drill=focusRow?.drills.find(d=>d.planned)||focusRow?.drills[0];
+  const signed=retests.filter(t=>t.source==="manual").length;
   const max=Math.max(1,...rows.map(r=>r.count));
   const comparison="/player-compare?player_id="+encodeURIComponent(data.player_id);
   return `<div class="growth-title">
@@ -61,15 +73,16 @@ function renderGrowth(data){
     </div><a href="${comparison}">详细指标与历史管理 ↗</a></div>
     <div class="stats">${[["训练录像",rows.length+" 段",data.analyses+" 次分析，按原片去重"],
        ["记录挥拍",countBy(rows,"count")+" 拍","含待复核候选"],["人工签署评分",countBy(rows,"signed")+" 拍","与 AI 暂评分开"],
-       ["同条件复测",retests.length+" 次",retests.length?"按动作与训练重点对比":"尚无可比记录"]].map(([label,value,hint])=>
+       ["同条件复测",retests.length+" 次",retests.length?`签分 ${signed} 次 · AI 暂评 ${retests.length-signed} 次`:"尚无可比记录"]].map(([label,value,hint])=>
          `<div><small>${label}</small><strong>${value}</strong><small>${hint}</small></div>`).join("")}</div>
     ${data.unindexed||data.failed?`<p class="review-help">待同步 ${data.unindexed} 场，分析失败 ${data.failed} 场，均未计入。</p>`:""}
-    ${drill?`<section class="focus-card"><div><small>最近可用练习</small><h3>${dimensions[drill.focus]}</h3></div>
+    ${drill?`<section class="focus-card"><div><small>${drill.source==="manual"?"教练签分":"AI 暂评"} · ${drill.planned?"跟踪中":"可用练习"}</small><h3>${dimensions[drill.focus]}</h3></div>
        <div><p>${escapeText(drill.drill)}</p><small>复测标准　${escapeText(drill.check)}</small></div>
        <a href="${reviewUrl(focusRow.session_id,drill.position)}#practice-plan">${drill.planned?"查看任务":"安排复测"} →</a></section>`:""}
-    <div class="growth-title"><h3>训练时间线</h3><small>按训练时间倒序 · 优先采用画面 OSD（北京时间）</small></div>
+    <div class="growth-title"><h3>训练时间线</h3><small>按训练时间倒序 · 优先采用画面 OSD（北京时间）</small>
+      <a href="/astra?view=coach&scope=student&player_id=${encodeURIComponent(data.player_id)}">本学员待办 →</a></div>
     <section class="growth-list">${rows.map(r=>rowMarkup(r,max)).join("")||"<p>暂无训练记录</p>"}</section>
-    <p class="muted">同一原片的多次分析保留在版本记录里。只有同学员、同标定、同动作、同维度并确认喂球条件相同的复测，才显示前后暂评。</p>`;
+    <p class="muted">重复分析保留在版本记录里。仅比较同学员、同标定、同动作、同维度且喂球条件相同的不同录像。签分和 AI 暂评分开统计，分数变化不能单独证明训练效果。</p>`;
 }
 
 function updateAvatar(student, avatar){
