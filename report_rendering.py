@@ -841,29 +841,30 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         )
         biomechanics_content += ground_reference_html(event)
 
-        deepseek_advice = event.get("deepseek_advice") or {}
+        deepseek_advice = event.get("llm_advice") or event.get("deepseek_advice") or {}
+        provider_label = "GPT-6.3 Astra" if deepseek_advice.get("source") == "astra_sidecar" else "DeepSeek"
         deepseek_status = str(deepseek_advice.get("status") or "")
         deepseek_content = ""
         if deepseek_status == "ready" and deepseek_advice.get("message"):
             deepseek_content = (
-                '<div class="deepseek-advice"><span>DeepSeek旁路</span>'
+                f'<div class="deepseek-advice"><span>{provider_label}旁路</span>'
                 f'<strong>{html.escape(str(deepseek_advice["message"]))}</strong>'
                 f'<small>{int(deepseek_advice.get("latency_ms") or 0)} ms</small></div>'
             )
         elif deepseek_status == "pending":
             deepseek_content = (
-                '<div class="deepseek-advice pending"><span>DeepSeek旁路</span>'
+                f'<div class="deepseek-advice pending"><span>{provider_label}旁路</span>'
                 '<strong>分析中…</strong></div>'
             )
         elif deepseek_status == "skipped":
             deepseek_content = (
-                '<div class="deepseek-advice unavailable"><span>DeepSeek旁路</span>'
+                f'<div class="deepseek-advice unavailable"><span>{provider_label}旁路</span>'
                 '<small>本次已跳过，本地建议继续生效</small></div>'
             )
         elif deepseek_status in {"failed", "unavailable"}:
             deepseek_content = (
-                '<div class="deepseek-advice unavailable"><span>DeepSeek旁路</span>'
-                '<strong>本地建议已生效</strong></div>'
+                f'<div class="deepseek-advice unavailable"><span>{provider_label}旁路</span>'
+                '<strong>未获得旁路建议，保留本地结果</strong></div>'
             )
 
         warnings = ", ".join((event.get("quality_flags") or {}).get("warnings") or []) or "none"

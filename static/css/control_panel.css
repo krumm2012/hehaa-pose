@@ -1080,3 +1080,47 @@
       .preview-stage { min-height: 260px; }
       .preview-footer { grid-template-columns: 1fr; }
     }
+
+.upload-feedback { display:flex; align-items:center; gap:10px; font-size:13px; line-height:1.55; }
+#video-upload-status { overflow-wrap:anywhere; }
+#video-upload-status[data-error] { color:#ffb89e; }
+#retry-upload { flex:none; padding:6px 10px; color:var(--cyan); }
+#video-context { display:grid; gap:7px; margin-top:8px; min-width:0; }
+#video-context select { width:100%; min-width:0; }
+#video-context [role=status] { font-size:12px; color:var(--cyan); line-height:1.5; }
+#video-context [role=status]:empty { display:none; }
+#video-context #history-check { color:var(--yellow, #ffdc60); }
+#video-context button { padding:7px 10px; }
+
+/* Desktop coaching controls and inline student enrollment */
+.coach-row { display:flex; align-items:center; justify-content:space-between; gap:12px; min-width:0; }
+.coach-row label, .review-switch { margin:0; font-size:13px; color:var(--text); letter-spacing:0; text-transform:none; }
+.coach-row select { width:54%; height:34px; font-size:13px; }
+.local-limit { margin:12px 0; }
+.remote-coach { padding:13px; border:1px solid #30485e; border-radius:10px; background:#0d1925; }
+.remote-coach h4 { margin:0; color:var(--text); font-size:14px; }
+.remote-coach h4 + span { font-size:11px; color:#a5bbd3; }
+.remote-coach .coach-row + .coach-row { margin-top:10px; }
+.remote-coach p { margin:6px 0 0; color:#a4b6ca; font-size:12px; line-height:1.6; }
+.remote-coach p.warning { color:#f8cf77; }
+.review-switch { margin-top:12px; border-top:1px solid var(--line); padding-top:12px; cursor:pointer; }
+.review-switch input { appearance:none; margin:0; padding:2px; width:38px; height:22px; flex:none;
+  border:1px solid #52677e; border-radius:12px; background:#34475b; cursor:pointer; }
+.review-switch input::after { content:""; display:block; width:16px; height:16px; border-radius:50%; background:white; }
+.review-switch input:checked { background:var(--yellow); border-color:var(--yellow); }
+.review-switch input:checked::after { transform:translateX(16px); background:#141924; }
+.review-switch input:disabled { opacity:.55; cursor:not-allowed; }
+.review-switch input:focus-visible, #player-dialog :focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
+#player-dialog { width:min(390px,calc(100vw - 32px)); padding:22px; border:1px solid #364964;
+  color:var(--text); background:var(--panel); box-shadow:var(--shadow); border-radius:15px; }
+#player-dialog::backdrop { background:rgb(0 5 14 / .7); }
+#player-dialog h2 { font-size:18px; margin:0 0 18px; }
+#player-dialog label { font-size:13px; text-transform:none; letter-spacing:0; }
+#player-bind-row { margin-top:14px; }
+#player-bind { flex:none; }
+#player-error { font-size:13px; color:#ff9b9f; margin:12px 0; }
+.player-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:20px; }
+.remote-slot:empty { display:none; }
+.swing-coach-box.remote-advice { background:#0c202a; border-color:#274457; }
+.remote-advice .coach-label { text-transform:none; color:#75d6ec; }
+.remote-advice small { margin-left:auto; color:#a2b8ca; }

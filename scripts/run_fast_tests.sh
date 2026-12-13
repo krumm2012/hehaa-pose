@@ -18,6 +18,10 @@ echo "[3/3] Running fast Python unit tests..."
 "$PYTHON_BIN" -m unittest \
   test_local_control_panel.py \
   test_control_panel_preparation.py \
+  test_video_context.py \
+  test_recording_time.py \
+  test_control_panel_p0.py \
+  test_calibrate_mirror.py \
   test_control_racket_models.py \
   test_coreml_rgb_runtime.py \
   test_resident_coreml.py \
@@ -48,6 +52,9 @@ echo "[3/3] Running fast Python unit tests..."
   test_pipeline_runtime_optimizations.py \
   test_reader_runtime.py \
   test_realtime_swing_runtime.py \
+  test_realtime_coach_providers.py \
+  test_deepseek_realtime_coach.py \
+  test_deepseek_evidence_view.py \
   test_processed_video_display.py \
   test_queued_video_display.py \
   test_pipeline_performance_controls.py \

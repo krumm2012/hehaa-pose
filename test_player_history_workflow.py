@@ -11,6 +11,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import cv2
+import numpy as np
 
 from http.server import ThreadingHTTPServer
 from local_control_panel import LocalPipelineController, create_handler
@@ -45,7 +47,7 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         place = self.root / "data" / "analysis_results" / "control_panel" / session_id
         place.mkdir(parents=True)
         (place / "clip.mp4").write_bytes(b"fixture video")
-        (place / "snapshot.jpg").write_bytes(b"fixture image")
+        cv2.imwrite(str(place / "snapshot.jpg"), np.full((160, 240, 3), 90, np.uint8))
         (place / "test_swing_report.html").write_text("<h1>训练报告</h1>", encoding="utf-8")
         (place / "test_swing_events.json").write_text(json.dumps({
             "session": {"session_id": session_id},
@@ -333,6 +335,61 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         self.assertEqual(len(db.list_coach_reviews(self.player)), 1)
         self.assertEqual(self.history(scope="project")["entries"][0]["session_id"], sessions["reappeared"])
 
+    def test_legacy_avatar_upgrades_once_and_stops_serving_after_reassignment(self):
+        first, second = "demo_original", "demo_verified"
+        folder = self.session(first, "Forehand")
+        self.session(second, "Forehand")
+        self.controller.list_sessions()
+        for sid in (first, second):
+            self.controller.assign_session_player(dict(session_id=sid, player_id=self.player))
+        workflow = self.controller.training_history
+        with workflow.db._connect() as conn:
+            conn.execute("INSERT INTO player_history_avatars VALUES (?,?)", (self.player, first))
+        path = "/api/players/training-history/avatar"
+        body = dict(session_id=second, player_id=self.player, only_missing=True)
+        photo = self.request(path, body=body)
+        self.assertEqual(photo["session_id"], first)
+        (folder / "snapshot.jpg").unlink()
+        with patch("control_panel.avatar.avatar_jpeg", side_effect=AssertionError("unexpected overwrite")):
+            self.assertEqual(self.request(path, body=body), photo)
+        self.assertEqual(self.history()["player"]["avatar"], photo)
+        self.assertEqual(self.request("/api/players/growth", {"player_id":self.player})["avatar"], photo)
+        self.assertTrue(all(row["avatar"] == photo for row in self.request("/api/sessions")))
+        url = f"http://127.0.0.1:{self.server.server_port}" + photo["url"]
+        with urlopen(url, timeout=3) as result:
+            self.assertIn("no-store", result.headers["Cache-Control"])
+            self.assertEqual(result.headers["Content-Type"], "image/jpeg")
+            raw = result.read()
+            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(max(image.shape), 192)
+        with workflow.db._connect() as conn:
+            self.assertEqual(conn.execute("SELECT jpeg FROM player_avatar_images").fetchone()[0], raw)
+        with self.assertRaises(HTTPError) as forbidden:
+            urlopen(Request(url, headers={"Sec-Fetch-Site":"cross-site"}), timeout=3)
+        self.assertEqual(forbidden.exception.code, 403)
+        self.controller.assign_session_player(dict(session_id=first, player_id=self.other))
+        self.assertIsNone(self.history()["player"]["avatar"])
+        with self.assertRaises(HTTPError) as missing:
+            urlopen(url, timeout=3)
+        self.assertEqual(missing.exception.code, 404)
+        with workflow.db._connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM player_avatar_images").fetchone()[0], 0)
+
+    def test_changing_owner_while_extracting_cannot_save_the_wrong_portrait(self):
+        self.session("example", "Forehand")
+        self.controller.list_sessions()
+        body = dict(player_id=self.player, session_id="example")
+        self.controller.assign_session_player(body)
+
+        def change_owner(*args):
+            self.controller.assign_session_player(dict(body, player_id=self.other))
+            return b"stale"
+
+        with patch("control_panel.avatar.avatar_jpeg", side_effect=change_owner):
+            with self.assertRaisesRegex(ValueError, "归属已变化"):
+                self.controller.training_history.set_avatar(body)
+        self.assertEqual(self.controller.training_history.avatars(), {})
+
     def test_pending_association_and_avatar_keep_identity_and_metrics(self):
         anchor = "demo_20261128T100000Z_anchor"
         nearby = "demo_20261128T101000Z_candidate"
@@ -357,7 +414,8 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
             self.request("/api/players/training-history/avatar", body=body)
         self.request("/api/players/training-history/assign", body=body)
         avatar = self.request("/api/players/training-history/avatar", body=body)
-        self.assertTrue(avatar["url"].endswith("snapshot.jpg"))
+        self.assertTrue(avatar["url"].startswith("/api/players/avatar?"))
+        self.assertEqual(avatar["session_id"], nearby)
         with self.assertRaises(HTTPError):
             self.request("/api/players/training-history/assign",
                          body={"session_id": nearby, "player_id": self.other})

@@ -21,7 +21,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
   const confirmTarget = byId("history-confirm-target");
   const scopeButtons = Array.from(document.querySelectorAll("[data-history-scope]"));
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {
-    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", timeZoneName: "short",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second:"2-digit", timeZone:"Asia/Shanghai", hour12:false,
   });
   const numberFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
   let catalogueRequest = 0;
@@ -68,7 +68,11 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
   }
 
   function showImage(container, value, alt, fallback) {
-    const url = artifactUrl(value);
+    let url = artifactUrl(value);
+    if (typeof value === "string" && value.startsWith("/api/players/avatar?")) {
+      const photo = new URL(value, window.location.origin);
+      if (photo.searchParams.get("player_id") === state.playerId) url = photo.href;
+    }
     container.textContent = fallback;
     if (!url) return;
     const picture = element("img");
@@ -83,13 +87,15 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
 
   function historyTime(record) {
     const date = new Date(Number(record.timestamp) * 1000);
+    const basis = {osd:"OSD",osd_inferred:"OSD 回推",analysis:"分析时间"}[record.time_basis];
     return Number(record.timestamp) > 0 && Number.isFinite(date.getTime())
-      ? dateFormat.format(date) : (record.display_time || record.created_at || "时间未知");
+      ? [dateFormat.format(date),basis].filter(Boolean).join(" · ") : (record.display_time || record.created_at || "时间未知");
   }
 
   function sourceLabel(value) {
     if (typeof value !== "string" || !value.trim()) return "";
     if (value.includes("://")) return "相机录像";
+    if(/^[a-f0-9]{32}\.\w+$/i.test(value))return "本地录像";
     return value.split(/[\\/]/).pop() || "";
   }
 
@@ -229,8 +235,8 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
         purgeAll.hidden = false;
       }
       const hint = scope === "unassigned" ? (playerId && playerId !== "default"
-        ? "相近的分析时间仅供参考。请核对截图后确认学员。" : "先选择具体学员，再核对待认领训练。") : "";
-      status.textContent = [`共 ${total} 场 · 显示本地分析时间`, hint].filter(Boolean).join(" · ");
+        ? "时间接近仅供参考。请核对截图后确认学员。" : "先选择具体学员，再核对待认领训练。") : "";
+      status.textContent = [`共 ${total} 条记录 · 含不同分析版本，不受动作和日期筛选影响 · 北京时间`, hint].filter(Boolean).join(" · ");
       entriesList.replaceChildren(...records.map(renderRow));
       entriesList.scrollTop = 0;
       entriesList.hidden = false;
@@ -386,6 +392,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
       : `${historyTime(entry)} · ${sourceLabel(entry.source_name) || entry.session_id}`;
     const notice = byId("history-confirm-notice");
     const notices = {
+      avatar: "优先从本场原片截取单人头像，无法裁剪时使用训练截图。缩略图仅保存在本机数据库。",
       purge: "记录将从当前数据库永久删除，无法在页面恢复。",
       delete: "记录会移到「已删除」并移出日常统计。原有文件和逐拍数据会保留，可以恢复。",
       "restore-archive": "恢复会话并重建逐拍指标索引。未分配的记录可在「待认领」指定学员。同源视频仍按去重设置统计。",
@@ -412,7 +419,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
     confirmError.hidden = true;
     confirmSubmit.disabled = reassign;
     confirmSubmit.textContent = {
-      assign: `确认归属给${player?.display_name ?? ""}`, avatar: "使用该截图作为头像",
+      assign: `确认归属给${player?.display_name ?? ""}`, avatar: "保存本场头像",
       delete: "确认删除", restore: "确认恢复", purge: "确认彻底删除", reassign: "确认重新指定",
       "restore-archive": "确认恢复并入库",
     }[action];

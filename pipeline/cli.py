@@ -164,7 +164,10 @@ def build_argument_parser():
                         help='每次挥拍输出建议数上限，范围 1-3，默认 3')
     parser.add_argument('--realtime-coach-min-confidence', type=float, default=None,
                         help='采用生物力学指标的最低置信度，范围 0-1，默认 0.45')
-    parser.add_argument('--deepseek-coach', action='store_true',
+    coach_provider = parser.add_mutually_exclusive_group()
+    coach_provider.add_argument('--llm-coach', choices=['off', 'astra', 'deepseek'],
+                                help='逐拍异步旁路，仅发送结构化动作数据，不发送视频')
+    coach_provider.add_argument('--deepseek-coach', action='store_true',
                         help='异步调用 DeepSeek V4 Flash 生成旁路指导；本地建议不等待')
     parser.add_argument('--deepseek-model',
                         help='DeepSeek 模型名，默认 deepseek-v4-flash')
@@ -310,7 +313,8 @@ def main_cli(argv=None, pipeline_cls=None):
         realtime_coach_max_suggestions=args.realtime_coach_max_suggestions,
         realtime_coach_min_confidence=args.realtime_coach_min_confidence,
         deepseek_coach_options={
-            'enabled': args.deepseek_coach,
+            'provider': args.llm_coach,
+            'enabled': args.deepseek_coach or args.llm_coach in ('astra', 'deepseek'),
             'model': args.deepseek_model,
             'base_url': args.deepseek_base_url,
             'api_key_env': args.deepseek_api_key_env,

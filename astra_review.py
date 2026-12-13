@@ -9,6 +9,7 @@ from pathlib import Path
 from analysis_metric_delivery import normalize_swing_event_for_delivery
 from astra_evidence import cases_for, digest, frame_fact, geometry_key, manifest_path, read_session, visual_evidence
 from astra_protocol import ask, qualified_metrics
+from control_panel.recording_time import training_time
 from manual_annotation_contract import require_manual_frame_id
 from manual_review_workflow import (_atomic_json, _load_json, _sha256_json, _REVIEW_LOCK,
                                     _review_source_revision, derive_manual_coach_events,
@@ -477,7 +478,7 @@ def train(directory, payload, session, target=None):
         training = item.get('training')
         if not training or training['player_id'] != session['player_id'] or target['player_id'] != session['player_id']:
             raise ValueError('请选择同一学员已登记的训练任务')
-        if (session['session_id'] == target['session_id'] or target['timestamp'] <= session['timestamp']
+        if (session['session_id'] == target['session_id'] or training_time(target) <= training_time(session)
                 or payload.get('same_conditions') is not True):
             raise ValueError('请确认相同喂球条件并选择后续场次')
         other_dir = directory.parent / target['session_id']

@@ -159,8 +159,10 @@ def _scaled_points(
     points: Any,
     configured_size: FrameSize,
     frame_size: FrameSize,
+    *,
+    exclusion: bool = False,
 ) -> Tuple[Point, ...]:
-    if not isinstance(points, list) or len(points) != 4:
+    if not isinstance(points, list) or (len(points) < 3 if exclusion else len(points) != 4):
         return ()
     source_width, source_height = configured_size
     target_width, target_height = frame_size
@@ -278,7 +280,7 @@ def resolve_roi_stream_profile(
     for item in raw_exclusions:
         raw_pts = item.get("points") if isinstance(item, dict) else item
         if raw_pts and len(raw_pts) >= 3:
-            scaled = _scaled_points(raw_pts, configured_size, frame_size)
+            scaled = _scaled_points(raw_pts, configured_size, frame_size, exclusion=True)
             if scaled:
                 parsed_exclusions.append(scaled)
 

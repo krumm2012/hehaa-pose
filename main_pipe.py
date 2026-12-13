@@ -421,6 +421,11 @@ class MultiprocessPipeline:
         )
         deepseek_cfg = realtime_cfg.get('deepseek') or {}
         deepseek_overrides = deepseek_coach_options or {}
+        provider = deepseek_overrides.get('provider')
+        if provider is None:
+            provider = 'deepseek' if deepseek_overrides.get('enabled') or deepseek_cfg.get('enabled') else 'off'
+        if provider not in ('off', 'astra', 'deepseek'):
+            raise ValueError('不支持的逐拍旁路模型')
 
         def deepseek_option(name, default):
             override = deepseek_overrides.get(name)
@@ -429,10 +434,8 @@ class MultiprocessPipeline:
             return deepseek_cfg.get(name, default)
 
         self.deepseek_coach_options = {
-            'enabled': bool(
-                deepseek_overrides.get('enabled', False)
-                or deepseek_cfg.get('enabled', False)
-            ),
+            'enabled': provider != 'off',
+            'provider': provider,
             'model': str(deepseek_option('model', 'deepseek-v4-flash')),
             'base_url': str(
                 deepseek_option('base_url', 'https://api.deepseek.com')
@@ -451,6 +454,10 @@ class MultiprocessPipeline:
                 max(1, int(deepseek_option('max_chars', 15))),
             ),
         }
+        if provider == 'astra':
+            from astra_transport import MODEL
+            self.deepseek_coach_options.update(model=MODEL, api_key_env='OPENAI_API_KEY',
+                                               base_url=None, timeout_seconds=15.0)
         coach_tts_cfg = realtime_cfg.get('coach_tts') or {}
         coach_tts_overrides = coach_tts_options or {}
 
@@ -673,6 +680,8 @@ class MultiprocessPipeline:
         self.rd_done = mp.Event()
         self.inf_done = mp.Event()
         self.dropped_stale_frames = mp.Value('i', 0)
+        # Single reader writes once on exit, parent consumes after join.
+        self.recording_clock = mp.RawArray('q', 3) if self.evidence_manifest else None
 
     def _open_capture(self):
         if not self.is_stream_source:

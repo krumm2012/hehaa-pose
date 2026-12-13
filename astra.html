@@ -3,14 +3,28 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>训练复盘 · Tennis Analyzer</title>
+<link rel="stylesheet" href="/static/css/student_picker.css">
 <link rel="stylesheet" href="/static/css/astra.css">
+<script src="/static/js/student_picker.js" defer></script>
 <script src="/static/js/growth.js" defer></script>
 <script src="/static/js/astra.js" defer></script>
 </head>
 <body>
 <header><div class="wrap top">
   <a href="/">← 控制台</a><strong>训练复盘</strong>
-  <div class="session-field"><label for="session">训练场次</label><select id="session"></select></div>
+  <div class="session-field">
+    <label for="student-trigger" id="student-label">学员</label>
+    <div class="student-picker">
+      <select id="student" hidden aria-label="当前学员"></select>
+      <button type="button" id="student-trigger" role="combobox" aria-expanded="false"
+              aria-controls="student-list" aria-labelledby="student-label student-name" disabled>
+        <span id="student-avatar" class="student-avatar" aria-hidden="true" hidden></span>
+        <span id="student-name">选择学员</span>
+      </button>
+      <div id="student-list" role="listbox" aria-labelledby="student-label" hidden></div>
+    </div>
+    <label for="session" id="session-label">训练场次</label><select id="session"></select>
+  </div>
   <button id="reload">刷新</button>
 </div></header>
 <main class="wrap">
@@ -39,7 +53,11 @@
 <div id="reassess-panel" class="rerun" hidden><div><b id="reassess-title"></b>
 <small>保留人工帧号和动作，只重新评估与质检。向 OpenAI 发送相关裁剪帧和数值，画面可能识别个人，按 API 用量计费。</small></div>
 <button class="primary" id="reassess">按修订重新评估</button></div>
-<div class="flex notice-row"><button id="drill-link" hidden></button><p id="notice" role="status"></p></div>
+<div class="flex notice-row" id="review-tools">
+  <button id="drill-link" type="button" aria-controls="video" hidden></button>
+  <button id="practice-link" type="button" aria-controls="practice-plan" hidden></button>
+  <p id="notice" role="status"></p>
+</div>
 <div id="workspace" hidden>
 <div class="cols">
 <div class="left">
@@ -47,6 +65,7 @@
 <video controls playsinline id="video" preload="metadata"></video>
 <p id="media-error" hidden></p>
 <div id="transport">
+<div id="replay-status" role="status" hidden></div>
 <div class="controls"><button id="prev" aria-label="上一帧">−1 帧</button><strong id="time"></strong><button id="next" aria-label="下一帧">+1 帧</button></div>
 <div id="anchors" class="flex"></div>
 <details id="evidence"><summary>查看证据帧</summary><div id="frames" class="flex"></div></details>

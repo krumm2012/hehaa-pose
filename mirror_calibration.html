@@ -402,12 +402,12 @@
       <div style="display:flex;align-items:center;gap:6px;">
         <span style="font-size:12px;color:var(--muted);">标定机位:</span>
         <select id="streamSelector" class="btn" style="padding:5px 8px;font-size:12px;color:var(--cyan);background:var(--panel-2);font-weight:600;">
-          <option value="court01-main">Court 01 Main Camera</option>
+          <option value="">等待绑定机位</option>
         </select>
       </div>
       <button class="btn" id="btnReset" title="重新从配置文件加载">🔄 重载已保存</button>
       <button class="btn" id="btnPreset" title="重置为默认镜面区域">🎯 恢复推荐预设</button>
-      <button class="btn btn-success" id="btnSave">💾 保存配置到 roi_config.yaml</button>
+      <button class="btn btn-success" id="btnSave" disabled>保存机位标定</button>
     </div>
   </header>
 
@@ -532,6 +532,7 @@
       </div>
 
       <div class="card">
+        <div id="bindingNote" role="status" style="font-size:12px;line-height:1.6;color:var(--cyan)"></div>
         <div class="card-title">
           <span id="pointsListTitle">镜面顶点坐标 (归一化 0~1)</span>
           <button class="btn" style="padding:2px 8px;font-size:11px;" id="btnClearPoints">清空重描</button>
@@ -560,14 +561,13 @@
       currentFrameIndex: 0,
       currentImage: null,
       activeMode: 'mirror', // 'mirror' | 'mask'
-      currentStreamId: 'court01-main',
+      currentStreamId: '',
       streams: [],
       maskEnabled: true,
       previewMode: 'back', // 'back' | 'sbs'
       isPlaying: false,
       playbackTimer: null,
       serverPreviewDebounceTimer: null,
-      isFetchingServerPreview: false,
       lastServerPreviewUrl: null,
       mirrorPoints: [
         { x: 0.2708, y: 0.4593, label: 'P1 (左下)' },
@@ -602,58 +602,72 @@
       setTimeout(() => toastBox.classList.remove('show'), 3000);
     }
 
+    const panelMode = location.pathname.includes('mirror');
+    const contextId = new URLSearchParams(location.search).get('context_id');
+    const saveButton = document.getElementById('btnSave');
+    const bindingNote = document.getElementById('bindingNote');
+    let token = '', initTurn = 0, frameTurn = 0, previewTurn = 0;
+    const postHeaders = () => ({'Content-Type':'application/json', ...(panelMode ? {'X-Control-Token':token} : {})});
+    const binding = () => ({stream_id:state.currentStreamId, context_id:contextId});
+    function bindingError(message) {
+      stopPlayback();
+      state.ready = false;
+      saveButton.disabled = true;
+      bindingNote.textContent = message;
+      document.getElementById('videoNameBadge').textContent = '请从控制台重新打开标定';
+      showToast(message, false);
+    }
+
     async function init(targetStreamId = null) {
+      const turn = ++initTurn;
+      ++frameTurn;
+      ++previewTurn;
+      stopPlayback();
+      state.ready = false;
+      state.currentImage = null;
+      saveButton.disabled = true;
+      state.mirrorPoints = [];
+      state.maskPoints = [];
+      mctx.clearRect(0,0,mainCanvas.width,mainCanvas.height);
+      pctx.clearRect(0,0,previewCanvas.width,previewCanvas.height);
       try {
-        const queryId = targetStreamId || state.currentStreamId;
-        const res = await fetch(queryId ? `/api/info?stream_id=${encodeURIComponent(queryId)}` : '/api/info');
+        if (panelMode && !contextId) throw Error('请从控制台选择原片和机位后打开标定页');
+        const query = new URLSearchParams(panelMode ? {context_id:contextId} :
+          {stream_id:targetStreamId || state.currentStreamId});
+        const res = await fetch('/api/info?' + query, {cache:'no-store'});
         const data = await res.json();
-        state.width = data.width || 2560;
-        state.height = data.height || 1440;
-        state.totalFrames = data.total_frames || 250;
-        state.videoPath = data.video_path || '';
-        document.getElementById('videoNameBadge').innerText = state.videoPath.split('/').pop() || '40.26.mp4';
-        
-        document.getElementById('frameSlider').max = state.totalFrames - 1;
-        document.getElementById('frameInput').max = state.totalFrames - 1;
-        document.getElementById('frameTotalText').innerText = `/ ${state.totalFrames}`;
-
-        // 渲染机位下拉选单
-        const mcfg = data.current_config || {};
-        if (mcfg.available_streams && mcfg.available_streams.length > 0) {
-          state.streams = mcfg.available_streams;
-          const sel = document.getElementById('streamSelector');
-          sel.innerHTML = state.streams.map(s => 
-            `<option value="${s.stream_id}">${s.label || s.stream_id}</option>`
-          ).join('');
-          if (mcfg.stream_id) {
-            sel.value = mcfg.stream_id;
-            state.currentStreamId = mcfg.stream_id;
-          }
-        }
-
-        // 恢复镜面多边形点位
-        if (mcfg.polygon && mcfg.polygon.length >= 4) {
-          state.mirrorPoints = mcfg.polygon.slice(0, 4).map((pt, i) => ({
-            x: pt[0], y: pt[1], label: `P${i+1}`
-          }));
-        }
-        // 恢复正面人像屏蔽点位
-        if (mcfg.mask_polygon && mcfg.mask_polygon.length >= 4) {
-          state.maskPoints = mcfg.mask_polygon.slice(0, 4).map((pt, i) => ({
-            x: pt[0], y: pt[1], label: `M${i+1}`
-          }));
-          state.maskEnabled = true;
-        } else {
-          state.maskEnabled = false;
-        }
+        if (!res.ok) throw Error(data.error || '标定来源不可用');
+        if (panelMode) token = (await (await fetch('/api/config',{cache:'no-store'})).json()).token;
+        if (turn !== initTurn) return;
+        state.width = data.width;
+        state.height = data.height;
+        state.totalFrames = data.total_frames;
+        state.historical = data.historical;
+        state.videoPath = data.video_path;
+        const badge = document.getElementById('videoNameBadge');
+        badge.textContent = panelMode ? (data.historical ? '历史标定 · 只读' : data.source_sha256.slice(0,10)) :
+          state.videoPath.split('/').pop();
+        badge.title = state.videoPath;
+        bindingNote.textContent = data.width + ' × ' + data.height + ' · ' +
+          (data.historical ? '历史配置仅供核对。请在控制台切换至当前配置后编辑。' :
+            '白色虚线为原边界。保存只更新所选机位。');
+        for (const id of ['frameSlider','frameInput']) document.getElementById(id).max = state.totalFrames - 1;
+        document.getElementById('frameTotalText').innerText = '/ ' + state.totalFrames;
+        const mcfg = state.original = data.current_config || {};
+        const sel = document.getElementById('streamSelector');
+        sel.replaceChildren(...(mcfg.available_streams || []).map(s => new Option(s.label || s.stream_id,s.stream_id)));
+        sel.disabled = panelMode;
+        sel.value = state.currentStreamId = mcfg.stream_id || '';
+        const points = (items, prefix) => (items || []).map(([x,y],i) => ({x,y,label:prefix+(i+1)}));
+        state.mirrorPoints = points(mcfg.polygon, 'P');
+        state.maskPoints = points(mcfg.mask_polygon, 'M');
+        state.maskEnabled = state.maskPoints.length >= 3;
         document.getElementById('chkMaskEnabled').checked = state.maskEnabled;
-
         renderPointsList();
+        state.ready = true;
         loadFrame(0);
       } catch (err) {
-        console.error('Init error:', err);
-        showToast('加载配置失败，使用默认标定坐标', false);
-        loadFrame(0);
+        if (turn === initTurn) bindingError(err.message);
       }
     }
 
@@ -665,17 +679,32 @@
     }
 
     async function loadFrame(index) {
+      if (!state.ready) return;
+      const turn = ++frameTurn;
+      ++previewTurn;
+      state.loadingFrame = true;
+      saveButton.disabled = true;
       state.currentFrameIndex = index;
       document.getElementById('frameInput').value = index;
       document.getElementById('frameSlider').value = index;
       const img = new Image();
-      img.src = `/api/frame?index=${index}&t=${Date.now()}`;
       img.onload = () => {
+        if (turn !== frameTurn) return;
+        if (img.naturalWidth !== state.width || img.naturalHeight !== state.height) {
+          bindingError('画面尺寸与标定不符，请重新选择');
+          return;
+        }
+        state.loadingFrame = false;
         state.currentImage = img;
+        saveButton.disabled = !!state.historical || state.saving;
         resizeCanvas();
         drawMain();
         drawPreview();
       };
+      img.onerror = () => {
+        if (turn === frameTurn) bindingError('标定画面不可用或已变化，请从控制台重新打开');
+      };
+      img.src = '/api/frame?' + new URLSearchParams({index, context_id:contextId || '', t:Date.now()});
     }
 
     function resizeCanvas() {
@@ -706,6 +735,18 @@
       mctx.clearRect(0, 0, mainCanvas.width, mainCanvas.height);
       mctx.drawImage(state.currentImage, 0, 0, mainCanvas.width, mainCanvas.height);
 
+      mctx.save();
+      mctx.setLineDash([12,10]);
+      mctx.lineWidth = 3;
+      mctx.strokeStyle = 'white';
+      for (const outline of [state.original?.polygon, state.original?.mask_polygon]) {
+        if (!outline?.length) continue;
+        mctx.beginPath();
+        outline.forEach(([x,y],i) => mctx[i?'lineTo':'moveTo'](x*state.width,y*state.height));
+        mctx.closePath();
+        mctx.stroke();
+      }
+      mctx.restore();
       // 1. 绘制镜面边界 (Cyan)
       if (state.mirrorPoints.length >= 3) {
         mctx.beginPath();
@@ -803,8 +844,8 @@
     }
 
     async function fetchServerPreview() {
-      if (state.isFetchingServerPreview || state.mirrorPoints.length < 4) return;
-      state.isFetchingServerPreview = true;
+      if (!state.ready || state.loadingFrame || state.mirrorPoints.length < 4) return;
+      const turn = ++previewTurn;
       try {
         const xs = state.mirrorPoints.map(p => p.x);
         const ys = state.mirrorPoints.map(p => p.y);
@@ -822,36 +863,19 @@
           ? state.maskPoints.map(p => [parseFloat(p.x.toFixed(4)), parseFloat(p.y.toFixed(4))])
           : [];
 
-        const targetUrl = window.location.pathname.includes('mirror') ? '/api/preview_backview' : '/api/mirror/preview_backview';
-        let res = await fetch(targetUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            frame_index: state.currentFrameIndex,
-            reflection_roi: roi,
-            polygon: polygon,
-            mask_polygon: maskPolygon,
-            mode: state.previewMode
-          })
+        const res = await fetch('/api/preview_backview', {
+          method:'POST', headers:postHeaders(),
+          body:JSON.stringify({...binding(),frame_index:state.currentFrameIndex,reflection_roi:roi,
+            polygon,mask_polygon:maskPolygon,mode:state.previewMode})
         });
-        if (!res.ok && targetUrl === '/api/preview_backview') {
-          res = await fetch('/api/mirror/preview_backview', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              frame_index: state.currentFrameIndex,
-              reflection_roi: roi,
-              polygon: polygon,
-              mask_polygon: maskPolygon,
-              mode: state.previewMode
-            })
-          });
-        }
+        if (turn !== previewTurn) return;
+        if (!res.ok) throw Error((await res.json()).error || '预览失败');
         if (res.ok) {
           const blob = await res.blob();
           const imgUrl = URL.createObjectURL(blob);
           const sImg = new Image();
           sImg.onload = () => {
+            if (turn !== previewTurn) return URL.revokeObjectURL(imgUrl);
             previewCanvas.width = sImg.width;
             previewCanvas.height = sImg.height;
             pctx.clearRect(0, 0, sImg.width, sImg.height);
@@ -867,13 +891,12 @@
           sImg.src = imgUrl;
         }
       } catch (err) {
-        console.warn('Server preview error:', err);
-      } finally {
-        state.isFetchingServerPreview = false;
+        if (turn === previewTurn) showToast(err.message, false);
       }
     }
 
     function drawPreview() {
+      ++previewTurn;
       if (!state.currentImage || state.mirrorPoints.length < 4) return;
       const isSBS = state.previewMode === 'sbs';
       const targetW = isSBS ? 1080 : 540;
@@ -1022,6 +1045,7 @@
     }
 
     function startPlayback() {
+      if (!state.ready || state.totalFrames <= 1) return;
       state.isPlaying = true;
       const btn = document.getElementById('btnPlayPause');
       if (btn) {
@@ -1029,6 +1053,7 @@
         btn.classList.add('btn-primary');
       }
       state.playbackTimer = setInterval(() => {
+        if (state.loadingFrame) return;
         const next = (state.currentFrameIndex + 1) % state.totalFrames;
         jumpTo(next);
       }, 45);
@@ -1248,7 +1273,6 @@
 
     document.getElementById('btnReset').addEventListener('click', () => {
       init();
-      showToast('已重载当前配置文件');
     });
 
     document.getElementById('btnClearPoints').addEventListener('click', () => {
@@ -1280,6 +1304,12 @@
 
     // 保存配置
     async function saveConfig() {
+      if (!state.ready || state.historical || state.loadingFrame || state.saving || !state.currentImage) return;
+      stopPlayback();
+      if (state.maskEnabled && state.maskPoints.length < 3) {
+        showToast('请补全屏蔽区或关闭人像屏蔽', false);
+        return;
+      }
       if (state.mirrorPoints.length < 4) {
         showToast('请至少标注 4 个镜面边界角点 (P1~P4)', false);
         return;
@@ -1300,25 +1330,26 @@
         ? state.maskPoints.map(p => [parseFloat(p.x.toFixed(4)), parseFloat(p.y.toFixed(4))])
         : [];
 
+      state.saving = saveButton.disabled = true;
       try {
         const res = await fetch('/api/save_config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            stream_id: state.currentStreamId,
-            reflection_roi: roi,
-            polygon: polygon,
-            mask_polygon: maskPolygon
-          })
+          method:'POST', headers:postHeaders(),
+          body:JSON.stringify({...binding(), reflection_roi:roi, polygon, mask_polygon:maskPolygon})
         });
         const ret = await res.json();
-        if (ret.success) {
-          showToast(`✅ 机位 [${ret.stream_id || state.currentStreamId}] 镜面与人像屏蔽已成功保存！`);
-        } else {
-          showToast(`保存失败: ${ret.error || '未知错误'}`, false);
+        if (!res.ok || !ret.success) throw Error(ret.error || '保存失败');
+        state.original = ret;
+        drawMain();
+        showToast('已保存机位 ' + (ret.stream_id || state.currentStreamId) + ' 的镜面标定');
+        if (panelMode) {
+          try { localStorage.setItem('tennis-mirror-saved',JSON.stringify({camera:ret.stream_id,at:Date.now()})); }
+          catch { bindingNote.textContent = '保存成功，请刷新控制台预览'; }
         }
       } catch (err) {
-        showToast(`网络或保存异常: ${err}`, false);
+        showToast(err.message, false);
+      } finally {
+        state.saving = false;
+        saveButton.disabled = !state.ready || state.historical || state.loadingFrame;
       }
     }
 

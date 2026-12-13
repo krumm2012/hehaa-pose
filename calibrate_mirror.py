@@ -18,6 +18,7 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import time
 import webbrowser
 from datetime import datetime
@@ -37,15 +38,17 @@ logger = logging.getLogger("MirrorCalibrator")
 class MirrorCalibrationServer:
     def __init__(
         self,
-        video_path: Path,
+        video_path: Optional[Path],
         config_path: Path,
         html_path: Path,
         host: str = "127.0.0.1",
         port: int = 8502,
         stream_id: Optional[str] = None,
         roi_config_path: Optional[Path] = None,
+        snapshot=None,
     ):
-        self.video_path = video_path.resolve()
+        self.video_path = video_path.resolve() if video_path else None
+        self.snapshot = snapshot
         self.config_path = config_path.resolve()
         self.html_path = html_path.resolve()
         self.host = host
@@ -60,13 +63,18 @@ class MirrorCalibrationServer:
             default_roi_path = self.config_path.parent / "roi_config.yaml"
             self.roi_config_path = default_roi_path.resolve() if default_roi_path.exists() else None
 
-        if not self.video_path.exists():
+        if snapshot is None and (not self.video_path or not self.video_path.exists()):
             raise FileNotFoundError(f"视频文件不存在: {self.video_path}")
         if not self.config_path.exists():
             raise FileNotFoundError(f"配置文件不存在: {self.config_path}")
         if not self.html_path.exists():
             raise FileNotFoundError(f"HTML模板文件不存在: {self.html_path}")
 
+        self._frame_cache: Dict[int, bytes] = {}
+        if snapshot is not None:
+            self.height, self.width = snapshot.shape[:2]
+            self.total_frames, self.fps = 1, 0.
+            return
         # 读取视频基础属性
         cap = cv2.VideoCapture(str(self.video_path))
         if not cap.isOpened():
@@ -77,10 +85,9 @@ class MirrorCalibrationServer:
         self.fps = float(cap.get(cv2.CAP_PROP_FPS) or 25.0)
         cap.release()
 
-        # 缓存抽取的关键帧以加速交互
-        self._frame_cache: Dict[int, bytes] = {}
-
     def get_frame_raw(self, index: int) -> np.ndarray:
+        if self.snapshot is not None:
+            return self.snapshot.copy()
         cap = cv2.VideoCapture(str(self.video_path))
         cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(self.total_frames - 1, index)))
         ret, frame = cap.read()
@@ -102,7 +109,7 @@ class MirrorCalibrationServer:
             raise RuntimeError("JPEG 编码失败")
 
         jpeg_bytes = buf.tobytes()
-        if len(self._frame_cache) < 50:
+        if len(self._frame_cache) < 4:
             self._frame_cache[index] = jpeg_bytes
         return jpeg_bytes
 
@@ -211,7 +218,7 @@ class MirrorCalibrationServer:
             new_mirror_view["mask_polygon"] = []
 
         backup_names = []
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
         # 2. 如果存在 roi_config.yaml，将配置写入对应的 stream 中
         if self.roi_config_path and self.roi_config_path.exists():
@@ -221,23 +228,30 @@ class MirrorCalibrationServer:
             target = None
             if target_stream_id:
                 target = next((s for s in streams if s.get("stream_id") == target_stream_id), None)
+                if target is None:
+                    raise ValueError("目标机位已不存在，请重新选择")
             if target is None:
                 target = next((s for s in streams if s.get("default", False)), None)
             if target is None and streams:
                 target = streams[0]
 
             if target is not None:
-                target["mirror_view"] = new_mirror_view
+                target["mirror_view"] = {**(target.get("mirror_view") or {}), **new_mirror_view}
                 roi_bak = self.roi_config_path.with_name(f"{self.roi_config_path.name}.bak_{ts}")
                 shutil.copy2(self.roi_config_path, roi_bak)
                 self._prune_backups(self.roi_config_path, keep=3)
                 backup_names.append(roi_bak.name)
-                with open(self.roi_config_path, "w", encoding="utf-8") as f:
-                    yaml.safe_dump(roi_doc, f, allow_unicode=True, sort_keys=False)
+                with tempfile.NamedTemporaryFile(dir=self.roi_config_path.parent, delete=False) as tmp:
+                    staged = Path(tmp.name)
+                try:
+                    staged.write_text(yaml.safe_dump(roi_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+                    os.replace(staged, self.roi_config_path)
+                finally:
+                    staged.unlink(missing_ok=True)
                 logger.info(f"✅ 镜面标定已成功写入 {self.roi_config_path.name} (stream: {target.get('stream_id')})")
 
         # 3. 同时更新 dual_view_config.yaml（保持向下兼容）
-        if self.config_path.exists():
+        if self.config_path != self.roi_config_path and self.config_path.exists():
             with open(self.config_path, "r", encoding="utf-8") as f:
                 full_cfg = yaml.safe_load(f) or {}
             dual_bak = self.config_path.with_name(f"{self.config_path.name}.bak_{ts}")

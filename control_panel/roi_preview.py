@@ -103,6 +103,17 @@ def draw_roi_preview(
                 cv2.LINE_AA,
             )
 
+    mask = stream.get("mirror_view", {}).get("mask_polygon") or []
+    zones = [np.rint(np.asarray(poly) * [scale_x, scale_y]).astype(np.int32)
+             for poly in stream.get("exclusion_polygons") or [] if len(poly) >= 3]
+    if len(mask) >= 3:
+        zones.append(np.rint(np.asarray(mask) * [width, height]).astype(np.int32))
+    for zone in zones:
+        overlay = preview.copy()
+        cv2.fillPoly(overlay, [zone], (240, 70, 195))
+        preview = cv2.addWeighted(overlay, .32, preview, .68, 0)
+        cv2.polylines(preview, [zone], True, (255, 105, 215), 4, cv2.LINE_AA)
+
     header_height = max(64, int(round(height * 0.075)))
     cv2.rectangle(
         preview,
@@ -113,7 +124,8 @@ def draw_roi_preview(
     )
     cv2.putText(
         preview,
-        f"ROI PREVIEW | {stream['label']}",
+        ("HISTORICAL ROI | " + stream["historical_profile"]["label"]
+         if stream.get("historical_profile") else f"ROI PREVIEW | {stream['label']}"),
         (24, int(header_height * 0.48)),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.72,

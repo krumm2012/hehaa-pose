@@ -193,8 +193,16 @@ class AstraReviewTests(unittest.TestCase):
                 train(self.directory, req, self.session, target)
         with self.assertRaises(ValueError):
             self.center.request(dict(req, same_conditions=False))
+        self.session['recorded_at'] = 20
+        self.target['recorded_at'] = 10
+        with self.assertRaises(ValueError):
+            self.center.request(req)
+        self.target.update(recorded_at=30, timestamp=0)
         result = self.center.request(req)['items'][0]['training']['results'][0]
         self.assertEqual((result['delta'],result['follow_up'],result['stale']), (1,'continue',False))
+        self.target['recorded_at'] = 10
+        self.assertTrue(self.center.state('first')['items'][0]['training']['results'][0]['stale'])
+        self.target['recorded_at'] = 30
         self.target['player_id'] = 'q'
         self.assertTrue(self.center.state('first')['items'][0]['training']['results'][0]['stale'])
         self.target['player_id'] = 'p'

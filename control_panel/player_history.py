@@ -41,6 +41,21 @@ class PlayerHistoryWorkflow:
                 )
             """)
             conn.execute("""
+                CREATE TABLE IF NOT EXISTS player_avatar_images (
+                    player_id TEXT PRIMARY KEY REFERENCES player_history_avatars(player_id) ON DELETE CASCADE,
+                    jpeg BLOB NOT NULL,
+                    revision TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.execute("""
+                CREATE TRIGGER IF NOT EXISTS invalidate_reassigned_avatar
+                AFTER UPDATE OF player_id ON sessions WHEN OLD.player_id <> NEW.player_id
+                BEGIN
+                    DELETE FROM player_history_avatars WHERE session_id = OLD.session_id;
+                END
+            """)
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS player_history_deleted (
                     session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
                     snapshot_version TEXT
@@ -49,16 +64,45 @@ class PlayerHistoryWorkflow:
             if not any(row["name"] == "snapshot_version" for row in conn.execute("PRAGMA table_info(player_history_deleted)")):
                 conn.execute("ALTER TABLE player_history_deleted ADD COLUMN snapshot_version TEXT")
 
+    @staticmethod
+    def _photo(player_id, session_id, revision):
+        return {"session_id": session_id,
+                "url": f"/api/players/avatar?player_id={quote(player_id, safe='')}&v={revision}"}
+
+    def avatars(self):
+        with self.db._lock, closing(self.db._connect()) as conn:
+            return self._avatars(conn)
+
+    def _avatars(self, conn):
+        rows = conn.execute("""
+            SELECT a.player_id, a.session_id, i.revision FROM player_history_avatars a
+            JOIN sessions s USING (session_id, player_id)
+            LEFT JOIN player_avatar_images i USING (player_id)
+            WHERE a.player_id != 'default'
+              AND NOT EXISTS (SELECT 1 FROM player_history_deleted d WHERE d.session_id=a.session_id)
+        """).fetchall()
+        return {r["player_id"]: self._photo(r["player_id"], r["session_id"], r["revision"])
+                if r["revision"] else {"session_id": r["session_id"]} for r in rows}
+
+    def avatar_bytes(self, player_id, revision):
+        with self.db._lock, closing(self.db._connect()) as conn:
+            row = conn.execute("""
+                SELECT i.jpeg FROM player_avatar_images i
+                JOIN player_history_avatars a USING (player_id)
+                JOIN sessions s USING (session_id, player_id)
+                WHERE i.player_id=? AND i.revision=? AND i.player_id!='default'
+                  AND NOT EXISTS (SELECT 1 FROM player_history_deleted d WHERE d.session_id=a.session_id)
+            """, (player_id, revision)).fetchone()
+        return row["jpeg"] if row else None
+
     def _avatar(self, player_id, records):
-        with self.db._lock, self.db._connect() as conn:
-            stored = conn.execute(
-                "SELECT session_id FROM player_history_avatars WHERE player_id = ?", (player_id,)
-            ).fetchone()
-        if stored is None:
-            return None
-        record = next((row for row in records if row["session_id"] == stored["session_id"]), None)
-        if record and record["player_id"] == player_id and record["file_status"] == "available" and record.get("preview_url"):
-            return {"session_id": record["session_id"], "url": record["preview_url"]}
+        photo = self.avatars().get(player_id)
+        if not photo or photo.get("url"):
+            return photo
+        # Legacy references can still display their original preview until upgraded.
+        record = next((r for r in records if r["session_id"] == photo["session_id"]), None)
+        if record and record["file_status"] == "available" and record.get("preview_url"):
+            return dict(photo, url=record["preview_url"])
         return None
 
     def hidden_session_ids(self, records=None):
@@ -277,22 +321,46 @@ class PlayerHistoryWorkflow:
         )
 
     def set_avatar(self, payload):
+        from control_panel.avatar import avatar_jpeg
+
         player_id, record = self._confirmed_candidate(payload)
-        if not record.get("preview_url"):
-            raise ValueError("该训练没有可用于头像的截图")
-        session_id = record["session_id"]
-        with self.db._lock, self.db._connect() as conn:
+        if record["player_id"] != player_id:
+            raise ValueError("请先确认训练归属后再设为头像")
+        requested_session = session_id = record["session_id"]
+        only_missing = payload.get("only_missing") is True
+        current = self.avatars().get(player_id)
+        if only_missing and current:
+            if current.get("url"):
+                return current
+            if current["session_id"] != session_id:
+                session_id = current["session_id"]
+                _, record = self._confirmed_candidate(dict(payload, session_id=session_id))
+        source = self.db.get_session_source_status().get(session_id, {}).get("source_path")
+        jpeg = avatar_jpeg(self.workspace, source, record.get("preview_url"))
+        if not jpeg:
+            raise ValueError("该场次没有可用的头像画面，请选择其他录像")
+        revision = sha256(jpeg).hexdigest()[:20]
+        with self.db._lock, closing(self.db._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            owner = conn.execute(
-                "SELECT player_id FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
-            if owner is None or owner["player_id"] != player_id:
-                raise ValueError("请先确认训练归属后再设为头像")
+            for sid in {requested_session, session_id}:
+                owner = conn.execute("""
+                    SELECT player_id FROM sessions WHERE session_id=?
+                    AND NOT EXISTS (SELECT 1 FROM player_history_deleted WHERE session_id=?)
+                """, (sid, sid)).fetchone()
+                if owner is None or owner["player_id"] != player_id:
+                    raise ValueError("录像归属已变化，请刷新后重新确认")
+            if self._avatars(conn).get(player_id) != current:
+                raise ValueError("学员头像已变化，请刷新后重新确认")
             conn.execute("""
                 INSERT INTO player_history_avatars (player_id, session_id) VALUES (?, ?)
                 ON CONFLICT(player_id) DO UPDATE SET session_id = excluded.session_id
             """, (player_id, session_id))
-        return {"session_id": session_id, "url": record["preview_url"]}
+            conn.execute("""
+                INSERT INTO player_avatar_images (player_id, jpeg, revision) VALUES (?, ?, ?)
+                ON CONFLICT(player_id) DO UPDATE SET jpeg=excluded.jpeg, revision=excluded.revision,
+                    updated_at=CURRENT_TIMESTAMP
+            """, (player_id, jpeg, revision))
+        return self._photo(player_id, session_id, revision)
 
     def _media_url(self, events_path, value, suffixes):
         if events_path is None or not isinstance(value, str) or not value.strip():

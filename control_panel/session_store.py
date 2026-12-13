@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -24,6 +24,10 @@ from control_panel.db_store import (
 from control_panel.effective_events import effective_review_signature, load_effective_event_revision
 from control_panel.player_history import PlayerHistoryWorkflow
 from control_panel.training_ledger import TrainingLedger
+from control_panel.training_policy import training_status
+from control_panel import duplicate_cleanup
+from control_panel.recording_time import apply_clocks, clock_key, index_clock
+from control_panel.video_context import local_source
 from control_panel.settings import _session_capture_time
 from control_panel.trajectory_refiner import SessionTrajectoryCache, refine_swing_trajectory
 from manual_review_workflow import (
@@ -49,7 +53,7 @@ class SessionStore:
         self._cache_lock = threading.Lock()
         self._session_events_cache: Dict[str, Tuple[tuple, Dict[str, Any]]] = {}
         self._session_meta_cache: Dict[str, Dict[str, Any]] = {}
-        self._file_hash_cache: Dict[Tuple[str, int, int], str] = {}
+        self._file_hash_cache: Dict[Tuple[str, int, int, int, int, int], str] = {}
         self._trajectory_cache = SessionTrajectoryCache()
         self.db = SessionDatabase(self.workspace / "data" / "tennis_sessions.db")
         self.history = PlayerHistoryWorkflow(self.workspace, self.db)
@@ -74,7 +78,7 @@ class SessionStore:
             st = resolved.stat()
         except OSError:
             return None
-        cache_key = (str(resolved), int(st.st_mtime_ns), int(st.st_size))
+        cache_key = (str(resolved), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
         with self._cache_lock:
             cached = self._file_hash_cache.get(cache_key)
         if cached:
@@ -94,23 +98,26 @@ class SessionStore:
     def _extract_manifest_source_meta(
         self,
         manifest_files: List[Path],
-    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
-        """Return (source_name, source_path, source_sha256, stream_id, processing_mode)."""
+    ) -> Tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[dict]]:
+        """Extract source identity and the optional reader clock from a session manifest."""
         source_name: Optional[str] = None
         source_path: Optional[str] = None
         source_sha256: Optional[str] = None
         stream_id_val: Optional[str] = None
         processing_mode_val: Optional[str] = None
         if not manifest_files:
-            return source_name, source_path, source_sha256, stream_id_val, processing_mode_val
+            return (None,) * 6
         try:
             with open(manifest_files[0], "r", encoding="utf-8") as f:
                 m_data = json.load(f)
         except Exception:
-            return source_name, source_path, source_sha256, stream_id_val, processing_mode_val
+            return (None,) * 6
 
-        cap = m_data.get("capture") or {}
-        sess_m = m_data.get("session") or {}
+        if not isinstance(m_data, dict):
+            return (None,) * 6
+        cap = m_data.get("capture") if isinstance(m_data.get("capture"), dict) else {}
+        capture_clock = cap.get("recording_clock")
+        sess_m = m_data.get("session") if isinstance(m_data.get("session"), dict) else {}
         src = cap.get("source") or sess_m.get("source")
         if src:
             src_str = str(src).strip()
@@ -129,7 +136,7 @@ class SessionStore:
                     break
         stream_id_val = sess_m.get("stream_id")
         processing_mode_val = cap.get("processing_mode")
-        return source_name, source_path, source_sha256, stream_id_val, processing_mode_val
+        return source_name, source_path, source_sha256, stream_id_val, processing_mode_val, capture_clock
 
     @property
     def _artifacts(self) -> Dict[str, str]:
@@ -359,7 +366,8 @@ class SessionStore:
                     mf_sig = None
 
             review_sig = effective_review_signature(events_files[0]) if events_files else None
-            meta_sig = (ev_sig, ev_ctime, mf_sig, review_sig)
+            status = training_status(d)
+            meta_sig = (ev_sig, ev_ctime, mf_sig, review_sig, status)
             with self._cache_lock:
                 cached_meta = self._session_meta_cache.get(d.name)
             if cached_meta is not None and cached_meta.get("sig") == meta_sig:
@@ -385,7 +393,19 @@ class SessionStore:
                 source_sha256,
                 stream_id_val,
                 processing_mode_val,
+                capture_clock,
             ) = self._extract_manifest_source_meta(manifest_files)
+            if not source_path and not source_name and ev_list is not None and isinstance(ev_data, dict):
+                session = ev_data.get("session")
+                raw_source = session.get("source") if isinstance(session, dict) else None
+                original = local_source(self.workspace, raw_source)
+                if original and raw_source and "://" not in str(raw_source):
+                    source_name, source_path = original.name, str(original)
+                    source_sha256 = self._file_sha256(source_path)
+            # Retain the identity and cached OSD after the original is archived.
+            stored = db_source_status.get(d.name) or {}
+            if not source_sha256 and source_path and source_path == stored.get("source_path"):
+                source_sha256 = stored.get("source_sha256")
 
             m = re.search(r"_(\d{8}T\d{6}Z)_", d.name)
             display_time = ""
@@ -436,12 +456,15 @@ class SessionStore:
                     except Exception:
                         pass
 
+            revision = None
             if events_files and ev_list is not None:
                 revision = load_effective_event_revision(events_files[0], signature=review_sig)
                 if revision is not None:
                     event_count = len(revision["events"])
 
             meta_data = {
+                "training_status": status,
+                "event_revision_source": revision["revision_source"] if revision else "raw",
                 "session_id": d.name,
                 "display_time": display_time,
                 "timestamp": ts,
@@ -449,6 +472,11 @@ class SessionStore:
                 "source_name": source_name,
                 "source_sha256": source_sha256,
             }
+            original = local_source(self.workspace, source_path) if source_path else None
+            if original and (not source_sha256 or self._file_sha256(str(original)) != source_sha256):
+                original = None
+            if original or capture_clock:
+                index_clock(self.db, clock_key(meta_data), path=original, capture=capture_clock)
             with self._cache_lock:
                 self._session_meta_cache[d.name] = {"sig": meta_sig, "data": meta_data}
 
@@ -466,7 +494,7 @@ class SessionStore:
         if not include_deleted:
             hidden_sessions = self.history.hidden_session_ids()
             sessions = [entry for entry in sessions if entry["session_id"] not in hidden_sessions]
-        _, dedup_summary = _group_duplicate_sessions(sessions)
+        _, dedup_summary = _group_duplicate_sessions([r for r in sessions if r["training_status"] == "eligible"])
         kept_map = dedup_summary["kept_duplicates_map"]
         hidden_set = set(dedup_summary["hidden_session_ids"])
         for entry in sessions:
@@ -490,6 +518,8 @@ class SessionStore:
             for k in stale_keys:
                 del self._session_meta_cache[k]
 
+        with self.db._lock, closing(self.db._connect()) as conn:
+            apply_clocks(conn, sessions)
         sessions.sort(key=lambda s: s["timestamp"], reverse=True)
         self.ledger.sync(sessions)
         return sessions
@@ -498,7 +528,9 @@ class SessionStore:
         return self.ledger.timeline(player_id, self.list_sessions(), session_id)
 
     def list_players(self) -> List[Dict[str, Any]]:
-        return self.db.list_players(exclude_session_ids=self.history.hidden_session_ids())
+        counts = self.ledger.recording_counts(self.list_sessions())
+        return [dict(p, training_count=counts.get(p["player_id"], 0))
+                for p in self.db.list_players(exclude_session_ids=self.history.hidden_session_ids())]
 
     def create_or_update_player(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.db.create_or_update_player(
@@ -512,6 +544,7 @@ class SessionStore:
         return self.db.assign_session_player(
             session_id=str(payload.get("session_id") or ""),
             player_id=str(payload.get("player_id") or DEFAULT_PLAYER_ID),
+            expected_player_id=payload.get("expected_player_id"),
         )
 
     def assign_sessions_player_batch(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -527,10 +560,14 @@ class SessionStore:
         self,
         player_id: Optional[str] = None,
         stroke_type: Optional[str] = None,
+        *,
+        days: Optional[int] = None,
+        dedup: bool = True,
     ) -> Dict[str, Any]:
+        self.list_sessions(include_deleted=True)
         return self.db.compare_player_sessions(
             player_id=player_id or DEFAULT_PLAYER_ID,
-            stroke_type=stroke_type,
+            stroke_type=stroke_type, days=days, dedup=dedup,
             exclude_session_ids=self.history.hidden_session_ids(),
         )
 
@@ -621,75 +658,13 @@ class SessionStore:
             "swings": items,
         }
 
-    def list_duplicate_sessions(self, player_id: Optional[str] = None) -> Dict[str, Any]:
-        self.list_sessions(include_deleted=True)
-        return self.db.list_duplicate_sessions(
-            player_id=player_id, exclude_session_ids=self.history.hidden_session_ids(),
-        )
+    def list_duplicate_sessions(self, player_id=None, busy=()):
+        visible = self.list_sessions()
+        with self.db._lock:
+            return duplicate_cleanup.preview(self, player_id, visible, busy)
 
-    def cleanup_duplicate_sessions(
-        self,
-        session_ids: List[str],
-        mode: str = "archive",
-    ) -> Dict[str, Any]:
-        if mode not in ("archive", "delete"):
-            raise ValueError(f"不支持的清理模式: {mode}")
-        if not isinstance(session_ids, list) or not session_ids:
-            raise ValueError("session_ids 不能为空")
-
-        with self._state_lock:
-            active_session_id = self._artifacts.get("session_id")
-
-        cleaned_ids: List[str] = []
-        seen = set()
-        for raw in session_ids:
-            sid = str(raw or "").strip()
-            if not sid or sid in seen:
-                continue
-            if not _SESSION_ID_SAFE_PATTERN.match(sid):
-                raise ValueError(f"非法 session_id: {sid}")
-            if active_session_id and sid == active_session_id:
-                raise ValueError(f"不能清理当前正在进行的会话: {sid}")
-            seen.add(sid)
-            cleaned_ids.append(sid)
-
-        if not cleaned_ids:
-            raise ValueError("没有可清理的合法 session_id")
-
-        base_dir = self.workspace / "data" / "analysis_results" / "control_panel"
-        archive_root = self.workspace / "data" / "analysis_results" / "control_panel_duplicates_archive"
-        moved_or_deleted: List[str] = []
-
-        for sid in cleaned_ids:
-            src_dir = base_dir / sid
-            if src_dir.exists() and src_dir.is_dir():
-                if mode == "archive":
-                    archive_root.mkdir(parents=True, exist_ok=True)
-                    dst = archive_root / sid
-                    if dst.exists():
-                        dst = archive_root / f"{sid}_{int(datetime.now(timezone.utc).timestamp())}"
-                    shutil.move(str(src_dir), str(dst))
-                else:
-                    shutil.rmtree(src_dir)
-            moved_or_deleted.append(sid)
-
-        db_deleted = self.db.delete_sessions_from_db(moved_or_deleted)
-        with self._cache_lock:
-            for sid in moved_or_deleted:
-                self._session_meta_cache.pop(sid, None)
-            for key, (_, events) in list(self._session_events_cache.items()):
-                if events.get("session_id") in moved_or_deleted:
-                    self._session_events_cache.pop(key)
-
-        return {
-            "ok": True,
-            "mode": mode,
-            "cleaned_count": len(moved_or_deleted),
-            "db_deleted": db_deleted,
-            "cleaned_session_ids": moved_or_deleted,
-            "archive_dir": str(archive_root) if mode == "archive" else None,
-        }
-
+    def cleanup_duplicate_sessions(self, session_ids, mode="archive", *, player_id=None, preview_id=None, busy=()):
+        return duplicate_cleanup.cleanup(self, session_ids, mode, player_id, preview_id, busy)
 
     def evaluate_manual_review(
         self,

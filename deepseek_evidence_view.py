@@ -176,6 +176,7 @@ def _sanitize_model_evidence(
 ) -> None:
     """Remove stale conclusions that contradict the effective policy."""
     event.pop("deepseek_advice", None)
+    event.pop("llm_advice", None)
     biomechanics = event.get("biomechanics") or {}
     for metric in (biomechanics.get("metrics") or {}).values():
         if not isinstance(metric, dict) or metric.get("coach_eligible") is not False:

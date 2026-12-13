@@ -175,11 +175,12 @@ class RealtimeSwingRuntime:
 
     def _publish(self, events, final: bool = False) -> None:
         if self.deepseek_sidecar is not None:
+            source = getattr(self.deepseek_sidecar, "source", "deepseek_sidecar")
             for event in events:
-                event["deepseek_advice"] = {
+                event["llm_advice" if source == "astra_sidecar" else "deepseek_advice"] = {
                     "status": "pending",
                     "model": self.deepseek_sidecar.model,
-                    "source": "deepseek_sidecar",
+                    "source": source,
                 }
         if self.coach_tts_sidecar is not None:
             for event in events:
@@ -236,7 +237,7 @@ class RealtimeSwingRuntime:
                 frame_records = self.engine.frame_records_for_event(event)
                 self.deepseek_sidecar.submit(
                     event,
-                    lambda result, target_event_id=event_id: self._publish_deepseek(
+                    lambda result, target_event_id=event_id: self._publish_remote_coach(
                         target_event_id,
                         result,
                     ),
@@ -271,17 +272,19 @@ class RealtimeSwingRuntime:
                 "active": False,
             }
 
-    def _publish_deepseek(self, event_id: int, result: Dict) -> None:
-        self.output.update_event(event_id, {"deepseek_advice": result})
+    def _publish_remote_coach(self, event_id: int, result: Dict) -> None:
+        astra = result.get("source") == "astra_sidecar"
+        label = "Astra" if astra else "DeepSeek"
+        self.output.update_event(event_id, {"llm_advice" if astra else "deepseek_advice": result})
         if result.get("status") == "ready":
             self.logger(
-                f"🧠 [DeepSeek] Swing #{event_id}"
+                f"🧠 [{label}] Swing #{event_id}"
                 f" | {result['message']}"
                 f" | {int(result.get('latency_ms') or 0)}ms"
             )
         elif result.get("status") in {"failed", "unavailable", "skipped"}:
             self.logger(
-                f"⚠️ [DeepSeek] Swing #{event_id}"
+                f"⚠️ [{label}] Swing #{event_id}"
                 f" | {result.get('status')}"
                 " | 本地建议继续生效"
             )

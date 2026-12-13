@@ -274,32 +274,38 @@
       }
     }
   </style>
+  <link rel="stylesheet" href="/static/css/student_picker.css">
+  <link rel="stylesheet" href="/static/css/player_compare.css">
 </head>
 <body>
   <div class="shell">
-    <header>
-      <div class="brand">
-        <div class="brand-mark">TA</div>
-        <div>
-          <h1>学员训练历史与挥拍分析</h1>
-        </div>
+    <header class="compare-header">
+      <div class="compare-row">
+        <div class="brand"><div class="brand-mark">TA</div><h1>学员分析</h1></div>
+    <label class="sr-only" for="student-trigger" id="student-label">学员</label>
+    <div class="student-picker">
+      <select id="compare-player-select" hidden aria-label="当前学员"></select>
+      <button type="button" id="student-trigger" role="combobox" aria-expanded="false"
+              aria-controls="student-list" aria-labelledby="student-label student-name" disabled>
+        <span id="student-avatar" class="student-avatar" aria-hidden="true" hidden></span>
+        <span id="student-name">选择学员</span>
+      </button>
+      <div id="student-list" role="listbox" aria-labelledby="student-label" hidden></div>
+    </div>
+        <a id="growth-link" class="compare-link" href="/astra?view=growth">学员成长 ↗</a>
+        <button id="history-toggle" type="button" class="button" aria-controls="training-history" aria-expanded="false">历史管理</button>
+        <button id="refresh-compare-btn" type="button" class="button">刷新</button>
+        <a href="/" class="compare-link">返回控制台</a>
       </div>
-      <div class="header-actions compare-header-controls">
+      <div class="compare-row" id="analysis-filters">
         <div class="mode-pill-group" role="group" aria-label="分析模式">
           <button id="mode-forehand-btn" type="button" class="mode-pill active" data-compare-mode="forehand" aria-pressed="true">正手</button>
-          <button id="mode-single-handed-backhand-btn" type="button" class="mode-pill" data-compare-mode="single_handed_backhand" aria-pressed="false">反手｜未标双反</button>
+          <button id="mode-single-handed-backhand-btn" type="button" class="mode-pill" data-compare-mode="single_handed_backhand" aria-pressed="false">反手（未标双反）</button>
           <button id="mode-two-handed-backhand-btn" type="button" class="mode-pill" data-compare-mode="two_handed_backhand" aria-pressed="false">双手反手</button>
           <button id="mode-backhand-btn" type="button" class="mode-pill" data-compare-mode="backhand" aria-pressed="false" hidden>反手（旧版混合）</button>
-          <button id="mode-ab-btn" type="button" class="mode-pill" data-compare-mode="ab" aria-pressed="false">单场 A/B 对比</button>
+          <button id="mode-ab-btn" type="button" class="mode-pill" data-compare-mode="ab" aria-pressed="false">场次对比</button>
         </div>
-        <select id="compare-player-select" class="compare-select" aria-label="选择学员"></select>
-        <button id="add-player-btn" type="button" class="button">+ 新建学员</button>
-        <button id="batch-assign-btn" type="button" class="button" title="勾选多场历史训练会话批量归属到某位学员">📂 批量归属会话</button>
-        <button id="dedup-manage-btn" type="button" class="button" title="识别并安全归档同视频重复跑批会话">🧹 视频去重管理</button>
-        <label style="display:inline-flex; align-items:center; gap:5px; padding:0 9px; height:34px; border-radius:8px; border:1px solid var(--line); background:rgba(255,255,255,0.03); font-size:12px; color:var(--text); cursor:pointer; margin:0; text-transform:none; letter-spacing:0;" title="开启后自动对同源原视频合并，优先保留双视角与最新场次">
-          <input id="compare-dedup-toggle" type="checkbox" checked style="width:14px; height:14px; accent-color:var(--blue, #38bdf8);">
-          <span>🔀 按原视频去重</span>
-        </label>
+        <div class="compare-filters">
         <select id="compare-days-select" class="compare-select" aria-label="时间范围">
           <option value="all">全部训练</option>
           <option value="30">近 30 天</option>
@@ -312,22 +318,27 @@
           <option value="two_handed_backhand">双手反手</option>
           <option value="Backhand">反手（旧版混合）</option>
         </select>
-        <button id="refresh-compare-btn" type="button" class="button">刷新</button>
-        <a href="/" class="button ghost" style="text-decoration:none;display:inline-flex;align-items:center;">← 返回控制台</a>
+          <label class="dedup-label" title="同学员同原片只计一次，优先保留已复核版本">
+            <input id="compare-dedup-toggle" type="checkbox" checked>按原片去重
+          </label>
+        </div>
       </div>
     </header>
-
     <main>
-      <section id="training-history" class="card training-history" aria-labelledby="training-history-title">
+      <section id="training-history" hidden class="card training-history" aria-labelledby="training-history-title">
         <div class="card-heading">
           <div class="history-identity">
             <div id="history-student-avatar" class="history-avatar" aria-hidden="true">学</div>
             <div>
-              <h2 id="training-history-title">训练历史</h2>
+              <h2 id="training-history-title">全部训练记录</h2>
               <p id="history-student-name">正在加载学员</p>
             </div>
           </div>
           <div class="history-toolbar">
+        <button id="add-player-btn" type="button" class="button">+ 新建学员</button>
+        <button id="batch-assign-btn" type="button" class="button" title="勾选多场历史训练会话批量归属到某位学员">批量归属</button>
+        <button id="dedup-manage-btn" type="button" class="button" title="识别并安全归档同视频重复跑批会话">重复录像</button>
+
             <div class="mode-pill-group" role="group" aria-label="历史范围">
               <button type="button" class="mode-pill active" data-history-scope="player" aria-pressed="true">当前学员</button>
               <button type="button" class="mode-pill" data-history-scope="unassigned" aria-pressed="false">待认领</button>
@@ -348,6 +359,10 @@
 
         <div id="history-event-detail" class="history-detail" hidden>
           <div class="history-toolbar">
+        <button id="add-player-btn" type="button" class="button">+ 新建学员</button>
+        <button id="batch-assign-btn" type="button" class="button" title="勾选多场历史训练会话批量归属到某位学员">批量归属</button>
+        <button id="dedup-manage-btn" type="button" class="button" title="识别并安全归档同视频重复跑批会话">重复录像</button>
+
             <h3 id="history-event-title" tabindex="-1"></h3>
             <select id="history-event-stroke" class="compare-select" aria-label="逐拍动作筛选">
               <option value="all">全部动作</option>
@@ -366,7 +381,7 @@
         </details>
       </section>
 
-      <section class="card" aria-label="挥拍分析" style="padding: 16px;">
+      <section id="analysis-panel" class="card" aria-label="挥拍分析" style="padding: 16px;">
         <div id="player-compare-body" style="font-size: 13px; color: var(--muted);">正在加载学员姿态数据...</div>
       </section>
     </main>
@@ -453,7 +468,7 @@
       <div class="card-heading">
         <div>
           <h2>🧹 重复视频分析记录去重与归档清理</h2>
-          <p>按原视频文件 SHA-256 指纹与文件名自动识别重跑场次（不合并 RTSP 实时相机）。默认归档移出控制台，保留原始数据可随时恢复。</p>
+          <p>只合并同一学员、原片摘要相同的分析。跨学员同片、仅文件同名和已被复核引用的录像需保留。归档后可在历史管理恢复。</p>
         </div>
         <button type="button" class="button" onclick="closeDedupModal()">✕ 关闭</button>
       </div>
@@ -495,6 +510,7 @@
   </div>
 
   <div id="toast" class="toast"></div>
+  <script src="/static/js/student_picker.js"></script>
   <script src="/static/js/player_history.js"></script>
   <script src="/static/js/player_compare.js"></script>
 </body>

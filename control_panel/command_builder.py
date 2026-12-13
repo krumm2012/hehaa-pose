@@ -126,6 +126,8 @@ def build_command(
         )
     if settings.deepseek_coach:
         command.append("--deepseek-coach")
+    else:
+        command.extend(["--llm-coach", settings.llm_coach])
     if settings.coach_tts:
         command.append("--realtime-coach-tts")
         if not settings.coach_tts_playback:

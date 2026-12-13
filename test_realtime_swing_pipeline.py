@@ -640,6 +640,8 @@ class RealtimeSwingOutputManagerTests(unittest.TestCase):
         )
         self.assertEqual(payload["events"][0]["clip_status"], "ready")
         self.assertEqual(payload["events"][0]["clip_frame_count"], 5)
+        self.assertEqual(payload["events"][0]["clip_timing"],
+                         dict(fps=25, frame_count=5, contact_frame=5, contact_index=3))
         self.assertTrue(updated)
         self.assertEqual(
             payload["events"][0]["deepseek_advice"]["message"],
@@ -735,6 +737,7 @@ class RealtimeSwingOutputManagerTests(unittest.TestCase):
         self.assertEqual(payload["events"][0]["clip_status"], "partial")
         self.assertEqual(payload["events"][0]["clip_missing_frame_count"], 2)
         self.assertEqual(payload["events"][0]["clip_missing_frames"], [3, 5])
+        self.assertEqual(payload["events"][0]["clip_timing"]["contact_index"], 1)
 
 
 class OwnedOutputPayloadTests(unittest.TestCase):

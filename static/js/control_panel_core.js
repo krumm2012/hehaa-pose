@@ -2,14 +2,14 @@
       "stream_id", "mapped_stream_id", "custom_stream_source", "username", "password", "crop_margin", "output_fps",
       "roi_enabled", "show_roi_boundary", "show_roi_fill", "show_roi_points",
       "analysis_interval", "settle_frames", "max_suggestions", "min_confidence",
-      "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback", "deepseek_coach",
+      "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback", "llm_coach",
       "realtime_frame_output", "evidence_bundle", "display_origin_x",
       "display_origin_y", "save_video", "hdmi_output", "algo2_dual_view",
       "output_dir", "session_name", "analysis_mode", "pose_model"
     ];
     const checkboxIds = new Set([
       "roi_enabled", "show_roi_boundary", "show_roi_fill", "show_roi_points",
-      "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback", "deepseek_coach",
+      "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback",
       "realtime_frame_output", "evidence_bundle", "save_video", "hdmi_output", "algo2_dual_view"
     ]);
     const CUSTOM_STREAM_ID = "custom";
@@ -91,7 +91,7 @@
           const payload = await response.json();
           message = payload.error || message;
         } catch (_) {}
-        throw new Error(message);
+        throw Object.assign(new Error(message), {status:response.status});
       }
       return response;
     }
@@ -106,6 +106,8 @@
       }
       if ($("stream_id").value !== "local_video") {
         payload.mapped_stream_id = "";
+      } else if (state.videoProfile) {
+        payload.history_key = state.videoProfile.key;
       }
       return payload;
     }
@@ -116,6 +118,8 @@
       delete payload.username;
       delete payload.custom_stream_source;
       delete payload.video_id;
+      delete payload.history_key;
+      delete payload.llm_coach;
       delete payload.output_dir;
       if (payload.stream_id === "local_video") delete payload.stream_id;
       if (payload.stream_id === CUSTOM_STREAM_ID) delete payload.stream_id;
@@ -134,6 +138,7 @@
 
     function selectedStream() {
       const inputId = $("stream_id").value;
+      if (inputId === "local_video" && state.videoProfile) return state.videoProfile;
       const cameraId = inputId === "local_video" ? $("mapped_stream_id")?.value : inputId;
       return state.streams.find(item => item.stream_id === cameraId);
     }
@@ -187,7 +192,27 @@
       }
     }
 
+    function syncRemoteCoach() {
+      const selector = $("llm_coach"), review = $("astra-once");
+      if (!selector || !review || !state.coachProviders) return;
+      const provider = selector.value;
+      const missing = provider !== "off" && !state.coachProviders[provider];
+      const destination = provider === "astra" ? "OpenAI" : "DeepSeek";
+      $("llm-help").classList.toggle("warning", missing);
+      $("llm-help").textContent = provider === "off" ? "逐拍异步点评，结果显示在击球动态流。" :
+        missing ? destination+" 密钥未配置，请先配置或关闭旁路。" :
+        "每拍向 "+destination+" 发送结构化动作数据，不发视频。建议通过证据核查后显示。";
+      const ready = $("stream_id").value === "local_video" && !!state.videoId &&
+        !!$("mapped_stream_id").value && $("roi_enabled").checked;
+      review.disabled = !ready || !state.coachProviders.astra;
+      if (review.disabled) review.checked = false;
+      const requirement = !ready ? "需选择本地录像、绑定机位并启用 ROI。" :
+        !state.coachProviders.astra ? "需配置 OpenAI 密钥。" : "在训练复盘中查看结果。";
+      $("astra-help").textContent = requirement+"向 OpenAI 发送裁剪动作帧和数值。";
+    }
+
     function syncConditionalFields() {
+      syncRemoteCoach();
       const streamValue = $("stream_id")?.value || "";
       const video = streamValue === "local_video";
       const custom = streamValue === CUSTOM_STREAM_ID;
@@ -226,11 +251,11 @@
       $("custom-stream-field").hidden = !custom;
       $("custom_stream_source").required = custom;
       if (video) {
-        const mappedId = $("mapped_stream_id") ? $("mapped_stream_id").value : "";
-        const mappedStream = mappedId ? state.streams.find(item => item.stream_id === mappedId) : null;
-        $("roi_enabled").disabled = !mappedStream;
+        const mappedStream = selectedStream();
+        $("roi_enabled").disabled = !mappedStream || !!state.videoProfile;
+        $("btn-header-roi-edit").disabled = !!state.videoProfile;
         if (mappedStream) {
-          $("stream-meta").innerHTML = `<strong>本地视频</strong><span>映射机位：${escapeHtml(mappedStream.label)} (${state.videoName || "已选择文件"})</span>`;
+          $("stream-meta").innerHTML = `<strong>${state.videoProfile?"历史标定 · "+mappedStream.date:"本地视频"}</strong><span>${escapeHtml(mappedStream.label)} (${escapeHtml(state.videoName || "已选择文件")})</span>`;
           $("point-list").innerHTML = (mappedStream.points || []).map(
             (point, index) => `<span>P${index + 1}: [${point[0]}, ${point[1]}]</span>`
           ).join("") || "<span>已绑定机位，但该机位未配置有效ROI</span>";
@@ -239,6 +264,7 @@
           $("point-list").textContent = "全画面离线完整分析 · 未绑定机位 ROI";
         }
         updateRoiBoundaryEditor(mappedStream);
+        if (state.videoProfile) $("roi-boundary-editor").hidden = true;
         savePreset();
         return;
       }
@@ -246,6 +272,7 @@
         $("mapped_stream_id").value = "";
       }
       $("roi_enabled").disabled = false;
+      $("btn-header-roi-edit").disabled = false;
       if (custom) {
         $("stream-meta").innerHTML = `<strong>自定义码流</strong><span>${escapeHtml(customPublicSource())}</span>`;
         $("point-list").innerHTML = "<span>ROI 将按码流地址自动匹配</span>";
@@ -356,6 +383,9 @@
         const image = $("preview-image");
         if (image.decode) await image.decode();
         if (requestId !== state.previewRequestId) return false;
+        if (payload.history_key && !shouldClean && payload.history_key === state.videoProfile?.key) {
+          $("history-confirm").disabled = false;
+        }
         if (manual) showToast(shouldClean ? "画面已加载 (纯净无标注模式)" : "ROI 预览已更新");
         return true;
       } catch (error) {
@@ -403,6 +433,17 @@
     }
 
     async function startAnalysis() {
+      const provider = $("llm_coach").value;
+      if (provider !== "off" && !state.coachProviders?.[provider]) {
+        showToast($("llm-help").textContent, true);
+        $("llm_coach").focus();
+        return;
+      }
+      if ($("stream_id").value === "local_video" && (state.matchingVideo || (state.videoProfile &&
+          (!$("history-confirm").checked || $("history-confirm").disabled)))) {
+        showToast(state.matchingVideo ? "请等待视频匹配完成" : "请先核对历史标定预览并勾选确认", true);
+        return;
+      }
       if ($("stream_id").value === "local_video" && !state.videoId) {
         showToast("请先选择视频并等待上传完成", true);
         return;
@@ -418,7 +459,7 @@
       startingAnalysis = true;
       $("start-button").disabled = true;
       try {
-        const playerSel = document.getElementById("session-player-select");
+        const playerSel = document.getElementById(startPayload.stream_id==="local_video" ? "video-player" : "session-player-select");
         if (playerSel && playerSel.value) {
           startPayload.player_id = playerSel.value;
         }
@@ -428,14 +469,17 @@
           method: "POST",
           body: JSON.stringify(startPayload)
         });
-        updateStatus(await response.json());
+        const started = await response.json();
+        updateStatus(started);
         if (astraOnce) astraOnce.checked = false;
+        $("llm_coach").value = "off";
+        syncRemoteCoach();
         if (sessionInput) {
           lastSubmittedSessionName = startPayload.session_name || sessionInput.value;
           sessionInput.value = ensureUniqueSessionName(sessionInput.value, { forceRefresh: true });
           savePreset();
         }
-        showToast("分析进程已启动");
+        showToast(started.player_warning || "分析进程已启动", !!started.player_warning);
       } catch (error) {
         showToast(`启动失败：${error.message}`, true);
       } finally {
@@ -562,6 +606,7 @@
         evtSource.addEventListener("swings", (e) => {
           try {
             const data = JSON.parse(e.data);
+            if (selectedSessionId && data.session_id !== selectedSessionId) return;
             handleSwingsData(data);
           } catch (err) {
             console.error("SSE swings error:", err);
@@ -606,6 +651,7 @@
         const response = await api("/api/config");
         const config = await response.json();
         state.token = config.token;
+        state.coachProviders = config.coach_providers || {};
         state.defaultCredentialsConfigured = config.credentials_configured;
         state.cameraCredentialsConfigured = config.camera_credentials_configured || {};
         state.streams = config.streams || [];
@@ -617,8 +663,8 @@
             stream => `<option value="${escapeHtml(stream.stream_id)}">${escapeHtml(stream.label)} (绑定ROI与镜面)</option>`
           ).join("");
           $("mapped_stream_id").addEventListener("change", () => {
-            updateStreamMeta();
-            savePreset();
+            $("history-profile").value = "";
+            applyVideoProfile();
           });
         }
         state.detectorModel = config.detector_model || { label: "exp004-960" };
@@ -642,6 +688,9 @@
         try {
           const saved = JSON.parse(localStorage.getItem("tennis-control-preset-v1") || "null");
           if (saved) {
+            delete saved.llm_coach;
+            delete saved["astra-once"];
+            delete saved.deepseek_coach;
             if (saved.stream_id === CUSTOM_STREAM_ID) delete saved.stream_id;
             if (saved.stream_id !== "local_video") delete saved.mapped_stream_id;
             delete saved.output_dir;
@@ -712,38 +761,62 @@
         await pollStatus();
         await pollSwings();
         initSSE();
+        const uploaded = new URLSearchParams(location.search).get("video_id");
+        if (/^[0-9a-f]{32}\.(mp4|mov|mkv|avi|webm|m4v)$/.test(uploaded||"")) {
+          $("stream_id").value = "local_video";
+          resetUpload();
+          await matchUpload(uploaded,"已上传录像");
+        }
       } catch (error) {
         showToast(`页面初始化失败：${error.message}`, true);
       }
     }
 
-    $("local_video_file").addEventListener("change", async () => {
-      const file = $("local_video_file").files[0];
-      const generation = (state.uploadGeneration || 0) + 1;
-      state.uploadGeneration = generation;
-      state.videoId = "";
-      state.videoName = "";
-      updateStreamMeta();
-      if (!file) return;
-      $("video-upload-status").textContent = "正在上传到本机，请稍候…";
-      try {
-        if (!file.size || file.size > 2 * 1024 ** 3) throw new Error("请选择不超过 2 GB 的非空视频");
-        const response = await api("/api/video/upload", {
-          method: "POST", body: file,
-          headers: { "Content-Type": "application/octet-stream", "X-Video-Suffix": "." + file.name.split(".").pop().toLowerCase() }
-        });
-        const result = await response.json();
-        if (generation !== state.uploadGeneration) return;
-        state.videoId = result.video_id;
-        state.videoName = file.name;
-        $("video-upload-status").textContent = `${file.name} 已就绪，可刷新预览或启动分析`;
-        updateStreamMeta();
-      } catch (error) {
-        if (generation === state.uploadGeneration) $("video-upload-status").textContent = `上传失败：${error.message}`;
+    async function openMirrorCalibration() {
+      const {stream_id, mapped_stream_id, video_id, history_key, username, password} = formPayload();
+      if (stream_id === CUSTOM_STREAM_ID) return showToast("请先选择已配置的球场机位", true);
+      if (stream_id === "local_video" && (!video_id || !mapped_stream_id || state.matchingVideo)) {
+        return showToast("请先上传视频，完成匹配并选择球场机位", true);
       }
-    });
+      const tab = window.open("about:blank", "_blank");
+      if (tab) {
+        tab.opener = null;
+        tab.document.body.textContent = "正在核对机位并读取标定画面…";
+      }
+      try {
+        const response = await api("/api/mirror/open", {method:"POST",
+          body: JSON.stringify({stream_id, mapped_stream_id, video_id, history_key, username, password})});
+        const {context_id} = await response.json();
+        const url = "/mirror-calibration?context_id=" + encodeURIComponent(context_id);
+        if (tab) tab.location.replace(url);
+        else location.assign(url);
+      } catch (err) {
+        if (tab) tab.close();
+        showToast(err.message, true);
+      }
+    }
 
     function initControlPanel() {
+      document.querySelectorAll("[data-mirror-open]").forEach(button =>
+        button.addEventListener("click", openMirrorCalibration));
+      window.addEventListener("storage", async event => {
+        if (event.key !== "tennis-mirror-saved" || !event.newValue) return;
+        try {
+          const {camera} = JSON.parse(event.newValue);
+          const profile = state.streams.find(s => s.stream_id === camera);
+          if (!profile) return;
+          const response = await api("/api/roi/config?stream_id=" + encodeURIComponent(camera));
+          const saved = await response.json();
+          if (selectedStream() === profile && roiEditorState.active) {
+            return showToast("镜面标定已更新，请刷新控制台后重新描点", true);
+          }
+          profile.mirror_view = saved.mirror_view;
+          profile.roi_revision = saved.roi_revision;
+          if (selectedStream() !== profile) return;
+          updateStreamMeta();
+          await refreshPreview(false);
+        } catch (error) { showToast("标定已变化，请刷新控制台", true); }
+      });
       const pb = $("preview-button");
       if (pb) pb.addEventListener("click", () => refreshPreview(true));
       const ogc = $('open-ground-calibration');
@@ -757,7 +830,13 @@
       const stp = $("stop-button");
       if (stp) stp.addEventListener("click", stopAnalysis);
       const sid = $("stream_id");
-      if (sid) sid.addEventListener("change", updateStreamMeta);
+      if (sid) sid.addEventListener("change", () => {
+        resetUpload();
+        $("local_video_file").value = "";
+      });
+      initVideoContext();
+      $("llm_coach").addEventListener("change", syncRemoteCoach);
+      $("roi_enabled").addEventListener("change", syncRemoteCoach);
       const analysisMode = $("analysis_mode");
       if (analysisMode) analysisMode.addEventListener("change", updateStreamMeta);
       const poseModel = $("pose_model");

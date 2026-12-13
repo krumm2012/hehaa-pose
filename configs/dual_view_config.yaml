@@ -2,19 +2,19 @@ camera_profile: camera04_mirror_booth
 mirror_view:
   enabled: true
   reflection_roi:
-  - 0.4762
-  - 0.0
-  - 0.8355
-  - 0.3479
+  - 0.2086
+  - 0.084
+  - 0.5746
+  - 0.4736
   polygon:
-  - - 0.4824
-    - 0.0
-  - - 0.8355
-    - 0.0035
-  - - 0.8305
-    - 0.3479
-  - - 0.4762
-    - 0.2951
+  - - 0.2184
+    - 0.084
+  - - 0.5746
+    - 0.1042
+  - - 0.5566
+    - 0.466
+  - - 0.2086
+    - 0.4736
   padding: 0.0
   horizontal_flip: true
   target_size:

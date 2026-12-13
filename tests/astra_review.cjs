@@ -8,15 +8,16 @@ function page() {
   const root = join(__dirname, '..');
   const nodes = new Map();
   const element = id => {
-    if (!nodes.has(id)) nodes.set(id, { children: [], querySelectorAll: () => [], value: '' });
+    if (!nodes.has(id)) nodes.set(id, { children: [], querySelectorAll: () => [], addEventListener(){}, value: '' });
     return nodes.get(id);
   };
   const html = readFileSync(join(root, 'astra.html'), 'utf8');
   const code = readFileSync(join(root, 'static/js/astra.js'), 'utf8');
   const ctx = vm.createContext({
-    document: { getElementById: element },
+    document: { getElementById: element, addEventListener(){} },
     fetch: () => new Promise(() => {}),
   });
+  vm.runInContext(readFileSync(join(root, 'static/js/student_picker.js'), 'utf8'), ctx);
   vm.runInContext(code, ctx);
   const row = {
     case: { case: 2, original: [12, 17, 24], candidates: [17] }, event_id: 2,
@@ -149,6 +150,12 @@ test('Growth timeline keeps replays separate from accepted drills and escapes hi
     drills:[{position:2,focus:'contact',drill:'<img>',check:'复查'}],retests:[],runs:[{versions:3},{versions:1}]
   }]});
   assert.match(view,/查看 4 个版本/);
+  assert.match(view,/首次分析时间 · 未读到 OSD/);
+  const stamp=Date.parse("2026-12-07T15:15:17+08:00")/1000;
+  const row={training_timestamp:stamp,recorded_at:stamp,first_seen:1,time_basis:"osd_inferred",runs:[],
+    session_id:"abc",strokes:{},drills:[],retests:[],count:1};
+  assert.match(ctx.rowMarkup(row,1),/2026\/12\/07 15:15:17[\s\S]+OSD 回推/);
+  assert.match(ctx.sessionLabel({...row,timestamp:1}),/15:15:17 · OSD 回推/);
   assert.match(view,/case=2#practice-plan/);
   assert.doesNotMatch(view,/<img>|<name>/);
   const version=ctx.versionMarkup({kind:'replay',version_id:'r',swings:[{
@@ -157,4 +164,187 @@ test('Growth timeline keeps replays separate from accepted drills and escapes hi
   assert.match(version,/不计为复测/);
   assert.match(version,/F0 \/ F3 \/ F5/);
   assert.doesNotMatch(version,/当前采用|<script>/);
+});
+
+test('Growth selector groups by owner, uses ledger counts and filters the session picker',()=>{
+  const {ctx,element}=page();
+  ctx.testRows=[
+    {session_id:'first',player_id:'p1',player_name:'A',growth_recordings:1},
+    {session_id:'replay',player_id:'p1',player_name:'A',growth_recordings:1},
+    {session_id:'other',player_id:'p2',player_name:'B',growth_recordings:0},
+  ];
+  assert.deepEqual(Object.fromEntries(ctx.studentGroups(ctx.testRows)),{p1:'A · 1 段',p2:'B · 0 段'});
+  vm.runInContext('sessions=testRows;studentSessions("p1","replay")',ctx);
+  assert.match(element('session').innerHTML,/value="replay" selected/);
+  assert.doesNotMatch(element('session').innerHTML,/other/);
+  vm.runInContext('studentSessions("p2")',ctx);
+  assert.doesNotMatch(element('session').innerHTML,/first|replay/);
+});
+
+function playbackPage() {
+  const {ctx,element}=page();
+  const player=element('video'),button=element('drill-link');
+  const scheduled=new Map();
+  let id=0;
+  Object.assign(ctx,{
+    requestAnimationFrame:fn=>{scheduled.set(++id,fn);return id;},
+    cancelAnimationFrame:key=>scheduled.delete(key),
+    setTimeout,clearTimeout,
+  });
+  button.classList={add(){},remove(){}};
+  Object.assign(player,{readyState:3,currentTime:0,playbackRate:1.25,paused:true,
+    pause(){this.paused=true;},play(){this.paused=false;this.onplaying();return Promise.resolve();}});
+  vm.runInContext('frames=[0,8,17,19];times={0:0,8:.304,17:.664,19:.79};positionVideo(row,{start_frame:0,contact_frame:8,end_frame:17},[])',ctx);
+  return {ctx,element,button,player,scheduled};
+}
+
+test('Slow replay starts at frame zero, follows source timestamps and stops at the adopted end',async()=>{
+  const {player,button,element,scheduled}=playbackPage();
+  assert.equal(player.currentTime,.304);
+  element('conditions').value='保留未提交草稿';
+  await button.onclick();
+  assert.equal(player.currentTime,0);
+  assert.equal(player.playbackRate,.5);
+  assert.match(button.textContent,/暂停第 2 拍/);
+  player.currentTime=.52;
+  player.ontimeupdate();
+  assert.equal(element('time').textContent,'F8 · 0.304 s');
+  player.currentTime=.68;
+  player.ontimeupdate();
+  assert.equal(player.currentTime,.664);
+  assert.equal(player.paused,true);
+  assert.equal(player.playbackRate,1.25);
+  assert.match(element('replay-status').textContent,/完成.*F17/);
+  assert.match(button.textContent,/回看第 2 拍/);
+  assert.equal(element('conditions').value,'保留未提交草稿');
+  assert.equal(scheduled.size,0);
+});
+
+test('Pause, manual seek and stale playback promises cannot restart an old swing',async()=>{
+  const {player,button,element,scheduled,ctx}=playbackPage();
+  await button.onclick();
+  player.currentTime=.23;
+  await button.onclick();
+  assert.equal(player.currentTime,.23);
+  assert.match(element('replay-status').textContent,/已暂停/);
+  let resolve;
+  player.play=()=>new Promise(done=>{resolve=done;});
+  const old=button.onclick();
+  vm.runInContext('jump(8)',ctx);
+  resolve();
+  await old;
+  assert.equal(scheduled.size,0);
+  assert.equal(player.playbackRate,1.25);
+  assert.equal(player.currentTime,.304);
+  assert.equal(element('replay-status').hidden,true);
+  player.play=()=>Promise.reject(Error('blocked'));
+  await button.onclick();
+  assert.match(element('replay-status').textContent,/无法开始/);
+  assert.equal(player.playbackRate,1.25);
+});
+
+test('Practice is independent of playback and unavailable frame ranges cannot start a replay',()=>{
+  const {ctx,element,button}=playbackPage();
+  Object.assign(ctx.row,{advice_active:true});
+  ctx.row.coaching.focus='contact';
+  vm.runInContext('positionVideo(row,{start_frame:1,contact_frame:8,end_frame:17},[])',ctx);
+  assert.equal(button.hidden,true);
+  assert.equal(element('practice-link').hidden,false);
+  assert.match(element('practice-link').textContent,/击球位置/);
+  let focused=false;
+  Object.assign(element('practice-plan'),{focus(){focused=true;},scrollIntoView(){}});
+  element('practice-link').onclick();
+  assert.ok(focused);
+  ctx.row.advice_active=false;
+  vm.runInContext('positionVideo(row,{start_frame:0,contact_frame:8,end_frame:17},[])',ctx);
+  assert.equal(button.hidden,false);
+  assert.equal(element('practice-link').hidden,true);
+});
+
+test('Verified ownership saves a missing avatar once and updates the correct student only',async()=>{
+  const {ctx,element}=page();
+  vm.runInContext(readFileSync(join(__dirname,'..','static/js/growth.js'),'utf8'),ctx);
+  const controls=[{},{},{dataset:{}}], selection={value:'verified'}, note={}, link={};
+  const tools={isConnected:true,querySelector:q=>q==='select'?selection:q==='small'?note:link,
+    querySelectorAll:()=>controls};
+  const panel={appendChild(){}};
+  ctx.location={origin:'http://localhost'};
+  ctx.URL=URL;
+  ctx.confirm=()=>true;
+  ctx.document.createElement=tag=>tag==='details'?tools:{};
+  for(const id of ['student-avatar','growth-avatar']){
+    element(id).replaceChildren=function(img){this.photo=img};
+  }
+  element('student').value='p1';
+  element('session').value='verified';
+  ctx.rows=[{player_id:'p1',player_name:'A',session_id:'verified'},{player_id:'p2',player_name:'B',session_id:'other'}];
+  vm.runInContext('sessions=rows',ctx);
+  const calls=[];
+  const photo={session_id:'verified',url:'/api/players/avatar?player_id=p1&v=123'};
+  let match='p2';
+  ctx.fetch=async (url,options)=>{
+    calls.push([url,JSON.parse(options.body)]);
+    return {ok:true,json:async()=>url.endsWith('avatar')?photo:{player_id:match}};
+  };
+  ctx.ownershipTools(panel,'p1');
+  await controls[0].onclick();
+  assert.equal(calls.length,1);
+  assert.equal(controls[1].hidden,false);
+  match='p1';
+  await controls[0].onclick();
+  assert.deepEqual(calls.at(-1),['/api/players/training-history/avatar',
+    {player_id:'p1',session_id:'verified',only_missing:true}]);
+  assert.equal(element('student-avatar').photo.src,'http://localhost'+photo.url);
+  assert.equal(element('growth-avatar').photo.src,'http://localhost'+photo.url);
+  assert.equal(ctx.rows[1].avatar,undefined);
+  await controls[0].onclick();
+  assert.equal(calls.filter(c=>c[0].endsWith('/avatar')).length,1);
+  assert.match(note.textContent,/核对成功/);
+  ctx.showStudentAvatar(element('student-avatar'), {player_id:'default'});
+  assert.equal(element('student-avatar').hidden,true);
+});
+
+test('Avatar picker uses one row per student, fallback initials and the session change handler',()=>{
+  const {ctx,element}=page();
+  ctx.location={origin:'http://localhost'};
+  ctx.URL=URL;
+  ctx.Event=Event;
+  ctx.rows=[
+    {player_id:'a',player_name:'Alice',avatar:{url:'/api/players/avatar?player_id=a'},growth_recordings:2},
+    {player_id:'a',player_name:'Alice',avatar:{url:'/api/players/avatar?player_id=a'},growth_recordings:2},
+    {player_id:'b',player_name:'Bob',avatar:{url:'/api/players/avatar?player_id=a'},growth_recordings:1}
+  ];
+  vm.runInContext('sessions=rows',ctx);
+  const select=element('student'),trigger=element('student-trigger'),list=element('student-list');
+  const div=()=>({children:[],classList:{add(){},remove(){}},scrollIntoView(){},setAttribute(k,v){this[k]=v},
+    removeAttribute(k){delete this[k]},replaceChildren(...nodes){this.children=nodes},append(...nodes){this.children.push(...nodes)}});
+  ctx.document.createElement=div;
+  Object.assign(trigger,div(),{focus(){}});
+  Object.assign(list,div(),{hidden:true});
+  let change;
+  select.options=[{value:'a',selected:true,index:0},{value:'b',selected:false,index:1}];
+  select.selectedIndex=0;
+  select.dispatchEvent=e=>{change=e.type};
+  trigger.onclick();
+  assert.equal(list.children.length,2);
+  const [alice,bob]=list.children;
+  assert.equal(alice.children[0].children[0].src,'http://localhost/api/players/avatar?player_id=a');
+  assert.equal(alice.children[2].textContent,'2 段');
+  assert.equal(bob.children[0].textContent,'B');
+  assert.equal(bob.children[0].children.length,0);
+  bob.onclick();
+  assert.equal(select.selectedIndex,1);
+  assert.equal(change,'change');
+  assert.equal(list.hidden,true);
+});
+
+test("analysis links use the published event ID even when queue positions differ", () => {
+  const {ctx,element} = page();
+  ctx.query = new URLSearchParams("event_id=0");
+  assert.equal(vm.runInContext("row.event_id=0; requestedCase(query)",ctx),2);
+  ctx.query = new URLSearchParams("event_id=33");
+  assert.equal(vm.runInContext("current={events:[{event_id:33}]}; requestedCase(query)",ctx),1);
+  ctx.query = new URLSearchParams("event_id=32");
+  assert.equal(vm.runInContext("requestedCase(query)",ctx),undefined);
+  assert.match(element("notice").textContent,/找不到指定动作/);
 });

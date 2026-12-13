@@ -2,7 +2,7 @@
 // Same-origin, student-scoped reads. Fetch per-swing history only when expanded.
 const versionLabel={raw:"原始检测",astra:"Astra 初评",correction:"人工复核",reassessment:"修订后重评",
   manual:"整段定稿",draft:"整段草稿",practice:"练习与复测",replay:"独立重跑对照"};
-const dateText=ts=>new Date(ts*1000).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+const dateText=ts=>new Date(ts*1000).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false,timeZone:"Asia/Shanghai"});
 const reviewUrl=(session,position)=>"/astra?session_id="+encodeURIComponent(session)+(position?"&case="+Number(position):"");
 const growthApi=(pid,session)=>"/api/players/growth?player_id="+encodeURIComponent(pid)+(session?"&session_id="+encodeURIComponent(session):"");
 const countBy=(rows,key)=>rows.reduce((n,r)=>n+r[key],0);
@@ -36,7 +36,8 @@ function rowMarkup(row,max){
   const note=row.draft?"整段核查中":row.kind==="manual"?"整段已定稿":row.reviewed?`逐拍已处理 ${row.reviewed} 拍`:versionLabel[row.kind];
   const action=row.drills[0];
   return `<article class="growth-entry">
-    <div class="growth-row"><div><b>${dateText(row.first_seen).split(" ")[0]}</b>
+    <div class="growth-row"><div><b>${dateText(row.training_timestamp||row.first_seen)}</b>
+      <small>${row.recorded_at?timeBasis(row):"首次分析时间 · 未读到 OSD"}</small>
       <small>${row.runs.length>1?row.runs.length+" 次分析 · 已合并":row.kind==="manual"?"已核对动作与边界":note}</small></div>
     <div><div class="bar-head"><b>${row.count} 拍</b><small>${types||"未检测到挥拍"}</small></div>
       <div class="track"><div style="width:${100*row.count/max}%"></div></div></div>
@@ -45,7 +46,7 @@ function rowMarkup(row,max){
     <a href="${reviewUrl(row.session_id,action?.position)}">${action?"回看第 "+action.position+" 拍":"查看复盘"} ↗</a></div>
     ${row.retests.map(t=>`<p>${side[t.stroke]||"动作"} · ${dimensions[t.focus]}暂评中位数　${t.before}（${t.n_before} 拍）→ ${t.after}（${t.n_after} 拍）　<a href="${reviewUrl(t.target)}">${followUp[t.follow_up]} ↗</a><br>${escapeText(t.note)}</p>`).join("")}
     <details class="runs"><summary>查看 ${countBy(row.runs,"versions")} 个版本</summary>
-      ${row.runs.map(r=>`<div class="run" data-run="${escapeText(r.session_id)}"></div>`).join("")}
+      ${row.runs.map(r=>`<div class="run" data-run="${escapeText(r.session_id)}" data-analyzed="${Number(r.timestamp)}"></div>`).join("")}
     </details></article>`;
 }
 
@@ -54,7 +55,10 @@ function renderGrowth(data){
   const focusRow=rows.find(r=>r.drills.length), drill=focusRow?.drills[0];
   const max=Math.max(1,...rows.map(r=>r.count));
   const comparison="/player-compare?player_id="+encodeURIComponent(data.player_id);
-  return `<div class="growth-title"><h2>${escapeText(data.player_name)} · 成长记录</h2><a href="${comparison}">详细指标与历史管理 ↗</a></div>
+  return `<div class="growth-title">
+    <div class="growth-identity"><span id="growth-avatar" class="student-avatar" aria-hidden="true"></span>
+      <div><h2>${escapeText(data.player_name)} · 成长记录</h2><small>学员 ID　${escapeText(data.player_id)}</small></div>
+    </div><a href="${comparison}">详细指标与历史管理 ↗</a></div>
     <div class="stats">${[["训练录像",rows.length+" 段",data.analyses+" 次分析，按原片去重"],
        ["记录挥拍",countBy(rows,"count")+" 拍","含待复核候选"],["人工签署评分",countBy(rows,"signed")+" 拍","与 AI 暂评分开"],
        ["同条件复测",retests.length+" 次",retests.length?"按动作与训练重点对比":"尚无可比记录"]].map(([label,value,hint])=>
@@ -63,9 +67,111 @@ function renderGrowth(data){
     ${drill?`<section class="focus-card"><div><small>最近可用练习</small><h3>${dimensions[drill.focus]}</h3></div>
        <div><p>${escapeText(drill.drill)}</p><small>复测标准　${escapeText(drill.check)}</small></div>
        <a href="${reviewUrl(focusRow.session_id,drill.position)}#practice-plan">${drill.planned?"查看任务":"安排复测"} →</a></section>`:""}
-    <div class="growth-title"><h3>训练时间线</h3><small>按首次分析日期排列 · 条形长度表示挥拍数</small></div>
+    <div class="growth-title"><h3>训练时间线</h3><small>按训练时间倒序 · 优先采用画面 OSD（北京时间）</small></div>
     <section class="growth-list">${rows.map(r=>rowMarkup(r,max)).join("")||"<p>暂无训练记录</p>"}</section>
     <p class="muted">同一原片的多次分析保留在版本记录里。只有同学员、同标定、同动作、同维度并确认喂球条件相同的复测，才显示前后暂评。</p>`;
+}
+
+function updateAvatar(student, avatar){
+  for(const row of sessions)if(row.player_id===student.player_id)row.avatar=avatar;
+  if(el("student").value!==student.player_id)return;
+  showStudentAvatar(el("student-avatar"),student);
+  showStudentAvatar(el("growth-avatar"),student);
+}
+
+function ownershipTools(panel,player){
+  const rows=sessions.filter(s=>s.player_id===player);
+  if(!rows.length)return;
+  const tools=document.createElement("details");
+  tools.className="block ownership";
+  tools.innerHTML=`<summary>核对录像归属</summary>
+    <p class="muted">本机比对会跳过同一原片。归属确认后补存头像，保留已有头像。仅保存缩略图，不保存人脸特征。</p>
+    <div class="flex"><select aria-label="核对场次">${options(Object.fromEntries(rows.map(r=>[r.session_id,sessionLabel(r)])),sid())}</select>
+    <a target="_blank" rel="noopener">回看原片 ↗</a>
+    <button type="button">本机匹配学员头像</button><button type="button" hidden></button>
+    <button type="button" class="avatar-action" hidden></button></div>
+    <small role="status"></small>`;
+  panel.appendChild(tools);
+  const select=tools.querySelector("select"), note=tools.querySelector("small");
+  const [find,accept,save]=tools.querySelectorAll("button");
+  const avatarAction=()=>{
+    const avatar=rows[0].avatar;
+    delete save.dataset.confirm;
+    save.hidden=player==="default";
+    save.disabled=!!avatar?.url&&avatar.session_id===select.value;
+    save.textContent=save.disabled?"当前头像来源":avatar?.url?"用本场更新头像":"确认归属并保存头像";
+  };
+  const busy=value=>{
+    find.disabled=select.disabled=accept.disabled=value;
+    avatarAction();
+    if(value)save.disabled=true;
+  };
+  let turn=0;
+  select.onchange=()=>{
+    ++turn;
+    tools.querySelector("a[target]").href=reviewUrl(select.value);
+    note.textContent="";accept.hidden=true;find.disabled=false;
+    avatarAction();
+  };
+  select.onchange();
+  const post=(url,data)=>get(url,{method:"POST",headers:{"Content-Type":"application/json","X-Control-Token":token},body:JSON.stringify(data)});
+  const storePhoto=async(student,session_id,only_missing)=>{
+    const avatar=await post("/api/players/training-history/avatar",{player_id:student.player_id,session_id,only_missing});
+    if(tools.isConnected)updateAvatar(student,avatar);
+  };
+  save.onclick=async()=>{
+    if(save.dataset.confirm!=="yes"){
+      accept.hidden=true;
+      save.dataset.confirm="yes";
+      save.textContent="确认保存";
+      note.textContent="请确认所选录像属于 "+rows[0].player_name+"。将从本场截取单人头像，无法裁剪时使用训练截图。";
+      return;
+    }
+    busy(true);accept.hidden=true;note.textContent="正在本机截取头像…";
+    try{
+      await storePhoto(rows[0],select.value,false);
+      note.textContent="头像已保存至本机数据库。";
+    }catch(e){note.textContent=e.message;}
+    finally{busy(false);}
+  };
+  find.onclick=async()=>{
+    if(!confirm("仅本次在本机比对录像，核对成功后补存学员头像缩略图。请确认已获相关人员授权。"))return;
+    const request=++turn, session_id=select.value;
+    accept.hidden=true;busy(true);note.textContent="正在本机比对…";
+    try{
+      const result=await post("/api/video/face-suggestion",{session_id,consent:true});
+      if(turn!==request||!tools.isConnected)return;
+      const match=sessions.find(s=>s.player_id===result.player_id);
+      if(!match){note.textContent=result.message||"没有可用建议。";return;}
+      if(match.player_id===player){
+        if(!match.avatar?.url){
+          note.textContent="归属一致，正在补存头像…";
+          try{await storePhoto(match,session_id,true);}
+          catch(e){note.textContent="归属一致，头像未保存。"+e.message;return;}
+        }
+        note.textContent="核对成功，学员头像已保存在本机。";
+        return;
+      }
+      note.textContent="请先回看，确认后只更改所选场次的归属。";
+      accept.hidden=false;accept.textContent="改为 "+match.player_name;
+      accept.onclick=async()=>{
+        if(!confirm(`确认将「${select.selectedOptions[0].textContent}」归给 ${match.player_name}？`))return;
+        busy(true);
+        try{
+          await post("/api/players/training-history/assign",{session_id,expected_player_id:player,player_id:match.player_id});
+          if(!match.avatar?.url){
+            try{await storePhoto(match,session_id,true);}
+            catch(e){
+              note.textContent="归属已修改，头像未保存。"+e.message+" 请刷新后重试。";
+              return;
+            }
+          }
+          if(tools.isConnected)location.assign(reviewUrl(session_id)+"&view=growth");
+        }catch(e){note.textContent=e.message;busy(false);}
+      };
+    }catch(e){if(turn===request)note.textContent=e.message;}
+    finally{if(turn===request)busy(false);}
+  };
 }
 
 async function showGrowth(session){
@@ -73,7 +179,8 @@ async function showGrowth(session){
   const player=session?.player_id;
   const id=sid();
   if(!player||player==="default"){
-    panel.innerHTML='<p class="block">这场训练未绑定学员。请在<a href="/player-compare">历史管理</a>中确认归属后查看成长记录。</p>';
+    panel.innerHTML='<p class="block">这场训练未绑定学员。请在<a href="/player-compare?view=history">历史管理</a>中确认归属后查看成长记录。</p>';
+    ownershipTools(panel,player);
     return;
   }
   panel.textContent="正在读取成长记录…";
@@ -81,6 +188,8 @@ async function showGrowth(session){
     const data=await get(growthApi(player),{cache:"no-store"});
     if(id!==sid()||panel.hidden)return;
     panel.innerHTML=renderGrowth(data);
+    updateAvatar(session,data.avatar);
+    ownershipTools(panel,player);
     for(const section of panel.querySelectorAll(".runs")){
       section.ontoggle=async()=>{
         if(!section.open)return;
@@ -90,7 +199,7 @@ async function showGrowth(session){
           run.textContent="正在核对版本…";
           try{
             const history=await get(growthApi(player,run.dataset.run),{cache:"no-store"});
-            run.innerHTML=`<a href="${reviewUrl(run.dataset.run)}">分析记录 · ${escapeText(run.dataset.run.slice(-6))} ↗</a>`+
+            run.innerHTML=`<a href="${reviewUrl(run.dataset.run)}">分析于 ${dateText(Number(run.dataset.analyzed))} · ${escapeText(run.dataset.run.slice(-6))} ↗</a>`+
               history.versions.map(versionMarkup).join("");
           }catch(e){delete run.dataset.loaded;run.textContent=e.message;}
         }

@@ -84,6 +84,35 @@ class PlayerStrokeHistoryTests(unittest.TestCase):
         self.assertEqual(profile["forehand"]["total_swings"], 2)
         self.assertEqual(profile["other_swings_count"], 1)
         self.assertEqual(profile["total_swings"], 5)
+        self.assertEqual(profile["forehand"]["swings_with_qualified_metrics"], 0)
+
+    def test_median_is_rounded_after_aggregation_in_both_views(self):
+        self.store_session("precision", 1.0, [("Forehand", 12.004, False), ("Forehand", 12.012, False)])
+        profile = self.db.get_player_global_profile()["forehand"]
+        comparison = self.db.compare_player_sessions(stroke_type="Forehand")["sessions"][0]
+        self.assertEqual(profile["metrics"]["shoulder_turn_change"]["median"], 12.01)
+        point = profile["trend_series"][0]
+        self.assertEqual(point["shoulder_turn_change"], comparison["metrics"]["shoulder_turn_change"]["median"])
+        self.assertEqual(point["consistency_index"], comparison["consistency_index"])
+
+    def test_time_duplicate_shadow_and_review_scope_match_profile(self):
+        now = datetime.now(timezone.utc).timestamp()
+        self.store_session("old", now - 40*86400, [("Forehand", 10, False)])
+        self.store_session("fresh", now - 2*86400, [("Forehand", 30, False), ("Forehand", 90, True)])
+        self.store_session("repeat", now - 86400, [("Forehand", 40, False), ("Forehand", 99, True)])
+        self.store_session("other", now - 10, [("Backhand", 15, False)])
+        with closing(self.db._connect()) as conn, conn:
+            conn.execute("UPDATE sessions SET source_sha256=? WHERE session_id IN ('fresh','repeat')", ("a"*64,))
+        self.db.save_coach_review("default","forehand","local","model","all")
+        self.db.save_coach_review("default","forehand","local","model","week",days_scope="7")
+        for dedup, expected in [(True, ["repeat"]), (False, ["fresh","repeat"])]:
+            profile = self.db.get_player_global_profile(days=7, dedup=dedup)["forehand"]
+            comparison = self.db.compare_player_sessions(stroke_type="Forehand", days=7, dedup=dedup)
+            self.assertEqual([row["session_id"] for row in comparison["sessions"]], expected)
+            self.assertEqual([row["session_id"] for row in profile["trend_series"]], expected)
+            self.assertEqual(comparison["sessions"][-1]["metrics"]["shoulder_turn_change"]["median"],40)
+            self.assertEqual((profile["latest_review"] or {}).get("review_text"),"week" if dedup else None)
+        self.assertEqual(self.db.get_player_global_profile()["forehand"]["latest_review"]["review_text"],"all")
 
     def test_reviews_keep_independent_scopes_after_reopen(self):
         refs = [{"session_id": "training", "event_id": 1, "clip_url": "/artifacts/clips/clip_1.mp4"}]

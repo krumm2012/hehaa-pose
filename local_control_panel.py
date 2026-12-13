@@ -21,7 +21,7 @@ import time
 import webbrowser
 from collections import deque
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,6 +35,7 @@ import yaml
 
 from analysis_data_contracts import generate_session_id
 from calibrate_roi import capture_calibration_frame
+from control_panel import mirror_context
 from manual_review_workflow import (
     MAX_ANNOTATION_BYTES,
     discover_session_paths,
@@ -223,6 +224,7 @@ class LocalPipelineController:
         self._public_command: List[str] = []
         self._artifacts: Dict[str, str] = {}
         self._ground_contexts = {}
+        self._mirror_contexts = {}
         self._session_store = SessionStore(self.workspace, self._lock, lambda: self._artifacts)
         self.review_center = ReviewCenter(self)
 
@@ -298,6 +300,8 @@ class LocalPipelineController:
     def public_config(self) -> Dict[str, Any]:
         config = yaml.safe_load(self.config_path.read_text(encoding="utf-8")) or {}
         realtime = config.get("realtime_swing") or {}
+        from astra_transport import configured as astra_configured
+        deepseek_env = (realtime.get("deepseek") or {}).get("api_key_env") or "DEEPSEEK_API_KEY"
         roi = config.get("roi_settings") or {}
         perf = config.get("pipeline_perf") or {}
         default_stream = next(
@@ -326,12 +330,13 @@ class LocalPipelineController:
         pose_n_available = (self.workspace / "yolo26n-pose.mlpackage").is_dir()
         return {
             "token": self.token,
+            "coach_providers": {"astra": astra_configured(), "deepseek": bool(os.environ.get(deepseek_env, "").strip())},
             "resident_models": self._resident_model_status(),
             "camera_credentials_configured": {
                 stream["stream_id"]: all(self._saved_credentials(stream["stream_id"]))
                 for stream in self.streams
             },
-            "streams": self.streams,
+            "streams": [dict(s, roi_revision=mirror_context.profile_revision(s)) for s in self.streams],
             "detector_model": {
                 "path": det_model_path,
                 "label": det_model_label,
@@ -401,6 +406,7 @@ class LocalPipelineController:
                     realtime.get("settle_frames") or 15
                 ),
                 "deepseek_coach": False,
+                "llm_coach": "off",
                 "coach_tts": bool((realtime.get("coach_tts") or {}).get("enabled", False)),
                 "coach_tts_playback": bool((realtime.get("coach_tts") or {}).get("playback", True)),
                 "hdmi_output": False,
@@ -445,6 +451,21 @@ class LocalPipelineController:
                     "analysis_build": analysis_build_info(),
                 },
             }
+
+    def video_context(self, payload, *, face=False):
+        from control_panel.video_context import video_context
+        if face:
+            from control_panel.face_suggestion import suggest_player, session_source
+            if payload.get("consent") is not True:
+                raise ValueError("请确认本次本机人脸比对已获授权")
+            if payload.get("session_id"):
+                source = session_source(self._session_store, payload["session_id"])
+                return suggest_player(self._session_store, source, exclude_session=payload["session_id"])
+        stream = self._stream_from_payload({"stream_id": LOCAL_VIDEO_ID, "video_id": payload.get("video_id")})
+        source = Path(stream["source"])
+        if face:
+            return suggest_player(self._session_store, source)
+        return video_context(self._session_store, self.streams, source)
 
     def preview(self, payload: Dict[str, Any]) -> bytes:
         stream = self._stream_from_payload(payload)
@@ -647,6 +668,11 @@ class LocalPipelineController:
                 return {'preparation': None}
         settings = ControlSettings.from_payload(payload)
         stream = self._stream_from_payload(payload)
+        historical = stream.get("historical_profile")
+        if historical and not settings.roi_enabled:
+            raise ValueError("使用历史标定时请启用 ROI")
+        if settings.stream_id == LOCAL_VIDEO_ID and not settings.mapped_stream_id:
+            settings = replace(settings, roi_enabled=False, algo2_dual_view=False)
         with self._lock:
             self._refresh_process_state()
             if self._state in {"running", "stopping"}:
@@ -674,6 +700,9 @@ class LocalPipelineController:
             roi["enabled"] = settings.roi_enabled
             roi["auto_load_config"] = True
             roi["roi_config_path"] = str(self.roi_config_path)
+            if historical:
+                # Include all geometry in the preparation signature before writing the private YAML.
+                roi["history_key"] = payload["history_key"]
             roi["crop_margin"] = settings.crop_margin
             target_id = (
                 settings.mapped_stream_id
@@ -701,7 +730,10 @@ class LocalPipelineController:
                     binding = source_binding(source, ground_stream_id)
                 if source_stamp:
                     ground_binding = binding_key, binding
-                resolved = self._resolve_ground_calibration(binding)
+                if historical:
+                    resolved["calibration"] = store.load(binding)
+                else:
+                    resolved = self._resolve_ground_calibration(binding)
             config['ground_reference'] = ({**resolved,
                                          'context_stream_id': ground_stream_id}
                                         if resolved['calibration'] is not None else {})
@@ -748,6 +780,15 @@ class LocalPipelineController:
 
     def _spawn_analysis(self, settings, stream, config, runtime_config, output_dir,
                         effective_pose_model, signature):
+        if stream.get("historical_profile"):
+            snapshot = runtime_config.with_name("historical_roi.yaml")
+            profile = dict(stream["historical_profile"])
+            profile["roi_points"] = profile.pop("points")
+            profile["roi_enabled"] = profile.pop("enabled")
+            profile["stream_label"] = profile.pop("label")
+            snapshot.write_text(yaml.safe_dump({"streams": [profile]}, allow_unicode=True), encoding="utf-8")
+            # Never mutate the prepared launch's signature with a random temporary path.
+            config = dict(config, roi_settings=dict(config["roi_settings"], roi_config_path=str(snapshot)))
         runtime_config.write_text(
             yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding="utf-8",
         )
@@ -800,6 +841,7 @@ class LocalPipelineController:
         self._artifacts.clear()
         self._artifacts.update(launch.artifacts)
         req_player_id = str(payload.get("player_id") or "").strip()
+        warning = None
         if req_player_id and launch.artifacts.get("session_id"):
             try:
                 (self.workspace / launch.artifacts["session_dir"]).mkdir(parents=True, exist_ok=True)
@@ -807,9 +849,11 @@ class LocalPipelineController:
                     {"session_id": launch.artifacts["session_id"], "player_id": req_player_id}
                 )
             except Exception:
-                pass
+                warning = "分析已启动，但学员绑定失败。请在历史管理中核对归属。"
+                self._logs.append(warning)
         self._notify_change()
-        return self.status()
+        status = self.status()
+        return dict(status, player_warning=warning) if warning else status
 
     def _start_log_reader(self, launch):
         threading.Thread(
@@ -896,13 +940,22 @@ class LocalPipelineController:
         return self._session_store.session_summary(session_id)
 
     def list_sessions(self) -> List[Dict[str, Any]]:
-        return self._session_store.list_sessions()
+        rows = self._session_store.list_sessions()
+        counts = self._session_store.ledger.recording_counts(rows)
+        avatars = self.training_history.avatars()
+        return [dict(s, growth_recordings=counts.get(s["player_id"], 0),
+                     avatar=avatars.get(s["player_id"])) for s in rows]
 
     def player_growth(self, player_id, session_id=None):
-        return self._session_store.growth(player_id, session_id)
+        data = self._session_store.growth(player_id, session_id)
+        if not session_id:
+            data["avatar"] = self.training_history.avatars().get(player_id)
+        return data
 
     def list_players(self) -> List[Dict[str, Any]]:
-        return self._session_store.list_players()
+        avatars = self.training_history.avatars()
+        return [dict(player, avatar=avatars.get(player["player_id"]))
+                for player in self._session_store.list_players()]
 
     def create_or_update_player(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self._session_store.create_or_update_player(payload)
@@ -917,8 +970,11 @@ class LocalPipelineController:
         self,
         player_id: Optional[str] = None,
         stroke_type: Optional[str] = None,
+        *,
+        days: Optional[int] = None,
+        dedup: bool = True,
     ) -> Dict[str, Any]:
-        return self._session_store.compare_player_sessions(player_id, stroke_type)
+        return self._session_store.compare_player_sessions(player_id, stroke_type, days=days, dedup=dedup)
 
     def get_player_global_profile(
         self,
@@ -967,7 +1023,12 @@ class LocalPipelineController:
             return self.training_history.purge_missing(payload, self._active_history_ids())
 
     def list_duplicate_sessions(self, player_id: Optional[str] = None) -> Dict[str, Any]:
-        return self._session_store.list_duplicate_sessions(player_id=player_id)
+        with self._lock, self.review_center.lock:
+            return self._session_store.list_duplicate_sessions(player_id=player_id, busy=self._busy_review_ids())
+
+    def _busy_review_ids(self):
+        return self._active_history_ids() | {sid for sid, job in self.review_center.jobs.items()
+                                             if job["status"] in ("queued", "running")}
 
     def get_swing_trajectory(self, session_id: str, event_id: int) -> Dict[str, Any]:
         return self._session_store.get_swing_trajectory(session_id=session_id, event_id=event_id)
@@ -991,7 +1052,10 @@ class LocalPipelineController:
         if not isinstance(session_ids, list):
             raise ValueError("session_ids 必须是列表")
         mode = str(payload.get("mode") or "archive").strip().lower()
-        return self._session_store.cleanup_duplicate_sessions(session_ids=session_ids, mode=mode)
+        with self._lock, self.review_center.lock:
+            return self._session_store.cleanup_duplicate_sessions(
+                session_ids=session_ids, mode=mode, player_id=payload.get("player_id"),
+                preview_id=payload.get("preview_id"), busy=self._busy_review_ids())
 
     generate_player_global_review = player_review.generate_player_global_review
 
@@ -1072,66 +1136,33 @@ class LocalPipelineController:
                     raise ValueError("无法解码视频，请选择可播放的视频文件")
             finally:
                 capture.release()
-            self._last_uploaded_video = target
         except Exception:
             target.unlink(missing_ok=True)
             raise
         return {"video_id": video_id, "size": length}
 
-    def _get_mirror_calibrator(self, stream_id: Optional[str] = None) -> Any:
-        from calibrate_mirror import MirrorCalibrationServer
-        video_to_use = getattr(self, "_last_uploaded_video", None)
-        if video_to_use is None or not video_to_use.exists():
-            candidates = [
-                Path("/Users/krum5539/Desktop/Camera/test/40.26.mp4"),
-                Path("/Users/krum5539/Desktop/Camera/49.35.mp4"),
-            ]
-            for c in candidates:
-                if c.exists():
-                    video_to_use = c
-                    break
-        if video_to_use is None or not video_to_use.exists():
-            video_to_use = Path("/Users/krum5539/Desktop/Camera/test/40.26.mp4")
+    def mirror_open(self, payload):
+        return mirror_context.open_context(self, payload, capture_calibration_frame)
 
-        return MirrorCalibrationServer(
-            video_path=video_to_use,
-            config_path=self.workspace / "configs/dual_view_config.yaml",
-            html_path=self.workspace / "mirror_calibration.html",
-            stream_id=stream_id,
-            roi_config_path=self.roi_config_path,
-        )
+    def mirror_info(self, context_id):
+        return mirror_context.resolve(self, context_id)[1]
 
-    def mirror_info(self, stream_id: Optional[str] = None) -> Dict[str, Any]:
-        calib = self._get_mirror_calibrator(stream_id=stream_id)
-        return {
-            "video_path": str(calib.video_path),
-            "width": calib.width,
-            "height": calib.height,
-            "total_frames": calib.total_frames,
-            "fps": calib.fps,
-            "current_config": calib.get_current_config(stream_id=stream_id),
-        }
+    def mirror_frame(self, index, context_id):
+        editor, _ = mirror_context.resolve(self, context_id)
+        if not 0 <= index < editor.total_frames:
+            raise ValueError("标定帧超出视频范围")
+        return editor.get_frame_jpeg(index)
 
-    def mirror_frame(self, index: int, stream_id: Optional[str] = None) -> bytes:
-        calib = self._get_mirror_calibrator(stream_id=stream_id)
-        return calib.get_frame_jpeg(index)
+    def mirror_save_config(self, payload):
+        return mirror_context.save(self, payload)
 
-    def mirror_save_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        stream_id = payload.get("stream_id")
-        calib = self._get_mirror_calibrator(stream_id=stream_id)
-        roi = payload.get("reflection_roi", [])
-        poly = payload.get("polygon", [])
-        mask_poly = payload.get("mask_polygon", [])
-        return calib.save_config(roi, poly, mask_poly, stream_id=stream_id)
-
-    def mirror_preview_backview(self, payload: Dict[str, Any]) -> bytes:
-        calib = self._get_mirror_calibrator()
-        f_idx = int(payload.get("frame_index", 0))
-        roi = payload.get("reflection_roi", [0.27, 0.10, 0.61, 0.46])
-        poly = payload.get("polygon", [])
-        mask_poly = payload.get("mask_polygon", [])
-        mode = payload.get("mode", "back")
-        return calib.render_backview_preview(f_idx, roi, poly, mask_poly, preview_mode=mode)
+    def mirror_preview_backview(self, payload):
+        editor, _ = mirror_context.resolve(self, payload.get("context_id"), payload.get("stream_id") or "")
+        index = int(payload.get("frame_index", 0))
+        if not 0 <= index < editor.total_frames:
+            raise ValueError("标定帧超出视频范围")
+        return editor.render_backview_preview(index, *mirror_context.geometry(payload),
+                                              preview_mode=payload.get("mode", "back"))
 
     def roi_info(self, stream_id: Optional[str] = None) -> Dict[str, Any]:
         target_id = stream_id or (self.streams[0]["stream_id"] if self.streams else "")
@@ -1140,6 +1171,7 @@ class LocalPipelineController:
             raise ValueError(f"未找到机位配置: {target_id}")
         return {
             "stream_id": matched["stream_id"],
+            "roi_revision": mirror_context.profile_revision(matched),
             "label": matched["label"],
             "points": list(matched.get("points") or []),
             "frame_size": list(matched.get("frame_size") or [2560, 1440]),
@@ -1149,7 +1181,15 @@ class LocalPipelineController:
         }
 
     def save_roi_boundary(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            return self._save_roi_boundary(payload)
+
+    def _save_roi_boundary(self, payload):
         stream_id = str(payload.get("stream_id") or "").strip()
+        if payload.get("roi_revision"):
+            current = next((s for s in load_stream_profiles(self.roi_config_path) if s["stream_id"] == stream_id), None)
+            if not current or payload["roi_revision"] != mirror_context.profile_revision(current):
+                raise ValueError("机位标定已更新，请刷新控制台并重新描点")
         points = payload.get("points") or payload.get("roi_points") or []
         if not stream_id:
             raise ValueError("缺少 stream_id")
@@ -1197,17 +1237,6 @@ class LocalPipelineController:
                 ys = [p[1] for p in norm_mirror]
                 mv["reflection_roi"] = [round(min(xs), 4), round(min(ys), 4), round(max(xs), 4), round(max(ys), 4)]
                 mv["enabled"] = True
-                dual_view_path = self.workspace / "configs" / "dual_view_config.yaml"
-                if dual_view_path.exists():
-                    try:
-                        dv_doc = yaml.safe_load(dual_view_path.read_text(encoding="utf-8")) or {}
-                        if "mirror_view" in dv_doc:
-                            dv_doc["mirror_view"]["polygon"] = norm_mirror
-                            dv_doc["mirror_view"]["reflection_roi"] = mv["reflection_roi"]
-                            dual_view_path.write_text(yaml.safe_dump(dv_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
-                    except Exception as e:
-                        self.logger.warning(f"Failed to sync mirror_view to dual_view_config: {e}")
-
         if "exclusion_polygons" in payload and isinstance(payload["exclusion_polygons"], list):
             matched["exclusion_polygons"] = payload["exclusion_polygons"]
 
@@ -1222,6 +1251,7 @@ class LocalPipelineController:
             "points": cleaned_points,
             "mirror_view": dict(matched.get("mirror_view") or {}),
             "message": "ROI 边界与镜面排除配置已成功保存",
+            "roi_revision": mirror_context.profile_revision(self._stream(stream_id)),
         }
 
     def _stream_from_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1237,8 +1267,15 @@ class LocalPipelineController:
 
             mapped_id = str(payload.get("mapped_stream_id") or "").strip()
             matched = next((s for s in self.streams if s["stream_id"] == mapped_id), None) if mapped_id else None
+            if payload.get("history_key"):
+                from control_panel.video_context import resolve_history
+                matched = resolve_history(self._session_store, self.streams, source,
+                                          payload["history_key"], mapped_id)
+            if mapped_id and not matched:
+                raise ValueError("未找到所选机位，请重新选择")
             if matched:
                 return {
+                    **({"historical_profile": matched} if payload.get("history_key") else {}),
                     "stream_id": LOCAL_VIDEO_ID,
                     "mapped_stream_id": mapped_id,
                     "label": f"本地视频 ({matched['label']})",
@@ -1248,6 +1285,7 @@ class LocalPipelineController:
                     "points": list(matched.get("points") or []),
                     "frame_size": list(matched.get("frame_size") or [0, 0]),
                     "mirror_view": dict(matched.get("mirror_view") or {}),
+                    "exclusion_polygons": matched.get("exclusion_polygons") or [],
                     "default": False,
                 }
             return {

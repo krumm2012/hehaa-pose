@@ -25,6 +25,7 @@ from control_panel.db_store import (
     classify_stroke_category,
 )
 from session_evidence_bundle import EVIDENCE_BUNDLE_SCHEMA_VERSION
+from control_panel.recording_time import apply_clocks
 
 
 _EVENT_SUFFIX = "_swing_events.json"
@@ -198,6 +199,7 @@ class TrainingHistory:
                     "LEFT JOIN players p ON s.player_id = p.player_id"
                 )
             }
+            apply_clocks(conn, rows.values(), project=True)
             strokes = defaultdict(lambda: dict.fromkeys(_STROKES, 0))
             for row in conn.execute(
                 "SELECT session_id, stroke_type, COUNT(*) AS count FROM swing_events "
@@ -409,6 +411,7 @@ class TrainingHistory:
                 "player_id": row.get("player_id") or DEFAULT_PLAYER_ID,
                 "player_name": row.get("player_name") or DEFAULT_PLAYER_NAME,
                 "timestamp": float(timestamp),
+                "time_basis": row.get("time_basis", "analysis"),
                 "display_time": display_time,
                 "source_name": self._source_name(files, row, source_file),
                 "event_count": event_count,
@@ -469,13 +472,17 @@ class TrainingHistory:
             source_digest = None
             if source and len(source_entries) == 1 and source == self._role_file(files, "source_video", _VIDEO_SUFFIXES):
                 source_digest = source_entries[0].get("sha256")
+            archive = conn.execute("SELECT * FROM duplicate_archives WHERE session_id=?", (sid,)).fetchone()
+            if archive:
+                source_digest = archive["source_sha256"]
             self.db.upsert_session(
                 session_id=sid,
+                player_id=archive["player_id"] if archive else None,
                 display_time=_display_time(timestamp),
                 timestamp=timestamp,
                 events=events,
                 source_name=self._source_name(files, previous, source),
-                source_path=str(source) if source else None,
+                source_path=archive["source_path"] if archive else str(source) if source else None,
                 source_sha256=source_digest if isinstance(source_digest, str) and re.fullmatch(r"[a-fA-F0-9]{64}", source_digest) else None,
                 stream_id=files.session.get("stream_id") if isinstance(files.session.get("stream_id"), str) else None,
                 processing_mode=capture.get("processing_mode") if isinstance(capture.get("processing_mode"), str) else None,
@@ -483,6 +490,9 @@ class TrainingHistory:
                 json_size=files.signature[1],
                 session_dir=str(files.directory),
             )
+            if archive:
+                with conn:
+                    conn.execute("DELETE FROM duplicate_archives WHERE session_id=?", (sid,))
         return "updated" if row else "added"
 
     def restore_archive(self, session_id: str) -> None:

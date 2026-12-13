@@ -144,7 +144,9 @@ class EffectiveSwingEventsTest(unittest.TestCase):
         self.assertEqual([], self.store.history.events(self.sid)["events"])
         self.assertEqual(0, self.store.get_player_global_profile()["total_swings"])
         self.assertEqual(2, self.store.get_player_global_profile(dedup=False)["total_swings"])
-        self.assertEqual([duplicate], self.store.list_duplicate_sessions()["recommended_cleanup_ids"])
+        scan = self.store.list_duplicate_sessions()
+        self.assertEqual([duplicate], [s["session_id"] for s in scan["groups"][0]["duplicates"]])
+        self.assertEqual([], scan["recommended_cleanup_ids"])  # DB-only sibling has no verifiable original.
 
     def test_wrong_source_or_corrupt_snapshot_falls_back_to_raw(self):
         marker = self.publish(corrected=self.corrected)

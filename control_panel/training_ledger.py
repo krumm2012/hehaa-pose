@@ -10,6 +10,8 @@ from pathlib import Path
 from astra_evidence import geometry_key
 from astra_review import snapshot
 from control_panel.db_common import DEFAULT_PLAYER_ID, _SESSION_ID_SAFE_PATTERN
+from control_panel.training_policy import canonical_rank
+from control_panel.recording_time import apply_clocks, training_time
 from control_panel.effective_events import effective_review_signature, load_effective_event_revision
 from manual_review_workflow import _load_json, _sha256_json
 
@@ -252,11 +254,30 @@ class TrainingLedger:
                          'version_id=excluded.version_id, draft=excluded.draft', (sid,current,int(draft)))
         self.cache[sid] = sig
 
+    @staticmethod
+    def _clip_key(row):
+        # Revision-local evidence can change on publication. Group only by the
+        # recording identity shared with the profile and comparison queries.
+        return (row['source_sha256'] or '').strip().lower() or 'session:'+row['session_id']
+
+    def recording_counts(self, visible):
+        allowed = {s['session_id']:s['player_id'] for s in visible if s.get('training_status','eligible') == 'eligible'}
+        clips = {}
+        with self.db._lock, closing(self.db._connect()) as conn:
+            for row in conn.execute("""
+                SELECT s.session_id, s.player_id, s.source_sha256 FROM sessions s
+                JOIN training_heads h USING(session_id)
+            """):
+                if allowed.get(row['session_id']) != row['player_id']:
+                    continue
+                clips.setdefault(row['player_id'], set()).add(self._clip_key(row))
+        return {player: len(keys) for player, keys in clips.items()}
+
     def timeline(self, player, visible, session_id=None):
         """Attribute through today's owner. An analysis date is not a verified capture date."""
         if not player or player == DEFAULT_PLAYER_ID:
             raise ValueError('请先给训练记录绑定具体学员')
-        allowed = {s['session_id'] for s in visible if s['player_id'] == player}
+        allowed = {s['session_id']:s for s in visible if s['player_id'] == player}
         with self.db._lock, closing(self.db._connect()) as conn:
             conn.execute('BEGIN')
             rows = [dict(r) for r in conn.execute("""
@@ -271,11 +292,13 @@ class TrainingLedger:
                 if not any(r['session_id']==session_id for r in rows):
                     raise ValueError('该场次不属于当前学员或版本待同步')
                 return self._history(conn, session_id)
-            current = {r['session_id']:r for r in rows}
             for row in rows:
                 row['metadata'] = json.loads(row['metadata'])
-            failed = [row for row in rows if row['metadata'].get('status') == 'failed']
-            rows = [row for row in rows if row['metadata'].get('status') != 'failed']
+            apply_clocks(conn, rows)
+            failed = [s for s in allowed.values() if s.get('training_status') == 'failed']
+            rows = [row for row in rows if allowed[row['session_id']].get('training_status','eligible') == 'eligible']
+            unindexed = len(allowed) - len(rows) - len(failed)
+            current = {r['session_id']:r for r in rows}
             groups = {}
             for r in rows:
                 moves = conn.execute("""SELECT * FROM training_swings
@@ -300,6 +323,7 @@ class TrainingLedger:
                         for result in plan.get('results', []):
                             target = current.get(result['session_id'])
                             if (target and not target['draft'] and r['geometry']
+                                    and training_time(target) > training_time(r)
                                     and target['geometry']==plan.get('baseline_geometry', r['geometry'])
                                     and result['revision_id']==target['metadata'].get('event_revision_id')
                                     and r['source_sha256'] and target['source_sha256']
@@ -308,20 +332,20 @@ class TrainingLedger:
                                     before=result['before_median'], after=result['after_median'],
                                     n_before=len(plan['baseline']), n_after=len(result['after']),
                                     target=target['session_id'], note=result['practice_note'], follow_up=result['follow_up']))
-                key = r['source_sha256'] or r['metadata'].get('video_sha256') or 'session:'+r['session_id']
+                key = self._clip_key(r)
                 groups.setdefault(key, []).append(r)
             result = []
             for group in groups.values():
-                best = max(group, key=lambda r:(r['kind']=='manual', r['reviewed']>0, r['kind']!='raw',
-                                                r['count'], r['timestamp']))
+                best = max(group, key=lambda r:canonical_rank(allowed[r['session_id']]))
                 item = {k:v for k,v in best.items() if k not in ('metadata','source_sha256')}
                 item['runs'] = [dict(session_id=r['session_id'], timestamp=r['timestamp'], versions=r['versions'],
                                      count=r['count'], kind=r['kind']) for r in group]
                 item['first_seen'] = min(r['timestamp'] for r in group)
+                item['training_timestamp'] = item['recorded_at'] or item['first_seen']
                 result.append(item)
-            result.sort(key=lambda r:r['first_seen'], reverse=True)
+            result.sort(key=lambda r:r['training_timestamp'], reverse=True)
             return dict(player_id=player, player_name=rows[0]['display_name'] if rows else '',
-                        sessions=result, analyses=len(rows), failed=len(failed), unindexed=len(allowed)-len(current))
+                        sessions=result, analyses=len(rows), failed=len(failed), unindexed=unindexed)
 
     @staticmethod
     def _history(conn, sid):

@@ -17,9 +17,9 @@
         </div>
       </div>
       <div class="header-actions">
-        <a href="/mirror-calibration" target="_blank" class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;">
+        <button type="button" data-mirror-open class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;">
           🪞 镜面与人像遮挡标定
-        </a>
+        </button>
         <a id="header-player-compare-link" href="/player-compare" target="_blank" rel="noopener" class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(74,222,128,0.12);border:1px solid rgba(74,222,128,0.55);color:var(--text);font-weight:600;">
           学员成长 ↗
         </a>
@@ -37,7 +37,7 @@
           <div class="card-heading">
             <div>
               <h2>ROI 画面预览</h2>
-              <p>黄色区域参与目标检测，P1–P4 来自当前球场配置</p>
+              <p>黄色为检测区域，红色为镜面，紫色为遮罩或排除区</p>
             </div>
             <div style="display: flex; gap: 8px;">
               <button id="btn-header-roi-edit" class="button" type="button" style="background: rgba(0,240,255,0.12); border-color: var(--cyan); color: var(--cyan); font-weight: 600;">📐 描点编辑</button>
@@ -101,11 +101,11 @@
                   </select>
                 </div>
                 <div class="toolbar-field">
-                  <label for="session-player-select">球员</label>
-                  <select id="session-player-select" class="toolbar-select player-select" title="绑定当前会话归属球员（新启动会话也会自动绑定）">
+                  <label for="session-player-select">学员</label>
+                  <select id="session-player-select" class="toolbar-select player-select" title="设置当前场次的学员，本地录像独立选择">
                     <option value="default">默认球员</option>
                   </select>
-                  <button id="add-player-btn" class="toolbar-btn toolbar-btn-icon" type="button" title="新增球员档案">+</button>
+                  <button id="add-player-btn" class="toolbar-btn toolbar-btn-icon" type="button" aria-label="新增学员" aria-haspopup="dialog" title="新增学员">+</button>
                   <a class="toolbar-btn" id="astra-center" href="/astra" target="_blank" rel="noopener">训练复盘 ↗</a>
                 </div>
               </div>
@@ -140,15 +140,29 @@
               <div id="local-video-field" class="field wide" hidden>
                 <label for="local_video_file">选择本地视频（最大 2 GB）</label>
                 <input id="local_video_file" type="file" accept=".mp4,.mov,.mkv,.avi,.webm,.m4v">
-                <span id="video-upload-status">视频上传至本机后，可刷新预览并启动分析。</span>
+                <div class="upload-feedback">
+                  <span id="video-upload-status" role="status">视频上传至本机后，可刷新预览并启动分析。</span>
+                  <button id="retry-upload" type="button" hidden>重试上传</button>
+                </div>
                 <div style="margin-top: 8px;">
-                  <label for="mapped_stream_id">匹配球场机位（绑定 ROI 与镜面配置）</label>
+                  <label for="mapped_stream_id">拍摄机位</label>
                   <select id="mapped_stream_id" name="mapped_stream_id" style="width: 100%; margin-top: 4px;">
                     <option value="">不使用机位绑定 (全画幅分析)</option>
                   </select>
-                  <span class="help" style="font-size: 11px; color: var(--muted); display: block; margin-top: 2px;">
-                    可将导入的视频映射到指定的球场机位，自动应用该机位的四点 ROI、后墙镜面区域与人像屏蔽。
-                  </span>
+                </div>
+                <div id="video-context" hidden>
+                  <label for="history-profile">ROI、镜面与遮罩</label>
+                  <select id="history-profile"></select>
+                  <span id="history-note" role="status"></span>
+                  <label class="switch" id="history-check" hidden><input type="checkbox" id="history-confirm">已核对预览，仅本次使用历史标定</label>
+                  <label for="video-player">本次分析学员</label>
+                  <div class="session-name-row">
+                    <select id="video-player"><option value="default">待归属</option></select>
+                    <button type="button" id="video-add-player" class="toolbar-btn" aria-haspopup="dialog">＋ 新增学员</button>
+                  </div>
+                  <span id="player-note" role="status"></span>
+                  <button class="button" type="button" id="face-match">本机匹配学员头像</button>
+                  <button class="button" type="button" id="accept-match" hidden></button>
                 </div>
               </div>
               <div id="custom-stream-field" class="field wide" hidden>
@@ -224,24 +238,38 @@
           </div>
 
           <div class="section">
-            <div class="section-title"><h3>Swing 与 Coach</h3><span>事件级实时输出</span></div>
+            <div class="section-title"><h3>挥拍与教练</h3><span>本地实时反馈</span></div>
             <div class="switches" style="margin-top: 0;">
               <label class="switch"><input id="realtime_coach" type="checkbox">本地动作纠错</label>
               <label class="switch"><input id="coach_tts" type="checkbox">Qwen3-TTS 语音播报（MLX）</label>
-              <label class="switch"><input id="deepseek_coach" type="checkbox">DeepSeek 旁路</label>
             </div>
             <div id="tts-playback-field" class="switches" hidden style="padding-left: 18px; margin-top: 8px; grid-template-columns: 1fr;">
               <label class="switch"><input id="coach_tts_playback" type="checkbox">通过本机扬声器播报</label>
             </div>
-            <div class="fields" style="margin-top: 10px;">
-              <div class="field wide">
-                <label for="max_suggestions">建议条数</label>
+            <div class="coach-row local-limit">
+                <label for="max_suggestions">本地建议条数</label>
                 <select id="max_suggestions">
                   <option value="1">1 条</option>
                   <option value="2">最多 2 条</option>
                   <option value="3" selected>最多 3 条 (推荐)</option>
                 </select>
+            </div>
+            <div class="remote-coach">
+              <div class="coach-row"><h4>云端教练</h4><span>仅本次 · 按 API 用量计费</span></div>
+              <div class="coach-row">
+                <label for="llm_coach">逐拍旁路</label>
+                <select id="llm_coach" autocomplete="off" aria-describedby="llm-help">
+                  <option value="off">关闭</option>
+                  <option value="astra">GPT-6.3 Astra</option>
+                  <option value="deepseek">DeepSeek</option>
+                </select>
               </div>
+              <p id="llm-help" aria-live="polite">每拍发送结构化动作数据，不发送视频。结果显示在击球动态流。</p>
+              <label class="coach-row review-switch">
+                <span>录像结束后 · Astra 三轮复核</span>
+                <input type="checkbox" role="switch" id="astra-once" autocomplete="off" aria-describedby="astra-help">
+              </label>
+              <p id="astra-help" aria-live="polite">选择本地录像并绑定机位后可用。向 OpenAI 发送裁剪动作帧和数值。</p>
             </div>
             <details id="advanced-swing-details" style="margin-top: 10px; padding: 8px 10px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px;">
               <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">🎛️ Swing 阈值与诊断导出（默认已优化）</summary>
@@ -332,9 +360,9 @@
             <div class="switches" style="margin-top: 0; margin-bottom: 10px; grid-template-columns: 1fr;">
               <label class="switch"><input id="algo2_dual_view" type="checkbox">启用算法 2.0 虚拟双机位 (Side-by-Side)</label>
             </div>
-            <a href="/mirror-calibration" target="_blank" class="button" style="text-decoration:none;display:flex;align-items:center;justify-content:center;gap:8px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;padding:10px;">
+            <button type="button" data-mirror-open class="button" style="text-decoration:none;display:flex;align-items:center;justify-content:center;gap:8px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;padding:10px;">
               🪞 打开镜面与人像遮挡标定工具 ↗
-            </a>
+            </button>
             <details id="dual-view-geometry-details" style="margin-top: 10px; padding: 8px 10px; background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: 8px;">
               <summary style="cursor: pointer; font-size: 12px; color: var(--muted);">ℹ️ 查看空间光路与虚像深度说明</summary>
               <p style="margin: 8px 0 8px 0; font-size: 12px; color: var(--muted); line-height: 1.5;">
@@ -416,9 +444,6 @@
                 </span>
               </div>
               <input id="output_dir" type="hidden" value="data/analysis_results/control_panel">
-              <label class="field wide"><span><input type="checkbox" id="astra-once" autocomplete="off"> 本次录像结束后自动进行 Astra 三轮复核</span>
-                <small>限已绑定机位的本地录像。向 OpenAI 发送裁剪动作帧和数值，按 API 用量计费。在训练复盘页查看结果。</small>
-              </label>
             </div>
           </div>
         </form>
@@ -444,7 +469,22 @@
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <dialog id="player-dialog" aria-labelledby="player-dialog-title">
+    <form id="player-form">
+      <h2 id="player-dialog-title">新增学员</h2>
+      <label for="player-name">学员姓名</label>
+      <input id="player-name" autocomplete="off" placeholder="输入姓名或昵称" required autofocus>
+      <label class="switch" id="player-bind-row">
+        <input type="checkbox" id="player-bind"><span id="player-bind-text"></span>
+      </label>
+      <p id="player-error" role="alert" hidden></p>
+      <div class="player-actions">
+        <button id="player-cancel" class="button" type="button">取消</button>
+        <button id="player-submit" class="button primary" type="submit">保存学员</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status"></div>
 
   <!-- Impact Freeze Zoom Modal -->
   <div id="freeze-modal" class="modal" hidden style="position: fixed; inset: 0; background: rgba(0,0,0,0.85); z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 20px;" onclick="if(event.target===this)this.hidden=true">
@@ -488,6 +528,7 @@
   </div>
 
   <!-- Modular Scripts -->
+  <script src="/static/js/video_context.js"></script>
   <script src="/static/js/control_panel_core.js"></script>
   <script src="/static/js/video_modal.js"></script>
   <script src="/static/js/swing_feed.js"></script>

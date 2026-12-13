@@ -9,6 +9,7 @@ from astra_review import (_ratings, camera_view, current_coach, event_version, f
 from astra_transport import configured
 from manual_review_workflow import _load_json, discover_session_paths
 from control_panel.effective_events import load_effective_event_revision
+from control_panel.recording_time import training_time
 from analysis_metric_delivery import event_analysis_metrics
 
 
@@ -109,7 +110,7 @@ class ReviewCenter:
             result.update({k: state[k] for k in ('revision_id', 'items', 'calls', 'updated_at')})
             if not result['manual']:
                 result['pending'] = [r['case']['case'] for r in state['items'] if pending_reassessment(r)]
-            players = None
+            sessions = None
             replays = replay_baselines(directory,state)
             result['legacy_geometry'] = state['geometry'].startswith('legacy-')
             for row in result['items']:
@@ -121,10 +122,11 @@ class ReviewCenter:
                             break
                 task = row.get('training')
                 if task:
-                    if players is None:
-                        players = {s['session_id']: s['player_id'] for s in self.controller.list_sessions()}
+                    if sessions is None:
+                        sessions = {s['session_id']: s for s in self.controller.list_sessions()
+                                    if s.get('training_status','eligible') == 'eligible'}
                     origin = replays.get(task['baseline_replay']) if task.get('baseline_replay') else state
-                    task['stale'] = (result['manual'] or players.get(sid) != task['player_id'] or not origin
+                    task['stale'] = (result['manual'] or sessions.get(sid, {}).get('player_id') != task['player_id'] or not origin
                                      or _ratings(origin, task['stroke'], task['focus']) != task['baseline'])
                     for comparison in task['results']:
                         try:
@@ -132,7 +134,8 @@ class ReviewCenter:
                             newer = snapshot(other)
                             other_paths = discover_session_paths(other)
                             comparison['stale'] = (task['stale'] or not newer or event_version(newer) != comparison['revision_id']
-                                                   or players.get(other.name) != task['player_id']
+                                                   or sessions.get(other.name, {}).get('player_id') != task['player_id']
+                                                   or training_time(sessions[other.name]) <= training_time(sessions[sid])
                                                    or other_paths['state'].exists() or other_paths['annotations'].exists())
                         except (ValueError, OSError):
                             comparison['stale'] = True
@@ -153,7 +156,8 @@ class ReviewCenter:
         if action == 'feedback':
             feedback(directory, payload)
         elif action in ('plan', 'retest'):
-            sessions = {s['session_id']: s for s in self.controller.list_sessions()}
+            sessions = {s['session_id']: s for s in self.controller.list_sessions()
+                                    if s.get('training_status','eligible') == 'eligible'}
             target = None
             if action == 'retest':
                 self._directory(payload.get('target'))

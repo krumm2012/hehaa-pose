@@ -231,10 +231,11 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             thresholds=pipeline.realtime_coach_biomechanics,
         )
     if pipeline.deepseek_coach_options['enabled']:
-        from deepseek_realtime_coach import DeepSeekCoachSidecar
+        from deepseek_realtime_coach import RealtimeCoachSidecar
 
         api_key_env = pipeline.deepseek_coach_options['api_key_env']
-        deepseek_sidecar = DeepSeekCoachSidecar(
+        deepseek_sidecar = RealtimeCoachSidecar(
+            provider=pipeline.deepseek_coach_options.get('provider', 'deepseek'),
             api_key=os.environ.get(api_key_env, ''),
             model=pipeline.deepseek_coach_options['model'],
             base_url=pipeline.deepseek_coach_options['base_url'],
@@ -243,9 +244,9 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             max_pending=pipeline.deepseek_coach_options['max_pending'],
             max_chars=pipeline.deepseek_coach_options['max_chars'],
         )
-        key_status = '已配置' if os.environ.get(api_key_env) else '未配置'
+        key_status = '已配置' if deepseek_sidecar.available else '未配置'
         print(
-            f'🧠 [DeepSeek] 旁路Coach已开启'
+            f'🧠 [逐拍旁路] 已开启'
             f' | 模型: {pipeline.deepseek_coach_options["model"]}'
             f' | 超时: {pipeline.deepseek_coach_options["timeout_seconds"]:.1f}s'
             f' | {api_key_env}: {key_status}'
@@ -354,7 +355,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             f' | HTML: {realtime_html}'
             f' | 异步片段线程: {pipeline.realtime_clip_workers}'
             f' | 本地Coach: {"开启" if realtime_coach is not None else "关闭"}'
-            f' | DeepSeek旁路: {"开启" if deepseek_sidecar is not None else "关闭"}'
+            f' | 逐拍旁路: {deepseek_sidecar.model if deepseek_sidecar is not None else "关闭"}'
             f' | Qwen3-TTS: {"开启" if coach_tts_sidecar is not None else "关闭"}'
         )
         if pipeline.realtime_open_report:

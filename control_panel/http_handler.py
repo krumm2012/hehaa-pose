@@ -43,6 +43,14 @@ def _inject_workbench_back_link(html_text: str) -> str:
     return html_text
 
 
+def _analysis_filters(query):
+    days_raw = query.get("days", [None])[0]
+    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
+    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
+    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+    return days_val, dedup_val
+
+
 def create_handler(controller: LocalPipelineController):
     class ControlPanelHandler(BaseHTTPRequestHandler):
         server_version = "TennisControlPanel/1.0"
@@ -93,7 +101,7 @@ def create_handler(controller: LocalPipelineController):
             last_pid = curr_status.get("pid")
             last_returncode = curr_status.get("returncode")
             last_log_count = len(curr_status.get("logs") or [])
-            last_total_events = curr_swings.get("total_events", 0)
+            last_swings = curr_swings
             last_ping_time = time.time()
             last_status_time = time.time()
 
@@ -139,9 +147,11 @@ def create_handler(controller: LocalPipelineController):
                         last_log_count = len(curr_logs)
 
                     curr_swings = controller.session_events()
-                    if curr_swings.get("total_events", 0) != last_total_events:
+                    # Cached reads share immutable event lists. Sidecar/clip updates
+                    # replace them without changing the number of swings.
+                    if curr_swings != last_swings:
                         send_sse_event("swings", curr_swings)
-                        last_total_events = curr_swings.get("total_events", 0)
+                        last_swings = curr_swings
 
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     break
@@ -192,8 +202,7 @@ def create_handler(controller: LocalPipelineController):
                 elif path in ("/api/mirror/info", "/api/info"):
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
-                    s_id = query.get("stream_id", [None])[0]
-                    self._send_json(controller.mirror_info(stream_id=s_id), head_only=head_only)
+                    self._send_json(controller.mirror_info(query.get("context_id", [""])[0]), head_only=head_only)
                 elif path == "/api/mirror/depth-geometry":
                     from urllib.parse import parse_qs, urlsplit
                     from mirror_depth_visualization import compute_mirror_depth_geometry
@@ -208,14 +217,8 @@ def create_handler(controller: LocalPipelineController):
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     f_idx = int(query.get("index", ["0"])[0])
-                    jpeg_bytes = controller.mirror_frame(f_idx)
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpeg_bytes)))
-                    self.send_header("Cache-Control", "public, max-age=60")
-                    self.end_headers()
-                    if not head_only:
-                        self.wfile.write(jpeg_bytes)
+                    image = controller.mirror_frame(f_idx, query.get("context_id", [""])[0])
+                    self._send_bytes(image, "image/jpeg", no_cache=True, head_only=head_only)
                 elif path == "/api/config":
                     self._send_json(controller.public_config(), head_only=head_only)
                 elif path == "/api/roi/config":
@@ -234,6 +237,18 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.list_duplicate_sessions(player_id=p_id), head_only=head_only)
                 elif path == "/api/players":
                     self._send_json({"players": controller.list_players()}, head_only=head_only)
+                elif path == "/api/players/avatar":
+                    from urllib.parse import parse_qs, urlsplit
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        self.send_error(HTTPStatus.FORBIDDEN)
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    image = controller.training_history.avatar_bytes(
+                        query.get("player_id", [""])[0], query.get("v", [""])[0])
+                    if not image:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(image, "image/jpeg", no_cache=True, head_only=head_only)
                 elif path == "/api/players/growth":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
@@ -245,18 +260,17 @@ def create_handler(controller: LocalPipelineController):
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
                     s_type = query.get("stroke_type", [None])[0]
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
-                        controller.compare_player_sessions(player_id=p_id, stroke_type=s_type),
+                        controller.compare_player_sessions(player_id=p_id, stroke_type=s_type,
+                                                           days=days_val, dedup=dedup_val),
                         head_only=head_only,
                     )
                 elif path == "/api/players/global-profile":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
-                    days_raw = query.get("days", [None])[0]
-                    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
-                    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
-                    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
                         controller.get_player_global_profile(
                             player_id=p_id,
@@ -301,10 +315,7 @@ def create_handler(controller: LocalPipelineController):
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
                     side = query.get("stroke_side", ["forehand"])[0]
-                    days_raw = query.get("days", [None])[0]
-                    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
-                    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
-                    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
                         controller.get_player_trajectory_summary(
                             player_id=p_id,
@@ -408,25 +419,13 @@ def create_handler(controller: LocalPipelineController):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if path in ("/api/save_config", "/api/mirror/save_config"):
-                try:
-                    payload = self._read_json(max_bytes=MAX_REQUEST_BYTES)
-                    self._send_json(controller.mirror_save_config(payload))
-                except Exception as exc:
-                    self._send_json({"success": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            if path in ("/api/preview_backview", "/api/mirror/preview_backview"):
-                try:
-                    payload = self._read_json(max_bytes=MAX_REQUEST_BYTES)
-                    jpeg_bytes = controller.mirror_preview_backview(payload)
-                    self._send_bytes(jpeg_bytes, "image/jpeg", no_cache=True)
-                except Exception as exc:
-                    self._send_json({"success": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-
             allowed_paths = {
+                "/api/mirror/open", "/api/save_config", "/api/mirror/save_config",
+                "/api/preview_backview", "/api/mirror/preview_backview",
                 "/api/astra",
                 "/api/preview",
+                "/api/video/context",
+                "/api/video/face-suggestion",
                 "/api/start",
                 "/api/prepare",
                 "/api/video/upload",
@@ -475,11 +474,22 @@ def create_handler(controller: LocalPipelineController):
                         else MAX_REQUEST_BYTES
                     )
                 )
-                if (path == "/api/astra" or (path == "/api/start" and payload.get("astra_review") is True)) and not llm_review_request_is_local(self.headers):
+                remote_coach = path in ("/api/start", "/api/prepare") and (
+                    payload.get("astra_review") is True or payload.get("llm_coach", "off") != "off"
+                    or payload.get("deepseek_coach"))
+                if (path in ("/api/astra", "/api/video/face-suggestion") or remote_coach) and not llm_review_request_is_local(self.headers):
                     self._send_json({"error": "llm_requires_local_json_request"}, status=HTTPStatus.FORBIDDEN)
                     return
-                if path == "/api/astra":
+                if path == "/api/mirror/open":
+                    self._send_json(controller.mirror_open(payload))
+                elif path in ("/api/save_config", "/api/mirror/save_config"):
+                    self._send_json(controller.mirror_save_config(payload))
+                elif path in ("/api/preview_backview", "/api/mirror/preview_backview"):
+                    self._send_bytes(controller.mirror_preview_backview(payload), "image/jpeg", no_cache=True)
+                elif path == "/api/astra":
                     self._send_json(controller.review_center.request(payload))
+                elif path in ("/api/video/context", "/api/video/face-suggestion"):
+                    self._send_json(controller.video_context(payload, face=path.endswith("/face-suggestion")))
                 elif path == "/api/preview":
                     image = controller.preview(payload)
                     self._send_bytes(

@@ -99,6 +99,11 @@ def _metric_summary(key, rows, total_swings, stroke_side):
     return result
 
 
+def has_review_observation(swing):
+    """Use the same evidence gate for the profile preview and provider call."""
+    return any(_qualified_metric(swing, key) is not None for key in REVIEW_METRICS)
+
+
 def build_player_review_evidence(swings, stroke_side):
     """Build an anonymous packet and a private map back to the effective swings."""
     by_session = {session: index for index, session in enumerate(dict.fromkeys(swing['session_id'] for swing in swings))}

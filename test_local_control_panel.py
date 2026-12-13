@@ -813,6 +813,10 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
     def test_sse_events_streaming(self):
         with TemporaryDirectory() as directory:
             controller = self.make_controller(Path(directory))
+            def swings(status):
+                return {"total_events": 1, "events": [{"event_id": 1, "llm_advice": {"status": status}}]}
+
+            controller.session_events = lambda: swings("pending")
             server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(controller))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -828,6 +832,12 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertTrue(line2.startswith("data: {"))
                     data = json.loads(line2[len("data: "):])
                     self.assertEqual(data.get("state"), "stopped")
+                    for status in ("pending", "ready"):
+                        self.assertEqual(response.readline().strip(), b"")
+                        self.assertEqual(response.readline().strip(), b"event: swings")
+                        frame = json.loads(response.readline()[len(b"data: "):])
+                        self.assertEqual(frame["events"][0]["llm_advice"]["status"], status)
+                        controller.session_events = lambda: swings("ready")
             finally:
                 controller.stop_server()
                 server.shutdown()
@@ -1388,7 +1398,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                 # Archive duplicate s1
                 clean_req = urllib.request.Request(
                     f"{base_url}/api/sessions/dedup-cleanup",
-                    data=json.dumps({"session_ids": ["session_20261114T100000Z_s1"], "mode": "archive"}).encode("utf-8"),
+                    data=json.dumps({"session_ids": ["session_20261114T100000Z_s1"], "mode": "archive",
+                                     "player_id": pid, "preview_id": dup_data["preview_id"]}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Control-Token": controller.token},
                     method="POST",
                 )

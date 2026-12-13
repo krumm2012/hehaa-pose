@@ -309,12 +309,14 @@
 
     async function pollSwings(force = false) {
       try {
-        const url = selectedSessionId 
-          ? `/api/session/events?session_id=${encodeURIComponent(selectedSessionId)}` 
+        const requestedSession = selectedSessionId;
+        const url = requestedSession
+          ? `/api/session/events?session_id=${encodeURIComponent(requestedSession)}`
           : "/api/session/events";
         const response = await api(url);
         if (!response.ok) return;
         const data = await response.json();
+        if (requestedSession !== selectedSessionId) return;
         handleSwingsData(data, force);
       } catch (err) {}
     }
@@ -374,6 +376,7 @@
         if (!response.ok) return;
         const data = await response.json();
         const players = data.players || [];
+        if (typeof populateVideoPlayers === "function") populateVideoPlayers(players);
         const sel = document.getElementById("session-player-select");
         if (sel) {
           const prev = sel.value;
@@ -394,26 +397,71 @@
       }
     }
 
-    async function createNewPlayer() {
-      const name = window.prompt("请输入新球员姓名（例如：张三）：");
-      if (!name || !name.trim()) return;
-      try {
-        const res = await api("/api/players", {
-          method: "POST",
-          body: JSON.stringify({ display_name: name.trim() }),
-        });
-        if (!res.ok) return;
-        const created = await res.json();
-        await loadPlayers();
-        const sel = document.getElementById("session-player-select");
-        if (sel && created.player_id) {
-          sel.value = created.player_id;
-          syncPlayerCompareLink();
-          await assignCurrentSessionPlayer(created.player_id);
+    function createNewPlayer(forUpload = false) {
+      const dialog = $("player-dialog"), form = $("player-form"), input = $("player-name");
+      const submit = $("player-submit"), cancel = $("player-cancel"), error = $("player-error");
+      const target = selectedSessionId || activeDisplayedSessionId;
+      const session = cachedSessionsList.find(s => s.session_id === target);
+      const upload = state.videoId;
+      form.reset();
+      error.hidden = true;
+      $("player-bind-row").hidden = !forUpload && !session;
+      $("player-bind").checked = forUpload || session?.player_id === "default";
+      $("player-bind-text").textContent = forUpload ? "用于本次本地录像分析" :
+        session ? `绑定当前场次 · ${new Date(session.timestamp * 1000).toLocaleString("zh-CN",{hour12:false})}（${session.player_name}）` : "";
+      cancel.onclick = () => dialog.close();
+      dialog.oncancel = e => { if (submit.disabled) e.preventDefault(); };
+      form.onsubmit = async e => {
+        e.preventDefault();
+        if (submit.disabled) return;
+        const name = input.value.trim();
+        if (!name) {
+          error.textContent = "请填写学员姓名或昵称";
+          error.hidden = false;
+          input.focus();
+          return;
         }
-      } catch (err) {
-        console.error("创建球员失败:", err);
-      }
+        const bind = $("player-bind").checked;
+        error.hidden = true;
+        input.disabled = submit.disabled = cancel.disabled = $("player-bind").disabled = true;
+        submit.textContent = "正在保存…";
+        let created;
+        try {
+          const res = await api("/api/players", {method:"POST",body:JSON.stringify({display_name:name})});
+          created = await res.json();
+          if (!created?.player_id) throw Error("没有收到学员编号，请刷新后核对");
+          if (bind && session && !forUpload) {
+            await api("/api/sessions/assign-player", {method:"POST",body:JSON.stringify({
+              session_id:target, player_id:created.player_id, expected_player_id:session.player_id
+            })});
+            await loadSessionList();
+          }
+          await loadPlayers();
+          if (forUpload && bind && upload === state.videoId) {
+            $("video-player").value = created.player_id;
+            $("video-player").onchange?.();
+          } else if (!forUpload && !target && !activeDisplayedSessionId) {
+            $("session-player-select").value = created.player_id;
+            syncPlayerCompareLink();
+          }
+          dialog.close();
+          showToast(`已新增学员「${created.display_name}」` + (bind && session && !forUpload ? "，已绑定该场次" : ""));
+        } catch (err) {
+          if (created?.player_id) {
+            dialog.close();
+            showToast(`学员已创建，绑定未完成。${err.message}`,true);
+            await Promise.all([loadSessionList(),loadPlayers()]);
+          } else {
+            error.hidden = false;
+            error.textContent = "新增失败，请重试。" + err.message;
+          }
+        } finally {
+          input.disabled = submit.disabled = cancel.disabled = $("player-bind").disabled = false;
+          submit.textContent = "保存学员";
+        }
+      };
+      dialog.showModal();
+      input.focus();
     }
 
     async function assignCurrentSessionPlayer(playerId) {
@@ -430,7 +478,8 @@
           await loadPlayers();
         }
       } catch (err) {
-        console.error("绑定会话球员失败:", err);
+        syncSessionPlayerDropdown();
+        showToast("绑定学员失败。" + err.message, true);
       }
     }
 
@@ -462,7 +511,8 @@
       const addBtn = document.getElementById("add-player-btn");
       if (addBtn && !addBtn.dataset.bound) {
         addBtn.dataset.bound = "true";
-        addBtn.addEventListener("click", createNewPlayer);
+        addBtn.addEventListener("click", () => createNewPlayer());
+        $("video-add-player")?.addEventListener("click", () => createNewPlayer(true));
       }
       loadPlayers();
     }
@@ -624,6 +674,22 @@
 
     let visibleSwingLimit = 20;
 
+    function remoteCoachHtml(ev) {
+      const result = ev.llm_advice || ev.deepseek_advice;
+      if (!result) return "";
+      const label = result.source === "astra_sidecar" ? "GPT-6.3 Astra" : "DeepSeek";
+      const reasons = {missing_api_key:"未配置密钥", evidence_rejected:"建议未通过证据核查",
+        provider_error:"服务超时或响应异常",
+        stale_request:"排队超时", session_closed:"场次已结束", astra_backlog:"队列已满", deepseek_backlog:"队列已满"};
+      const message = result.status === "ready" ? result.message :
+        result.status === "pending" ? "正在分析…" :
+        (reasons[result.reason] || "旁路暂不可用") + "，保留本地结果";
+      const latency = result.total_latency_ms ?? result.latency_ms;
+      const frames = (result.evidence_frames || []).filter(Number.isInteger).map(n=>"F"+n).join(" ");
+      return `<div class="swing-coach-box remote-advice"><span class="coach-label">${label} · 旁路</span>
+        <span>${escapeHtml(message)}</span><small>${frames} ${latency>0 ? Number(latency)+" ms" : ""}</small></div>`;
+    }
+
     function buildSwingCardHtml(ev) {
         const eid = ev.event_id;
         const isShadow = isShadowEvent(ev);
@@ -692,7 +758,7 @@
         const advices = ev.coach_advices || [];
         const coachHtml = advices.length > 0 ? `
           <div class="swing-coach-box">
-            <span class="coach-label">AI 教练建议</span>
+            <span class="coach-label">本地教练建议</span>
             ${advices.map(a => `<span class="coach-pill">🎯 ${escapeHtml(a.message || a.code)}</span>`).join("")}
           </div>
         ` : (isShadow ? `
@@ -747,6 +813,7 @@
 
             ${renderEventMeasurements(ev)}
             ${coachHtml}
+            <div class="remote-slot">${remoteCoachHtml(ev)}</div>
 
             <div class="swing-media-row">
               ${freezeUrl ? `
@@ -840,7 +907,10 @@
       sliced.forEach((ev, idx) => {
         const eid = ev.event_id;
         const cardId = `swing-card-${eid}`;
-        const cardHash = JSON.stringify(ev);
+        // Late advice must not restart a clip or change its playback speed.
+        const {llm_advice, deepseek_advice, ...localEvent} = ev;
+        const cardHash = JSON.stringify(localEvent);
+        const adviceHash = JSON.stringify(llm_advice || deepseek_advice || null);
         let cardEl = document.getElementById(cardId);
 
         if (!cardEl || cardEl.dataset.cardHash !== cardHash) {
@@ -848,13 +918,21 @@
           tpl.innerHTML = buildSwingCardHtml(ev).trim();
           const newCard = tpl.content.firstElementChild;
           newCard.dataset.cardHash = cardHash;
+          newCard.dataset.adviceHash = adviceHash;
           if (cardEl && cardEl.parentNode === listEl) {
             listEl.replaceChild(newCard, cardEl);
           } else {
             const refNode = listEl.children[idx] || null;
             listEl.insertBefore(newCard, refNode);
           }
+          if (activeVideoPlayers.has(eid)) {
+            newCard.querySelector(".clip-video-el")?.play().catch(() => {});
+          }
         } else {
+          if (cardEl.dataset.adviceHash !== adviceHash) {
+            cardEl.querySelector(".remote-slot").innerHTML = remoteCoachHtml(ev);
+            cardEl.dataset.adviceHash = adviceHash;
+          }
           const refNode = listEl.children[idx] || null;
           if (cardEl !== refNode) {
             listEl.insertBefore(cardEl, refNode);
@@ -879,13 +957,6 @@
         listEl.appendChild(moreWrap);
       }
 
-      activeVideoPlayers.forEach(eid => {
-        const c = document.getElementById(`clip-player-${eid}`);
-        if (c) {
-          const v = c.querySelector(".clip-video-el");
-          if (v && v.paused) v.play().catch(() => {});
-        }
-      });
     }
 
     function handleLogsData() {

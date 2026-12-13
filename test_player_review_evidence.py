@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from coach_rule_contract import OBSERVABLE_2D_THRESHOLDS, evaluate_2d_observable_diagnostics
 from control_panel.player_review import generate_player_global_review
-from control_panel.player_review_evidence import REVIEW_METRICS, build_player_review_evidence
+from control_panel.player_review_evidence import REVIEW_METRICS, build_player_review_evidence, has_review_observation
 from joint_racket_2d_analysis import summarize_event_2d_diagnostics
 from metric_contracts import metric_contract
 
@@ -81,6 +81,7 @@ class HistoricalEvidenceTests(unittest.TestCase):
         swings[2]['metric_evidence']['hip_shoulder_separation'] = metric_row(
             'hip_shoulder_separation', 11., 10, coach_eligible=False)
         result, refs = build_player_review_evidence(swings, 'forehand')
+        self.assertEqual(sum(map(has_review_observation, swings)), result['swings_with_qualified_metrics'])
         m = result['metrics']['arm_extension']
         self.assertEqual((m['sample_count'], m['total_swings']), (4, 6))
         self.assertEqual(m['reference_labels'], ['S0001', 'S0002', 'S0005', 'S0006'])

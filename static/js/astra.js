@@ -21,29 +21,133 @@ function request(operation, extra={}) {
     body:JSON.stringify({operation,session_id:sid(),revision_id:current?.revision_id,case:selected,...extra})});
 }
 function fail(e){el("error").textContent=e.message;el("error").hidden=false;}
+function showFrame(n,force=false){
+  if(n==null||!Object.hasOwn(times,n))return;
+  const label="F"+n+" · "+times[n].toFixed(3)+" s";
+  if(!force&&el("time").textContent===label)return;
+  el("time").textContent=label;
+  for(const button of [...el("frames").children,...el("anchors").children]) button.classList.toggle("active",Number(button.dataset.frame)===n);
+}
 function jump(n){
-  if(!Object.hasOwn(times,n)) return;
+  if(!Object.hasOwn(times,n))return;
+  stopReplay();
   video.pause();
   video.currentTime=times[n];
-  el("time").textContent="F"+n+" · "+times[n].toFixed(3)+" s";
-  for(const button of [...el("frames").children,...el("anchors").children]) button.classList.toggle("active",Number(button.dataset.frame)===n);
+  showFrame(n,true);
 }
 function frameIndex(){
   let i=frames.findIndex(n=>times[n]>video.currentTime+.0005);
   return i<0?frames.length-1:Math.max(i-1,0);
 }
-video.ontimeupdate=()=>{
-  const n=frames[frameIndex()];
-  if(n!=null) el("time").textContent="F"+n+" · "+times[n].toFixed(3)+" s";
+let replay=null;
+function replayStatus(message){
+  const status=el("replay-status");
+  status.hidden=!message;
+  status.textContent=message;
+}
+function stopReplay(message=""){
+  const run=replay;
+  replay=null;
+  if(run){
+    cancelAnimationFrame(run.tick);
+    clearTimeout(run.timeout);
+    video.pause();
+    video.playbackRate=run.rate;
+    el("drill-link").classList.remove("playing");
+    el("drill-link").textContent=run.label;
+  }
+  replayStatus(message);
+}
+function updateFrame(){
+  if(replay && !video.seeking && video.currentTime>=times[replay.end]-.0005){
+    const {end,id}=replay;
+    jump(end);
+    replayStatus(`第 ${id} 拍回放完成 · 已停在结束帧 F${end}`);
+    return;
+  }
+  showFrame(frames[frameIndex()]);
+}
+video.ontimeupdate=updateFrame;
+video.onended=updateFrame;
+video.onpause=()=>{
+  if(!video.paused||!replay)return;
+  updateFrame();
+  if(replay)stopReplay("回放已暂停，可逐帧查看或重新回看。");
 };
+function waitForPlayback(run,message){
+  replayStatus(message);
+  clearTimeout(run.timeout);
+  run.timeout=setTimeout(()=>{
+    if(replay===run)stopReplay("加载超时，请重试或逐帧查看。");
+  },8000);
+}
+video.onwaiting=()=>{if(replay)waitForPlayback(replay,"正在缓冲本拍视频…");};
+video.onplaying=()=>{
+  if(!replay){replayStatus("");return;}
+  clearTimeout(replay.timeout);
+  replayStatus(`正在慢放第 ${replay.id} 拍 · F${replay.start} – F${replay.end}`);
+};
+async function playSwing(start,end,id){
+  if(replay){stopReplay("回放已暂停，可逐帧查看或重新回看。");return;}
+  const button=el("drill-link");
+  const run=replay={id,start,end,rate:video.playbackRate,label:button.textContent};
+  button.textContent=`Ⅱ 暂停第 ${id} 拍`;
+  button.classList.add("playing");
+  waitForPlayback(run,"正在加载本拍视频…");
+  const tick=()=>{
+    if(replay!==run)return;
+    updateFrame();
+    if(replay===run)run.tick=requestAnimationFrame(tick);
+  };
+  try{
+    video.currentTime=times[start];
+    video.playbackRate=.5;
+    showFrame(start);
+    await video.play();
+    if(replay!==run)return;
+    tick();
+  }catch{
+    if(replay===run)stopReplay("无法开始回放，请重试或使用视频播放键。");
+  }
+}
+function hideReplay(){
+  stopReplay();
+  video.onloadedmetadata=null;
+  el("drill-link").hidden=el("practice-link").hidden=true;
+}
+function replayControls(row,[start,,end]){
+  const button=el("drill-link");
+  if(Number.isInteger(start)&&Number.isInteger(end)&&times[end]>times[start]&&!video.hidden){
+    button.hidden=false;
+    button.disabled=!video.readyState;
+    button.textContent=button.disabled?"正在加载视频…":`▶ 回看第 ${row.case.case} 拍 · 0.5×`;
+    button.onclick=()=>playSwing(start,end,row.case.case);
+  }
+  if(!current.manual&&row.advice_active&&activeCoach(row)?.focus!=="none"&&!pending(row)){
+    const plan=el("practice-link");
+    plan.hidden=false;
+    plan.textContent=`查看练习 · ${dimensions[activeCoach(row).focus]} ↓`;
+    plan.onclick=()=>{
+      const target=el("practice-plan");
+      if(!target)return;
+      stopReplay();
+      video.pause();
+      target.focus({preventScroll:true});
+      target.scrollIntoView({block:"center"});
+    };
+  }
+}
 el("prev").onclick=()=>jump(frames[frameIndex()-1]);
 el("next").onclick=()=>jump(frames[frameIndex()+1]);
 function options(data, value){return Object.entries(data).map(([k,v])=>`<option value="${escapeText(k)}" ${k===value?"selected":""}>${escapeText(v)}</option>`).join("");}
+function trainingTime(s){return s.recorded_at||s.timestamp||0;}
+function timeBasis(s){return ({osd:"OSD",osd_inferred:"OSD 回推",analysis:"分析时间"})[s.time_basis]||"";}
 function sessionLabel(s){
-  const local=s.timestamp?new Date(s.timestamp*1000).toLocaleString("zh-CN",{hour12:false}):s.display_time;
+  const local=trainingTime(s)?new Date(trainingTime(s)*1000).toLocaleString("zh-CN",{hour12:false,timeZone:"Asia/Shanghai"}):s.display_time;
   const file=s.source_name||"";
   const readable=file&&!file.includes("://")&&!/^[\da-f]{32}\./i.test(file);
-  return [local,s.player_name||"未绑定学员",s.event_count+" 拍",readable?file:""].filter(Boolean).join(" · ");
+  const status={failed:"失败 · 不计入",pending:"未完成 · 不计入",invalid:"清单异常 · 不计入"}[s.training_status];
+  return [local,timeBasis(s),status,s.player_name||"未绑定学员",s.event_count+" 拍",readable?file:""].filter(Boolean).join(" · ");
 }
 const activeCoach=row=>row.reassessment?.coaching||row.coaching;
 const effective=row=>current.events.find(e=>e.event_id===row.event_id);
@@ -63,6 +167,13 @@ function reportRows(){
   if(current.items)return current.items;
   return current.events.map((e,i)=>({case:{case:i+1,original:triple(e)},event_id:e.event_id,readonly:true}));
 }
+function requestedCase(query){
+  const id=query.get("event_id");
+  if(id===null)return Number(query.get("case"));
+  const match=reportRows().find(row=>Number.isSafeInteger(row.event_id)&&String(row.event_id)===id);
+  if(!match)el("notice").textContent="当前版本已找不到指定动作，已打开本场列表，请按源帧核对。";
+  return match?.case.case;
+}
 function showQueue(){
   const filter=el("filter").value;
   const rows=reportRows().filter(r=>filter==="all"||r.readonly||filter===r.priority||
@@ -78,9 +189,10 @@ function showQueue(){
   for(const b of el("queue").children)b.onclick=()=>openCase(Number(b.dataset.case));
   const row=rows.find(r=>r.case.case===selected);
   if(!row){
+    hideReplay();
+    video.pause?.();
     el("detail").textContent="当前筛选下没有拍次";
     el("frames").textContent=el("anchors").textContent="";
-    video.onloadedmetadata=null;
     return;
   }
   detail(row);
@@ -89,9 +201,11 @@ function openCase(id){
   selected=id;
   history.replaceState(null,"",`?session_id=${encodeURIComponent(sid())}&case=${selected}`);
   showQueue();
-  el("workspace").scrollIntoView({block:"start"});
+  el("review-tools").scrollIntoView({block:"start"});
 }
 function positionVideo(row,actual,refs){
+  hideReplay();
+  video.pause?.();
   const points=actual?triple(actual):row.case.original;
   const names=["开始","触球","结束"];
   el("anchors").innerHTML=points.map((n,i)=>`<button data-frame="${n}" ${Object.hasOwn(times,n)?"":"disabled"}>
@@ -100,8 +214,13 @@ function positionVideo(row,actual,refs){
   el("evidence").hidden=!el("frames").children.length;
   for(const id of ["anchors","frames"])for(const b of el(id).children)b.onclick=()=>jump(Number(b.dataset.frame));
   const anchor=points[1]??points[0];
-  video.onloadedmetadata=null;
-  if(video.readyState)jump(anchor);else video.onloadedmetadata=()=>jump(anchor);
+  replayControls(row,points);
+  if(video.readyState)jump(anchor);
+  else video.onloadedmetadata=()=>{
+    video.onloadedmetadata=null;
+    jump(anchor);
+    replayControls(row,points);
+  };
 }
 function measures(event){
   if(!event)return "";
@@ -138,22 +257,16 @@ function overview(){
   el("reassess").disabled=!d.configured;
   el("filter").hidden=!all.length;
   el("overview").hidden=false;
-  const jumpToDrill=el("drill-link");
-  jumpToDrill.hidden=!adopted.length;
-  if(adopted.length){
-    const first=adopted[0];
-    jumpToDrill.textContent=`回看第 ${first.case.case} 拍 · ${dimensions[activeCoach(first).focus]} →`;
-    jumpToDrill.onclick=()=>{el("filter").value="all";openCase(first.case.case);};
-  }
 }
 function trainingView(r){
   const c=activeCoach(r), t=r.training;
   if(!r.advice_active||c.focus==="none"||current.manual)return "";
   const base=sessions.find(x=>x.session_id===sid());
-  const targets=sessions.filter(s=>s.player_id===base.player_id && s.timestamp>base.timestamp &&
+  if (!base || (base.training_status && base.training_status!=="eligible")) return "";
+  const targets=sessions.filter(s=>(!s.training_status||s.training_status==="eligible")&&s.player_id===base.player_id && trainingTime(s)>trainingTime(base) &&
     (!base.source_sha256||s.source_sha256!==base.source_sha256));
   const advice=t&&!t.stale?t:c;
-  return `<section class="block" id="practice-plan"><h3>下一场 · ${dimensions[c.focus]}</h3>
+  return `<section class="block" id="practice-plan" tabindex="-1"><h3>下一场 · ${dimensions[c.focus]}</h3>
     <div class="callout">${escapeText(advice.drill)}</div><p>${escapeText(advice.check)}</p>
     ${!t||t.stale?`${t?.stale?"<p>基线或学员已变化，重新建立将归档原任务。</p>":""}<label>记录本场喂球与练习条件<input id="conditions" maxlength="500" placeholder="例如定点正手，同高度中速喂球"></label>
       ${r.replay_option?`<label class="baseline"><input type="checkbox" id="use-replay" value="${escapeText(r.replay_option.revision_id)}"> 使用完整标定的重跑结果建立基线（适合新版录像）</label>
@@ -303,6 +416,8 @@ function summary(){
   return [current.items.some(conflict)?"存疑拍保留人工修订，不生成练习。":"",current.camera_view].filter(Boolean).join(" ");
 }
 function setView(name){
+  if(name!=="review")hideReplay();
+  el("session").hidden=el("session-label").hidden=el("tools").hidden=name==="growth";
   for(const button of document.querySelectorAll("[data-view]"))button.setAttribute("aria-pressed",String(button.dataset.view===name));
   el("tools").open=false;
   el("summary").hidden=name==="growth";
@@ -334,24 +449,26 @@ function renderUsage(){
   el("usage").textContent=calls.length?calls[0].model+" · 本场累计 "+calls.length+" 次调用 · 输入 "+calls.reduce((s,x)=>s+(x.input_tokens||0),0)+" / 输出 "+calls.reduce((s,x)=>s+(x.output_tokens||0),0)+" tokens · 仅供辅助复核":"";
 }
 function noVideo(){
+  stopReplay();
+  el("drill-link").hidden=true;
   video.hidden=el("transport").hidden=true;
   el("media-error").hidden=false;
   el("media-error").textContent="本场原片或源帧时间不可用，可在「原始分析」查看已有片段。";
 }
 async function load(reset=true,toGrowth=false){
   const turn=++serial;clearTimeout(timer);el("error").hidden=true;
+  hideReplay();
   if(reset){
     current=null;selected=null;el("overview").hidden=true;el("workspace").hidden=true;
     el("filter").value="all";el("review-start").hidden=el("reassess-panel").hidden=true;
-    el("drill-link").hidden=true;
     el("notice").textContent="读取录像证据…";video.removeAttribute("src");times={};frames=[];
     setView("review");
   }
+  if(toGrowth){el("overview").hidden=false;setView("growth");return;}
   const data=await request("state");if(turn!==serial)return;
   current=data;
   const working=["queued","running"].includes(data.job.status);
   overview();
-  if(toGrowth){setView("growth");return;}
   el("review-start").hidden=working||!!data.items||data.manual||!data.has_media;
   el("run").disabled=!data.configured;
   el("reassess").disabled=working||!data.configured;
@@ -360,7 +477,6 @@ async function load(reset=true,toGrowth=false){
     !data.configured&&(data.pending.length||!data.items&&!data.manual)?"本机未配置 OPENAI_API_KEY":summary();
   if(data.job.status==="failed")fail(Error(data.job.stage));
   if(working){
-    el("drill-link").hidden=true;
     el("workspace").hidden=true;
     timer=setTimeout(()=>load(false).catch(fail),1800);return;
   }
@@ -377,19 +493,41 @@ async function load(reset=true,toGrowth=false){
       video.src="/api/astra/video"+query;
     }catch(e){if(turn!==serial)return;noVideo();fail(e);}
   }else noVideo();
-  if(!selected)selected=Number(new URLSearchParams(location.search).get("case"));
+  if(!selected)selected=requestedCase(new URLSearchParams(location.search));
   el("workspace").hidden=false;
   renderUsage();
   showQueue();
   if(location.hash==="#practice-plan")el("practice-plan")?.scrollIntoView({block:"center"});
 }
+function studentGroups(rows){
+  const groups=new Map();
+  for(const s of rows){
+    if(!groups.has(s.player_id))groups.set(s.player_id,`${s.player_id==="default"?"待归属":s.player_name} · ${s.growth_recordings} 段`);
+  }
+  return [...groups];
+}
+function studentSessions(player,wanted){
+  const rows=sessions.filter(s=>s.player_id===player);
+  if(!rows.length)el("student").selectedIndex=-1;
+  showStudentAvatar(el("student-avatar"),rows[0]);
+  el("student-trigger").disabled=!sessions.length;
+  el("student-name").textContent=el("student").selectedOptions?.[0]?.textContent||"选择学员";
+  el("session").innerHTML=options(Object.fromEntries(rows.map(s=>[s.session_id,sessionLabel(s)])),wanted);
+}
+let initSerial=0;
+initStudentPicker(()=>sessions,"student","reload");
 async function init(){
+  const turn=++initSerial;
   const [config,rows]=await Promise.all([get("/api/config"),get("/api/sessions")]);
-  sessions=rows;token=config.token;
+  if(turn!==initSerial)return;
+  sessions=rows.sort((a,b)=>trainingTime(b)-trainingTime(a));token=config.token;
   const query=new URLSearchParams(location.search);
   const player=query.get("player_id");
   const wanted=query.get("session_id")||rows.find(s=>s.player_id===player)?.session_id||sid();
-  el("session").innerHTML=options(Object.fromEntries(rows.map(s=>[s.session_id,sessionLabel(s)])),wanted);
+  const owner=player||rows.find(s=>s.session_id===wanted)?.player_id||
+    (query.get("view")==="growth"&&rows.find(s=>s.player_id!=="default")?.player_id)||rows[0]?.player_id;
+  el("student").innerHTML=options(Object.fromEntries(studentGroups(rows)),owner);
+  studentSessions(owner,wanted);
   if(!rows.length){el("notice").textContent="暂无录像，请先在控制台分析本地录像。";return;}
   if(player&&!rows.some(s=>s.session_id===wanted&&s.player_id===player)){
     el("session").selectedIndex=-1;
@@ -403,7 +541,12 @@ async function init(){
   await load(true,query.get("view")==="growth");
 }
 el("filter").onchange=()=>{if(current?.items)showQueue();};
+el("student").onchange=()=>{
+  studentSessions(el("student").value);
+  el("session").onchange();
+};
 el("session").onchange=()=>{
+  ++initSerial;
   const growth=!el("growth").hidden;
   history.replaceState(null,"","?session_id="+encodeURIComponent(sid())+(growth?"&view=growth":""));
   load(true,growth).catch(fail);
