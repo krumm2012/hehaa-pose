@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jinja2
 
+from mirror_depth_visualization import render_session_mirror_depth
+
 from evaluation_reference_policy import (
     comparison_metric_rows,
     reference_metric_script,
@@ -77,7 +79,9 @@ def _racket_speed_display(speed: Dict, ground: Optional[Dict] = None) -> Tuple[s
                   and all(c in "0123456789abcdef" for c in digest))
     text = _image_speed_text(speed)
     estimates = []
-    if (not rejected and has_matrix and state in (None, "eligible") and status in (
+    audit = speed.get("geometry_audit") or {}
+    seven = audit.get("model") == "fixed_pitch_seven_point_v1"
+    if (not rejected and (not seven or audit.get("eligible") is True) and has_matrix and state in (None, "eligible") and status in (
             "homography_height_debiased", "ground_homography_calibrated", "homography_ground_calibrated")):
         contact, peak = speed.get("contact_kmh"), speed.get("max_kmh")
         if (speed.get("contact_px_s") is not None and type(contact) in (int, float)
@@ -99,7 +103,8 @@ def _racket_speed_display(speed: Dict, ground: Optional[Dict] = None) -> Tuple[s
         if speed.get("contact_px_s") is None and speed.get("contact_time_basis") == "racket_identity_changed":
             note += "。候选触球帧与前一帧的球拍或测量点不一致，无法计算该帧速度。"
     elif not rejected and state == 'projection_model_inconsistent':
-        note = "已载入地面标定，四角与假设相机模型不符，无法估算 km/h"
+        note = ("七点重投影误差超过门限，无法估算 km/h" if seven else
+                "已载入地面标定，四角与假设相机模型不符，无法估算 km/h")
     elif not rejected and state == 'outside_calibrated_footprint':
         note = "测量点超出该高度对应的标定范围，无法估算 km/h"
     elif not rejected and state in ('inconsistent_projection_height', 'invalid_projection_height',
@@ -115,6 +120,11 @@ def _racket_speed_display(speed: Dict, ground: Optional[Dict] = None) -> Tuple[s
         note = "标定或投影条件不满足，无法估算 km/h"
     else:
         note = "缺少标定记录 · km/h 未标定"
+    if seven and all(type(audit.get(k)) in (int, float) for k in (
+            'camera_height_m', 'camera_pitch_deg', 'max_reprojection_px', 'tolerance_px')):
+        note += (f"。七点模型 · 相机高 {audit['camera_height_m']:.2f} m · 下俯 {audit['camera_pitch_deg']:.2f}°"
+                 f" · 最大重投影误差 {audit['max_reprojection_px']:.2f} px（门限 {audit['tolerance_px']:g} px）。"
+                 "水平投影仅供参考，不参与评分。")
     outside = speed.get('outside_footprint_count')
     if type(outside) is int and outside > 0 and state != 'outside_calibrated_footprint':
         note += f"。另有 {outside} 段超出该高度对应的标定范围"
@@ -443,29 +453,10 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
         payload.get("session_quality") or {}
     )
 
-    # 🪞 算法 2.0 室内光路立体几何与镜面深度剖面卡片
-    ground_calib = payload.get("ground_calibration")
-    dual_view_info = payload.get("dual_view") or {}
-    has_mirror = bool(ground_calib or dual_view_info or any(
-        e.get("dual_view") or e.get("mirror_racket_box") or e.get("relative_depth_z")
-        for e in payload.get("events", [])
-    ))
-    mirror_depth_block = ""
-    if has_mirror:
-        from mirror_depth_visualization import render_mirror_depth_card_html, compute_mirror_depth_geometry
-        rel_zs = [
-            float(e["relative_depth_z"])
-            for e in payload.get("events", [])
-            if e.get("relative_depth_z") is not None
-        ]
-        avg_rel_z = (sum(rel_zs) / len(rel_zs)) if rel_zs else None
-        geom = compute_mirror_depth_geometry()
-        mirror_depth_block = render_mirror_depth_card_html(
-            geometry_data=geom,
-            measured_relative_z=avg_rel_z,
-            ground_calibration=ground_calib,
-            card_id="session-mirror-depth-card",
-        )
+    session = payload.get("session") or {}
+    mirror_depth_block = render_session_mirror_depth(
+        session, payload.get("events", []), session.get("ground_calibration") or payload.get("ground_calibration"),
+        "session-mirror-depth-card", dual_view=bool(payload.get("dual_view")))
 
     env = get_jinja_environment()
     template = env.get_template("standalone_report.html.j2")
@@ -517,11 +508,8 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
 
     session_dashboard = manager._render_live_session_dashboard(document)
     roi = summary.get("roi") or getattr(manager, "roi_metadata", {})
-    cal_meta = (
-        document.get("session")
-        or getattr(manager, "session_metadata", None)
-        or {}
-    ).get("ground_calibration")
+    session = document.get("session") or getattr(manager, "session_metadata", None) or {}
+    cal_meta = session.get("ground_calibration")
     has_cal = bool(
         cal_meta
         and isinstance(cal_meta, dict)
@@ -983,37 +971,11 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         output_html.parent,
     ).replace(os.sep, "/")
 
-    # 🪞 算法 2.0 室内光路立体几何与镜面深度剖面卡片
-    ground_calib = (
-        getattr(manager, "ground_calibration", None)
-        or getattr(manager, "roi_metadata", {}).get("ground_calibration")
-        or document.get("ground_calibration")
-        or (document.get("session") or {}).get("ground_calibration")
-    )
-    has_mirror = bool(
-        ground_calib
-        or getattr(manager, "is_dual_view", False)
-        or any(
-            e.get("dual_view") or e.get("mirror_racket_box") or e.get("relative_depth_z")
-            for e in document.get("events", [])
-        )
-    )
-    mirror_depth_block = ""
-    if has_mirror:
-        from mirror_depth_visualization import render_mirror_depth_card_html, compute_mirror_depth_geometry
-        rel_zs = [
-            float(e["relative_depth_z"])
-            for e in document.get("events", [])
-            if e.get("relative_depth_z") is not None
-        ]
-        avg_rel_z = (sum(rel_zs) / len(rel_zs)) if rel_zs else None
-        geom = compute_mirror_depth_geometry()
-        mirror_depth_block = render_mirror_depth_card_html(
-            geometry_data=geom,
-            measured_relative_z=avg_rel_z,
-            ground_calibration=ground_calib,
-            card_id="live-mirror-depth-card",
-        )
+    mirror_depth_block = render_session_mirror_depth(
+        session, document.get("events", []),
+        cal_meta or document.get("ground_calibration") or getattr(manager, "ground_calibration", None)
+        or (getattr(manager, "roi_metadata", None) or {}).get("ground_calibration"),
+        "live-mirror-depth-card", dual_view=getattr(manager, "is_dual_view", False))
 
     env = get_jinja_environment()
     template = env.get_template("live_report.html.j2")

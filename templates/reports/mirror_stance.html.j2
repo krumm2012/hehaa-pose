@@ -1,0 +1,123 @@
+<section class="mirror-depth-card depth-track" id="{{ card_id }}">
+<style>
+.depth-track{color:#e7f0fc;background:#101c2b;border:1px solid #2b4059;border-radius:14px;padding:18px;margin:20px 0;font-variant-numeric:tabular-nums}
+.depth-track h3{color:#6be5d1;font-size:19px;margin:0}.depth-track .dt-bar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:12px 0}
+.depth-track .dt-caption{font-size:13px;color:#abc1d6;line-height:1.7}
+.depth-track :is(button,select){font:inherit;font-size:14px;cursor:pointer;min-height:36px;background:#182c42;color:#ebf4ff;border:1px solid #3c566e;border-radius:7px;padding:5px 10px}
+.depth-track button:disabled{opacity:.4;cursor:default}.depth-track input{flex:1;min-width:90px;accent-color:#65e1c7}
+.depth-track svg{width:100%;display:block;background:#0a1421;border-radius:10px}
+.depth-track .dt-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin:12px 0}
+.depth-track .dt-stats div{padding:10px;background:#182a3b;border-radius:8px;color:#b5c8dd;font-size:13px}
+.depth-track output,.depth-track b{color:#71e1d1}.depth-track .dt-stats b{display:block;font-size:18px;margin-top:4px}
+.depth-track .dt-msg{color:#ffd38a;min-height:1.5em;font-size:14px}
+</style>
+<h3>逐帧站位与镜面光路</h3>
+<div class="dt-caption">球道 1　·　镜距 {{ '%.2f'|format(wall) }} m　·　相机高 {{ '%.2f'|format(height) }} m　·　下俯 {{ '%.2f'|format(pitch) }}°</div>
+{% if not swings %}
+<p>等待本场挥拍的逐帧站位观测。</p>
+{% else %}
+<div class="dt-bar">
+<select aria-label="选择挥拍">{% for e in swings %}<option value="{{ loop.index0 }}">第 {{ loop.index }} 拍 · F{{ e.contact|int }}</option>{% endfor %}</select>
+<button type="button" data-do="contact">回到触球候选帧</button><span class="dt-caption" data-k="range"></span>
+</div>
+<svg viewBox="0 0 920 310" role="img" aria-label="相机、选手、镜面反射点和虚像的纵向剖面">
+ <path d="M56 254H898 M56 254V49" fill="none" stroke="#46607b" stroke-width="2"/>
+ <path d="M56 49H195" fill="none" stroke="#486179" stroke-dasharray="3 4"/>
+ <g transform="rotate({{ pitch }} 56 49)">
+  <path d="M56 49H235" stroke="#76add1" stroke-dasharray="5 6"/>
+  <rect x="40" y="39" width="27" height="20" rx="4" fill="#17354a" stroke="#7fd6ff"/>
+  <path d="M67 44L77 41V57L67 54Z" fill="#7fd6ff"/>
+ </g>
+ <g fill="#c7def2" font-size="16"><text x="26" y="25">相机 · {{ '%.2f'|format(pitch) }}°</text>
+ <text x="27" y="284">0 m</text><text x="155" y="126">光轴</text></g>
+ <g data-k="wall" fill="#f6cc75" text-anchor="middle" font-size="16">
+  <path d="M0 46V254" stroke="#f6cc75" stroke-width="5"/>
+  <text y="28">镜面 {{ '%.2f'|format(wall) }} m</text>
+ </g>
+ <g transform="translate(725 48)" font-size="15" fill="#b6cde5">
+  <rect width="180" height="157" fill="#142435" rx="10" stroke="#2c425c"/>
+  <text x="14" y="27" fill="#e9f0fc">当前帧 · 透视示意</text>
+  <text x="14" y="59">虚实间距</text><text x="166" y="59" text-anchor="end" data-k="delta" fill="#c6a1ff"/>
+  <text x="14" y="90">横向 k_x</text><text x="166" y="90" text-anchor="end" data-k="kx" fill="#7bead4"/>
+  <text x="14" y="121">纵向 k_y</text><text x="166" y="121" text-anchor="end" data-k="ky" fill="#7bead4"/>
+  <text x="14" y="144" font-size="12">目标高度假设为 1.20 m</text>
+ </g>
+ <g data-k="scene" visibility="hidden">
+  <path data-k="incident" stroke="#ffcf72" fill="none" stroke-width="2.8"/>
+  <path data-k="direct" stroke="#5cdecd" fill="none" stroke-width="2.8"/>
+  <path data-k="reflected" stroke="#ffcf72" fill="none" stroke-width="2.5" stroke-dasharray="6 4"/>
+  <path data-k="virtual" stroke="#c196ee" fill="none" stroke-width="2.5" stroke-dasharray="5 6"/>
+  <circle data-k="spot" r="5" fill="#f6cc75" stroke="white"/>
+  <g data-k="player" stroke="#63debf" stroke-width="5" stroke-linecap="round">
+    <circle cy="-104" r="8" fill="#63debf"/><path d="M0 -92V-47L-12 0M0 -47L12 0M-16 -61L0 -75L16 -61" fill="none"/>
+    <text stroke="none" fill="#63debf" y="30" font-size="16" text-anchor="middle">选手</text>
+  </g>
+  <g data-k="image" stroke="#bf99ee" stroke-width="4" stroke-linecap="round">
+    <circle cy="-104" r="8" fill="#bf99ee"/><path d="M0 -92V-47L-12 0M0 -47L12 0M-16 -61L0 -75L16 -61" fill="none"/>
+    <text stroke="none" fill="#c49cf7" y="30" font-size="16" text-anchor="middle">虚像</text>
+  </g>
+  <text data-k="gap" y="88" font-size="17" fill="#edf6ff" text-anchor="middle"></text>
+ </g>
+ <text data-k="empty" x="440" y="161" font-size="18" fill="#ffd38a" text-anchor="middle"></text>
+</svg>
+<div class="dt-bar">
+<button type="button" data-do="prev" aria-label="上一帧">−1</button>
+<input type="range" step="1" aria-label="挥拍源帧">
+<button type="button" data-do="next" aria-label="下一帧">+1</button>
+<output></output></div>
+<div class="dt-msg" role="status"></div>
+<div class="dt-stats">
+<div>相机到站位纵深<b data-k="depth"></b></div><div>站位到镜面<b data-k="distance"></b></div>
+<div>虚像纵深<b data-k="virt"></b></div><div>反射点高度<b data-k="z"></b></div>
+</div>
+<div class="dt-caption">站位取双鞋可见前缘的地面投影中点。按竖直平镜、目标高 1.20 m 绘制纵向示意，透视系数沿用经验公式。镜距为暂用值，着地与镜中对应未核实，不参与评分或拍速换算。</div>
+<script>
+(()=>{
+ const root=document.currentScript.closest('.depth-track'), q=s=>root.querySelector(s);
+ const key=k=>q('[data-k="'+k+'"]'), action=k=>q('[data-do="'+k+'"]');
+ const swings={{ swings|tojson }}, W={{ wall|tojson }}, H={{ height|tojson }}, target=1.2;
+ const picker=q('select'), slider=q('input'), metres=v=>v.toFixed(2)+' m';
+ const reasons={missing_frame:'缺少该源帧',unverified_source:'源帧或机位不一致',unverified_ankle:'双踝观测不完整',
+   shoe_not_resolved:'无法分辨双鞋前缘',outside_footprint:'鞋前缘超出标定范围',shoes_overlap:'双鞋重叠'};
+ const floor=254, x=y=>56+205*y/H, z=h=>floor-205*h/H;
+ const mx=x(W), move=(k,u,v)=>key(k).setAttribute('transform','translate('+u+' '+v+')');
+ move('wall',mx,0);
+ let shot, samples;
+ function show(frame){
+   slider.value=frame;
+   const fid=Number(slider.value), sample=samples.get(fid), y=sample?.[1];
+   const ok=Number.isFinite(y)&&y>0&&y<W;
+   q('output').textContent='F'+fid+(fid===shot.contact?' · 触球候选':'');
+   action('prev').disabled=fid<=shot.start; action('next').disabled=fid>=shot.end;
+   const msg=ok?'':(reasons[sample ? sample[2] : 'missing_frame']||'站位观测不可用');
+   q('.dt-msg').textContent=ok?'双鞋前缘可见 · 站位估算':msg+'，未补点';
+   key('scene').setAttribute('visibility',ok?'visible':'hidden');key('empty').textContent=msg;
+   for (const name of ['depth','distance','virt','z','delta','kx','ky']) key(name).textContent='—';
+   if(!ok) return;
+   const vy=2*W-y, rz=H+(target-H)*W/vy, px=x(y), vx=x(vy), sy=z(rz);
+   move('player',px,floor);move('image',vx,floor); move('spot',mx,sy);
+   key('gap').setAttribute('x',(px+mx)/2);key('gap').textContent=metres(W-y);
+   function ray(name,u,v,a,b){key(name).setAttribute('d','M'+u+' '+v+'L'+a+' '+b)}
+   ray('direct',56,z(H),px,z(target));ray('incident',56,z(H),mx,sy);
+   ray('reflected',mx,sy,px,z(target));ray('virtual',mx,sy,vx,z(target));
+   key('delta').textContent=metres(vy-y);
+   key('kx').textContent='×'+(vy/y).toFixed(2);
+   key('ky').textContent='×'+(vy/y*Math.cos({{ pitch|tojson }}*Math.PI/180)*0.94).toFixed(2);
+   key('depth').textContent=metres(y);key('distance').textContent=metres(W-y);
+   key('virt').textContent=metres(vy);key('z').textContent=metres(rz);
+ }
+ function select(){
+   shot=swings[Number(picker.value)];samples=new Map(shot.track.map(row=>[row[0],row]));
+   slider.min=shot.start;slider.max=shot.end;
+   key('range').textContent='F'+shot.start+'–'+shot.end+' · 可用 '+shot.track.filter(row=>Number.isFinite(row[1])).length+'/'+(shot.end-shot.start+1)+' 帧';
+   show(shot.contact);
+ }
+ picker.onchange=select; slider.oninput=()=>show(slider.value);
+ action('prev').onclick=()=>show(Number(slider.value)-1);
+ action('next').onclick=()=>show(Number(slider.value)+1);
+ action('contact').onclick=()=>show(shot.contact);
+ select();
+})();
+</script>
+{% endif %}
+</section>

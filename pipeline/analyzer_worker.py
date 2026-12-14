@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import struct
 import time
 import traceback
 from multiprocessing import shared_memory
@@ -383,6 +384,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
         dual_view_renderer.font_mgr.warmup_fonts()
     if queued_display is not None:
         queued_display.wait_ready()
+    from player_depth import PlayerDepth
+    depth_model = PlayerDepth.for_session(pipeline.session_metadata)
     pipeline.analyzer_ready.set()
     startup_shadow_error = None
     while not pipeline.stop_event.is_set():
@@ -405,8 +408,10 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             fps_tracker.start()
         if headless_no_render:
             canvas = None
-            pipeline.q_free.put(slot)
-            slot_released = True
+            # Do not return the original pixels until the two shoe ROIs have been read.
+            slot_released = depth_model is None
+            if slot_released:
+                pipeline.q_free.put(slot)
         else:
             # 双视角可先只读切片并提前归还 shm 槽，省去每帧 11–25MB 原图拷贝；7点球拍骨架与 2D 叠加在切片后绘制
             draw_full_frame_racket = bool(
@@ -473,6 +478,12 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                 frame_record["pose_observations"] = serialize_kinematic_views(pose_res, all_joints=True)
                 frame_record["pose_input_geometry"] = data.get('pose_input_geometry')
                 frame_record['pose_observation_coordinate_space'] = 'original_source_pixels'
+            if depth_model is not None:
+                slot_id, = struct.unpack_from('<q', shms[slot].buf, pipeline.frame_size)
+                frame_record['player_depth'] = depth_model.observe(frame_record, shared_frames[slot], slot_id)
+                if headless_no_render:
+                    pipeline.q_free.put(slot)
+                    slot_released = True
             if pipeline.ground_reference is not None:
                 frame_record['ground_reference'] = pipeline.ground_reference.observe(frame_record)
                 frame_record['ground_calibration'] = pipeline.ground_reference.calibration

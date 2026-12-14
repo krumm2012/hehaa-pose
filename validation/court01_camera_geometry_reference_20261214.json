@@ -1,0 +1,91 @@
+{
+  "schema": "tennis.camera-geometry-reference.v1",
+  "stream_id": "court01-main",
+  "image_size": [
+    2560,
+    1440
+  ],
+  "camera_height_m": 3.3,
+  "camera_height_reference": "ground_to_camera_optical_center",
+  "camera_height_status": "provisional",
+  "camera_pitch_deg": 23.29,
+  "pitch_reference": "optical_axis_down_from_horizontal",
+  "pitch_status": "user_selected_fixed",
+  "pitch_evidence": {
+    "date": "2026-12-14",
+    "note": "用户选定下俯角作为球道 1 七点复核约束。光心高度暂按 3.30 米。"
+  },
+  "ground_distances_m": {
+    "AB": 3.2,
+    "BC": 2.3,
+    "CD": 3.1,
+    "AD": 2.3,
+    "AC": 3.9,
+    "BD": 3.9
+  },
+  "ground_model": "isosceles_trapezoid",
+  "intrinsics": {
+    "status": "diagnostic_only",
+    "f_px": 1952.2334243956839,
+    "principal_point_px": [
+      1280,
+      720
+    ],
+    "k1": -0.2449925423083492
+  },
+  "observations": {
+    "source": "19.56.mp4",
+    "sha256": "e2097fa0e043598d828494833358775e6cb165c7bc216348d5cf82548b93cd0d",
+    "frame_range_inclusive": [
+      125,
+      249
+    ],
+    "method": "median_cross_centers",
+    "front_px": {
+      "A": [
+        508.5890736342043,
+        967.2731535756154
+      ],
+      "B": [
+        1453.5894286427958,
+        936.7593153704971
+      ],
+      "C": [
+        1665.2677720433906,
+        1385.5267825574542
+      ]
+    },
+    "mirror_px": {
+      "A": [
+        603.7659906396256,
+        684.3727344365642
+      ],
+      "B": [
+        1325.0992110666812,
+        671.9127674734956
+      ],
+      "C": [
+        1247.1860644663193,
+        514.8109035455585
+      ],
+      "D": [
+        670.9227799227799,
+        519.6352459016393
+      ]
+    }
+  },
+  "correspondence_confirmed": false,
+  "usage": "swing_horizontal_estimate",
+  "calibration_homographies_modified": false,
+  "accuracy_validated": false,
+  "tolerance_px": 10.0,
+  "fit": {
+    "yaw_rad": 0.19997594740122504,
+    "roll_rad": -0.05658519092939077,
+    "camera_x_m": 1.4018209892934943,
+    "camera_y_m": 5.64579955117391,
+    "mirror_azimuth_rad": -0.00577592455622473,
+    "mirror_offset_m": -1.1771882243510974,
+    "mirror_tilt_rad": 0.008167169498658339
+  }
+}

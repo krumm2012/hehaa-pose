@@ -107,4 +107,13 @@ def applied_camera_geometry(roi_profile, config, dual_view_manager=None, ground_
                 "target_size": _coordinates(manager.mirror_target_size),
             },
         }
+    if status == "resolved" and config.get("swing_camera_profiles"):
+        from swing_camera import configured_profile
+        profile = configured_profile(config, stream_id, geometry["frame_size"])
+        if profile is not None:
+            geometry["swing_camera"] = profile
+            from player_depth import wall_depth
+            wall = wall_depth(config, stream_id)
+            if wall is not None:
+                geometry["mirror_wall_depth_m"] = wall
     return {**geometry, "sha256": geometry_sha256(geometry)}

@@ -141,6 +141,21 @@ const escapeHtml = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
         self.assertIn('髋—肩(等帧率) +80.0 ms', page)
         self.assertIn('肩—拍(等帧率) +80.0 ms', page)
 
+    def test_frozen_seven_point_projection(self):
+        audit = dict(model="fixed_pitch_seven_point_v1", camera_height_m=3.3, camera_pitch_deg=23.29,
+                     eligible=True, tolerance_px=10., max_reprojection_px=7.09277)
+        speed = dict(geometry_audit=audit, ground_calibration_state="eligible", max_kmh=27.7,
+                     status="homography_height_debiased", ground_calibration_sha256="a"*64)
+        row = dict(event_id=1, extended_biomechanics=dict(racket_head_speed=speed, kinematic_sequence={}))
+        page = self.render_event(row)
+        for label in ("3.30 m", "23.29°", "7.09 px", "门限 10 px", "27.7 km/h", "未独立验证"):
+            self.assertIn(label, page)
+        audit['eligible'] = False
+        speed['ground_calibration_state'] = 'projection_model_inconsistent'
+        page = self.render_event(row)
+        self.assertNotIn('27.7 km/h', page)
+        self.assertIn('七点重投影误差超过门限', page)
+
     def test_speed_card_three_tier_display(self):
         win_page = self.render_event({'event_id': 4, 'extended_biomechanics': {
             'racket_head_speed': {'contact_px_s': None, 'contact_window_px_s': 4200, 'max_px_s': 6500},

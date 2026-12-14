@@ -249,9 +249,17 @@ def create_handler(controller: LocalPipelineController):
                     query = parse_qs(urlsplit(self.path).query)
                     p_y = float(query.get("player_y", ["4.68"])[0])
                     w_y = float(query.get("wall_y", ["6.20"])[0])
-                    cam_h = float(query.get("cam_h", ["3.30"])[0])
-                    pitch = float(query.get("pitch", ["35.0"])[0])
-                    geom = compute_mirror_depth_geometry(player_y=p_y, wall_y=w_y, cam_h=cam_h, cam_pitch_deg=pitch)
+                    options = {}
+                    if query.get("context_id"):
+                        camera = controller.mirror_info(query["context_id"][0])["optics_camera"]
+                        options.update(cam_h=camera["cam_h"], cam_pitch_deg=camera["cam_pitch_deg"])
+                        if camera.get("wall_y") is not None and "wall_y" not in query:
+                            w_y = camera["wall_y"]
+                    if "cam_h" in query:
+                        options["cam_h"] = float(query["cam_h"][0])
+                    if "pitch" in query:
+                        options["cam_pitch_deg"] = float(query["pitch"][0])
+                    geom = compute_mirror_depth_geometry(player_y=p_y, wall_y=w_y, **options)
                     self._send_json(geom, head_only=head_only)
                 elif path in ("/api/mirror/frame", "/api/frame"):
                     from urllib.parse import parse_qs, urlsplit

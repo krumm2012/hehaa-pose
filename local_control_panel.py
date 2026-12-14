@@ -522,11 +522,22 @@ class LocalPipelineController:
         identity = stream.get('mapped_stream_id') or stream['stream_id']
         return source, source_binding(source, identity)
 
+    def _speed_projection_audit(self, binding, document, *, size=None, historical=False):
+        from swing_camera import configured_profile, projection
+        size = size or (document or {}).get('image_size')
+        if size and not historical:
+            config = yaml.safe_load(self.config_path.read_text(encoding='utf-8')) or {}
+            profile = configured_profile(config, binding['stream_id'], size)
+            if profile:
+                return projection(profile)
+        return projection_audit(document)
+
     def ground_info(self, payload):
         _, binding = self._ground_binding(payload)
         with self._lock:
             resolved = self._resolve_ground_calibration(binding, historical=bool(payload.get('history_key')))
-        return {'binding': binding, **resolved, 'projection_audit': projection_audit(resolved['calibration'])}
+        return {'binding': binding, **resolved, 'projection_audit': self._speed_projection_audit(
+            binding, resolved['calibration'], historical=bool(payload.get('history_key')))}
 
     def _ground_camera_binding(self, stream_id):
         from ground_calibration_store import source_binding
@@ -562,7 +573,7 @@ class LocalPipelineController:
         with self._lock:
             binding = self._ground_camera_binding(target)
             profile = GroundCameraProfiles(self.workspace).save(payload.get('calibration'), binding)
-        return {'profile': profile, 'projection_audit': projection_audit(profile['source_calibration']),
+        return {'profile': profile, 'projection_audit': self._speed_projection_audit(binding, profile['source_calibration']),
                 'message': '已保存机位共享标定。下次分析按机位和原图匹配，已有结果保持不变。'}
 
     def ground_preview(self, payload):
@@ -578,7 +589,8 @@ class LocalPipelineController:
             raise RuntimeError('地面标定预览编码失败')
         nonce = secrets.token_hex(16)
         with self._lock:
-            self._ground_contexts[nonce] = {'binding': binding, 'image_size': [width, height]}
+            self._ground_contexts[nonce] = {'binding': binding, 'image_size': [width, height],
+                                             'historical': bool(payload.get('history_key'))}
             while len(self._ground_contexts) > 20:
                 self._ground_contexts.pop(next(iter(self._ground_contexts)))
             resolved = self._resolve_ground_calibration(binding, historical=bool(payload.get('history_key')))
@@ -589,7 +601,8 @@ class LocalPipelineController:
                 reason = '标定原图尺寸不同，不能自动缩放；请重新核对当前机位四角'
         return {'context_id': nonce, 'binding': binding, 'image_size': [width, height],
                 'image_base64': base64.b64encode(encoded).decode(), 'calibration': document,
-                'projection_audit': projection_audit(document),
+                'projection_audit': self._speed_projection_audit(
+                    binding, document, size=[width, height], historical=bool(payload.get('history_key'))),
                 'application': resolved['application'], 'calibration_unavailable_reason': reason}
 
     def save_ground_calibration(self, payload, *, check_only=False):
@@ -607,9 +620,11 @@ class LocalPipelineController:
                 raise ValueError('标定原图尺寸不匹配')
             if check_only:
                 return {'check_points': document['check_points'], 'accuracy_validated': False,
-                        'projection_audit': projection_audit(document)}
+                        'projection_audit': self._speed_projection_audit(
+                            binding, document, historical=context['historical'])}
             result = GroundCalibrationStore(self.workspace).save(document, binding)
-        return {'calibration': result, 'projection_audit': projection_audit(result),
+        return {'calibration': result, 'projection_audit': self._speed_projection_audit(
+                    binding, result, historical=context['historical']),
                 'message': '已保存独立标定版本。下次分析加载，着地与准确性仍待核验。'}
 
     def _resolve_pose_model_path(self, pose_model: str, config: Dict[str, Any]) -> str:

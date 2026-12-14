@@ -324,14 +324,20 @@ def make_handler(server_instance: MirrorCalibrationServer):
                 return
 
             if path == "/api/info":
+                from mirror_depth_visualization import preview_camera
                 s_id = query.get("stream_id", [None])[0]
+                current = server_instance.get_current_config(s_id)
+                main_config = server_instance.config_path.with_name("yolo26_tennis_config.yaml")
+                config = yaml.safe_load(main_config.read_text(encoding="utf-8")) if main_config.is_file() else {}
                 self._send_json({
                     "video_path": str(server_instance.video_path),
                     "width": server_instance.width,
                     "height": server_instance.height,
                     "total_frames": server_instance.total_frames,
                     "fps": server_instance.fps,
-                    "current_config": server_instance.get_current_config(s_id),
+                    "current_config": current,
+                    "optics_camera": preview_camera(config or {}, current.get("stream_id"),
+                                                    [server_instance.width, server_instance.height]),
                 })
                 return
 

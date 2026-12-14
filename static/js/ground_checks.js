@@ -13,6 +13,12 @@ const groundChecks = (() => {
   function projectionText(audit) {
     if (!audit) return "完成正面四角并填写场地宽长后可检查。";
     if (!Number.isFinite(audit.max_reprojection_px)) return "无法检查拍速几何，请核对四角及相机高度。";
+    if (audit.model === "fixed_pitch_seven_point_v1") {
+      return "挥拍采用独立的七点模型，修改地面四角不会更新此模型。相机高 " +
+        audit.camera_height_m.toFixed(2) + " m，下俯 " + audit.camera_pitch_deg.toFixed(2) +
+        "°，七点最大重投影误差 " + audit.max_reprojection_px.toFixed(2) + " px，门限 " +
+        audit.tolerance_px + " px。" + (audit.eligible ? "自检通过，等高水平速度仅供参考，未独立验证。" : "自检未通过，暂停换算 km/h。");
+    }
     const result = audit.reason ? "暂停换算 km/h。请核对原图四角、实测宽长、镜头畸变和相机高度。" :
       "模型自检通过。换算还需两帧在测量高度对应的场地范围内，且测量点和时间有效。精度仍待独立验证。";
     return result + " 按相机高 " + audit.camera_height_m + " m、主点居中、方形像素、无畸变计算，" +

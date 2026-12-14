@@ -13,6 +13,7 @@ import math
 import hashlib
 import json
 import re
+import swing_camera
 from typing import Dict, List, Optional, Tuple
 from observation_policy import (measurement_pose_with_evidence, finite_number,
                                 finite_point, image_joint_angle)
@@ -246,19 +247,30 @@ def extract_motion_features(
 
     The output deliberately keeps both raw detections and derived metrics so
     later stages can be audited frame by frame.
-    Metric speed defaults to the selected H=3.10 m, h=1.20 m assumptions.
+    A frozen camera overrides the legacy H=3.10 m. Default point height is 1.20 m.
     Frame height takes priority; pass assumed_racket_height_m=None to use the
     prior pose-height heuristic. Displacement and time always come from frames.
     """
-    calibration, projection_reason = _front_speed_projection(frames, session_metadata or {}, homography)
-    homography = calibration['views']['front']['H'] if calibration else None
-    geometry_audit = (projection_audit(calibration, camera_height_m)
-                      if calibration and 'schema' in calibration else None)
-
-    calibration_digest = (hashlib.sha256(json.dumps(
-        homography.tolist() if hasattr(homography, 'tolist') else homography,
-        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        if homography is not None else None)
+    session = session_metadata or {}
+    calibration, projection_reason = _front_speed_projection(frames, session, homography)
+    camera_audit = swing_camera.session_projection(session, frames)
+    if camera_audit is not None:
+        geometry_audit = camera_audit
+        camera_height_m = camera_audit.get('camera_height_m')
+        # A resolved seven-point camera can stand alone. Never override a rejected source binding.
+        if projection_reason == 'uncalibrated' and homography is None:
+            projection_reason = None
+        projection_reason = projection_reason or camera_audit['reason']
+        homography = camera_audit.get('fitted_image_to_ground')
+        calibration_digest = camera_audit.get('profile_sha256')
+    else:
+        homography = calibration['views']['front']['H'] if calibration else None
+        geometry_audit = (projection_audit(calibration, camera_height_m)
+                          if calibration and 'schema' in calibration else None)
+        calibration_digest = (hashlib.sha256(json.dumps(
+            homography.tolist() if hasattr(homography, 'tolist') else homography,
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if homography is not None else None)
     features: List[Dict] = []
     prev = {}
 
@@ -274,6 +286,11 @@ def extract_motion_features(
     region, speed_observations = speed_measurements(
         frames, measurements, session_metadata, dominant_hand=dominant_hand)
     speed_points = [m.point if m.kind == locked_kind else None for m in speed_observations]
+
+    projection_points = speed_points
+    if camera_audit and camera_audit['eligible']:
+        profile = session['camera_geometry']['swing_camera']
+        projection_points = [swing_camera.ideal_point(profile, p) for p in speed_points]
 
     time_samples = [source_timestamp(row) for row in frames]
     intervals = source_intervals(frames, time_samples)
@@ -435,7 +452,12 @@ def extract_motion_features(
         same_height = (idx > 0 and racket_height == features[-1]['racket_height_m']
                        and height_source == features[-1]['racket_height_source'])
         support = None
-        if same_height:
+        p0 = projection_points[idx-1] if idx else None
+        p1 = projection_points[idx]
+        if same_height and camera_audit is not None:
+            if camera_audit['eligible']:
+                support = swing_camera.supports(camera_audit, p0, p1, racket_height)
+        elif same_height:
             support = (elevated_support(calibration, geometry_audit, previous_point, current_point, racket_height)
                        if use_height_plane else ground_support)
         model_reason = geometry_audit.get('reason') if use_height_plane else None
@@ -448,7 +470,7 @@ def extract_motion_features(
                 speed_status = 'missing_projection_height'
             elif not same_height:
                 speed_status = 'inconsistent_projection_height'
-            elif use_height_plane and support is None:
+            elif (use_height_plane or camera_audit) and support is None:
                 speed_status = 'invalid_projection_height'
             elif support is False:
                 speed_status = 'outside_calibrated_footprint'
@@ -456,7 +478,7 @@ def extract_motion_features(
                 matrix = geometry_audit['fitted_image_to_ground'] if use_height_plane else homography
                 camera_xy = geometry_audit['camera_xy_m'] if use_height_plane else (0., 0.)
                 racket_mps, racket_kmh, speed_status = racket_physical_velocity(
-                    frames[idx-1], frame, previous_point, current_point, homography=matrix,
+                    frames[idx-1], frame, p0, p1, homography=matrix,
                     height_m=racket_height, camera_height_m=camera_height_m, camera_center_xy=camera_xy)
         ball_racket_distance = _distance(ball, raw_rackets[idx])
         ball_wrist_distance = _distance(ball, wrist)
@@ -600,7 +622,9 @@ def extract_motion_features(
             "racket_speed_is_geometric_estimate": racket_kmh is not None,
             "racket_speed_ground_calibration_sha256": calibration_digest,
             "racket_speed_geometry_assumptions": {
-                "model": "fitted_camera_horizontal_chord_v3" if use_height_plane else "same_height_horizontal_chord_v2",
+                "model": (camera_audit['model'] if camera_audit else
+                          "fitted_camera_horizontal_chord_v3" if use_height_plane else "same_height_horizontal_chord_v2"),
+                **({"camera_pitch_deg": camera_audit.get("camera_pitch_deg")} if camera_audit else {}),
                 "camera_height_m": camera_height_m,
                 "racket_height_m": racket_height,
                 "height_source": height_source,

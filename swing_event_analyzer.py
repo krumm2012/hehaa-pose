@@ -230,6 +230,8 @@ def analyze_frame_records(
     )
     for event in events:
         from ground_reference import event_ground_reference
+        from player_depth import attach_event_depth
+        attach_event_depth(event, evidence_frames, session_metadata)
         ground = event_ground_reference(event, evidence_frames)
         if ground is not None:
             event['ground_reference'] = ground

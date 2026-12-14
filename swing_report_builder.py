@@ -575,6 +575,7 @@ def build_report_payload(
                 "swing_grade": raw_grade,
                 "kinematic_sequence": seq,
                 "ground_reference": event.get('ground_reference'),
+                "player_depth": event.get("player_depth"),
                 "racket_speed": rkt,
                 "brush_angle": brush,
                 "stance": stc,
@@ -588,6 +589,9 @@ def build_report_payload(
 
     return {
         'report_identity': report_identity_info(source_binding_verified=source_binding_verified),
+        # Preserve optical geometry for standalone rendering without copying private source paths.
+        "session": {k: v for k, v in (event_data.get("session") or {}).items()
+                    if k in ("camera_geometry", "stream_id", "ground_calibration")},
         "paths": {
             "frame_json": frame_json_path,
             "event_json": event_json_path,

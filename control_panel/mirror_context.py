@@ -34,6 +34,8 @@ def open_context(panel, payload, capture):
     profile = next((s for s in load_stream_profiles(panel.roi_config_path) if s["stream_id"] == camera), None)
     if not profile or profile != panel._stream(camera):
         raise ValueError("机位配置已变化，请刷新控制台后重新选择")
+    from mirror_depth_visualization import preview_camera
+    analysis_config = yaml.safe_load(panel.config_path.read_text(encoding="utf-8")) or {}
     path = stamp = snapshot = None
     if local:
         path = Path(stream["source"])
@@ -42,9 +44,8 @@ def open_context(panel, payload, capture):
         if not digest:
             raise ValueError("无法核对视频摘要，请重新上传")
     else:
-        config = yaml.safe_load(panel.config_path.read_text(encoding="utf-8")) or {}
         try:
-            snapshot = capture(panel._authenticated_source(stream, payload), config, warmup_frames=3)
+            snapshot = capture(panel._authenticated_source(stream, payload), analysis_config, warmup_frames=3)
             digest = hashlib.sha256(snapshot.tobytes()).hexdigest()
         except Exception:
             raise ValueError("当前机位取帧失败，请检查连接或登录信息") from None
@@ -60,6 +61,8 @@ def open_context(panel, payload, capture):
     info = dict(context_id=key, video_path=path.name if local else "实时机位快照",
                 source_sha256=digest, width=editor.width, height=editor.height,
                 total_frames=editor.total_frames, fps=editor.fps, current_config=config,
+                optics_camera=preview_camera({} if historical else analysis_config, camera,
+                                             [editor.width, editor.height]),
                 historical=bool(historical), revision=version)
     with panel._lock:
         if version != revision(panel) or (path and panel._file_stamp(path) != stamp):

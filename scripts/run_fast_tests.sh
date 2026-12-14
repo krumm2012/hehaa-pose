@@ -21,6 +21,7 @@ echo "[3/3] Running fast Python unit tests..."
   test_video_context.py \
   test_recording_time.py \
   test_control_panel_p0.py \
+  test_mirror_depth_visualization.py \
   test_calibrate_mirror.py \
   test_control_racket_models.py \
   test_racket_identity.py \
@@ -30,6 +31,8 @@ echo "[3/3] Running fast Python unit tests..."
   test_resident_panel_lifecycle.py \
   test_ground_reference.py \
   test_physical_speed_homography.py \
+  test_player_depth.py \
+  test_swing_camera.py \
   test_racket_speed_quality.py \
   test_racket_speed_region.py \
   test_control_panel_kinematic_display.py \

@@ -18,7 +18,12 @@ function groundStatus(info, imageSize) {
   if (!c.dimensions_measured) checks.push("宽长待实测");
   if (!c.camera_geometry_confirmed) checks.push("机位待核对");
   if (c.views?.back && !c.correspondence_confirmed) checks.push("镜中对应待核对");
-  if (info.projection_audit?.reason === "projection_model_inconsistent") {
+  const audit = info.projection_audit;
+  if (audit?.model === "fixed_pitch_seven_point_v1") {
+    checks.push("挥拍相机 " + audit.camera_height_m.toFixed(2) + " m · 下俯 " + audit.camera_pitch_deg.toFixed(2) +
+      "° · 七点最大误差 " + audit.max_reprojection_px.toFixed(2) + " px（门限 " + audit.tolerance_px +
+      " px）" + (audit.eligible ? " · 仅供估算" : " · 暂停换算"));
+  } else if (info.projection_audit?.reason === "projection_model_inconsistent") {
     checks.push("相机模型与四角不符，暂停拍速换算");
   } else if (info.projection_audit?.reason) checks.push("拍速投影条件待核对");
   if (errors.length) checks.push("偏差仅供核对");

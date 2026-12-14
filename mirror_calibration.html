@@ -488,10 +488,10 @@
       <div class="card" id="cardMirrorDepthOptics">
         <div class="card-title" style="margin-bottom:6px;">
           <span>🪞 镜面深度立体空间几何</span>
-          <span class="preview-badge-status preview-badge-client" id="badgeOpticsAnisotropy">各向异性 1.30×</span>
+          <span class="preview-badge-status preview-badge-client" id="badgeOpticsAnisotropy">各向异性 —</span>
         </div>
         <p style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          室内仓正面高挂相机（H=3.3m, 俯角35°）与后墙平镜光路立体投影。
+          <span id="opticsCameraNote">正在读取机位参数…</span>
         </p>
 
         <!-- 2.5D Isometric 矢量光路图容器 -->
@@ -505,14 +505,14 @@
               <span>选手站位 Y_p</span>
               <b id="lblPlayerY" style="color:var(--green);">4.68m</b>
             </div>
-            <input type="range" id="sliderPlayerY" min="3.5" max="5.6" step="0.05" value="4.68" style="width:100%;accent-color:var(--green);cursor:pointer;">
+            <input type="range" id="sliderPlayerY" min="3.5" max="5.6" step="0.01" value="4.68" style="width:100%;accent-color:var(--green);cursor:pointer;">
           </div>
           <div>
             <div style="color:var(--muted);display:flex;justify-content:space-between;margin-bottom:2px;">
               <span>后墙平镜 Y_w</span>
               <b id="lblWallY" style="color:var(--yellow);">6.20m</b>
             </div>
-            <input type="range" id="sliderWallY" min="5.5" max="7.5" step="0.05" value="6.20" style="width:100%;accent-color:var(--yellow);cursor:pointer;">
+            <input type="range" id="sliderWallY" min="5.5" max="7.5" step="0.01" value="6.20" style="width:100%;accent-color:var(--yellow);cursor:pointer;">
           </div>
         </div>
 
@@ -526,7 +526,7 @@
           <div style="background:var(--panel-2);padding:6px 8px;border-radius:6px;border:1px solid var(--line);">
             <div style="color:var(--muted);">横向放大比 k_x</div>
             <div id="lblScaleX" style="font-size:13px;font-weight:700;color:var(--yellow);">×1.65</div>
-            <div style="color:var(--muted);font-size:10px;">纵向透视 k_y: <span id="lblScaleY" style="color:var(--cyan);">×1.27</span></div>
+            <div style="color:var(--muted);font-size:10px;">纵向透视 k_y: <span id="lblScaleY" style="color:var(--cyan);">—</span></div>
           </div>
         </div>
       </div>
@@ -620,6 +620,11 @@
 
     async function init(targetStreamId = null) {
       const turn = ++initTurn;
+      state.opticsCamera = null;
+      document.getElementById('mirrorDepthSvgContainer').replaceChildren();
+      document.getElementById('opticsCameraNote').textContent = '正在读取机位参数…';
+      document.getElementById('lblScaleY').textContent = '—';
+      document.getElementById('badgeOpticsAnisotropy').textContent = '各向异性 —';
       ++frameTurn;
       ++previewTurn;
       stopPlayback();
@@ -639,6 +644,10 @@
         if (!res.ok) throw Error(data.error || '标定来源不可用');
         if (panelMode) token = (await (await fetch('/api/config',{cache:'no-store'})).json()).token;
         if (turn !== initTurn) return;
+        state.opticsCamera = data.optics_camera;
+        sliderW.value = state.opticsCamera?.wall_y ?? 6.20;
+        sliderW.disabled = Number.isFinite(state.opticsCamera?.wall_y);
+        updateMirrorDepthOptics();
         state.width = data.width;
         state.height = data.height;
         state.totalFrames = data.total_frames;
@@ -1361,8 +1370,13 @@
 
     // 🪞 算法 2.0 镜面深度立体空间几何与光路渲染器
     function renderMirrorDepthSvgClient(playerY, wallY) {
-      const camH = 3.30;
-      const pitchDeg = 35.0;
+      const camera = state.opticsCamera;
+      if (!camera || !Number.isFinite(camera.cam_h) || !Number.isFinite(camera.cam_pitch_deg)) return;
+      const camH = camera.cam_h;
+      const pitchDeg = camera.cam_pitch_deg;
+      const source = camera.source === 'profile' ? '当前机位' : '示例机位';
+      document.getElementById('opticsCameraNote').textContent =
+        `${source} · 高 ${camH.toFixed(2)} m · 下俯 ${pitchDeg.toFixed(2)}°。${camera.wall_y ? "镜距按机位配置，站位可滑动模拟。" : "站位、镜距和透视尺度仅供示意。"}`;
       const targetH = 1.20;
 
       const safePlayerY = Math.max(1.0, Math.min(playerY, wallY - 0.2));
@@ -1456,8 +1470,8 @@
         <line x1="${vTU}" y1="${vTV + 6}" x2="${vGU + 4}" y2="${vGV}" stroke="#a855f7" stroke-width="1.5"/>
         <text x="${vGU}" y="${vGV + 12}" fill="#c084fc" font-size="9" text-anchor="middle" font-weight="600">虚像 Y=${virtualY.toFixed(1)}m</text>
         <!-- 文本铭牌 -->
-        <text x="${camU}" y="${camV - 9}" fill="#00f0ff" font-size="8.5" text-anchor="middle">📷 3.3m/35°</text>
-        <text x="${wallGU}" y="${wallGV + 12}" fill="#f5d04c" font-size="9" text-anchor="middle" font-weight="600">镜面 ${safeWallY.toFixed(1)}m</text>
+        <text x="6" y="${camV - 9}" fill="#00f0ff" font-size="8.5">${camH.toFixed(2)}m / ${pitchDeg.toFixed(2)}°</text>
+        <text x="${wallGU}" y="${wallGV + 12}" fill="#f5d04c" font-size="9" text-anchor="middle" font-weight="600">镜面 ${safeWallY.toFixed(2)}m</text>
       </svg>`;
 
       const container = document.getElementById('mirrorDepthSvgContainer');
@@ -1477,7 +1491,6 @@
     if (sliderP && sliderW) {
       sliderP.addEventListener('input', updateMirrorDepthOptics);
       sliderW.addEventListener('input', updateMirrorDepthOptics);
-      updateMirrorDepthOptics();
     }
 
     // 快捷键

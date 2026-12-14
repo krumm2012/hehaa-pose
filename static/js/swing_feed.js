@@ -786,6 +786,16 @@
           `<div><span>${label}</span><meter min="0" max="5" value="${values[i]}"></meter>${values[i]}</div>`).join("")}</div>`;
     }
 
+    function stanceDepthHtml(event) {
+      const d = event.player_depth;
+      if (!d || d.contact_frame !== event.contact_frame || !Number.isSafeInteger(d.contact_frame)) return "";
+      const distance = Number.isFinite(d.player_y_m) && Number.isFinite(d.distance_to_mirror_m)
+        ? "相机纵深 " + d.player_y_m.toFixed(2) + " m · 距镜 " + d.distance_to_mirror_m.toFixed(2) + " m"
+        : "双鞋前缘未通过检查，站位留空";
+      return '<div class="racket-estimate">F' + d.contact_frame + ' 站位估算 · ' + distance +
+        ' · 双鞋前缘中点，着地未核实</div>';
+    }
+
     function racketSpeedHtml(speed, ground) {
       const point = kind => kind === "sweet_spot_7pt" ? " · 甜点" :
         kind === "head_top_7pt" ? " · 拍头顶点" : kind === "raw_racket_box_center" ? " · 拍框中心" : "";
@@ -827,11 +837,17 @@
       const rejection = Object.keys(ground?.rejected_reasons || {})[0];
       const state = rejection || (ground?.dimensions_measured === false ? "dimensions_not_measured" :
         speed.ground_calibration_state);
+      const audit = speed.geometry_audit;
+      const seven = audit?.model === "fixed_pitch_seven_point_v1";
+      const cameraNote = seven && [audit.camera_height_m, audit.camera_pitch_deg, audit.max_reprojection_px,
+        audit.tolerance_px].every(valid) ? "七点模型 · 相机高 " + audit.camera_height_m.toFixed(2) +
+        " m · 下俯 " + audit.camera_pitch_deg.toFixed(2) + "° · 最大重投影误差 " +
+        audit.max_reprojection_px.toFixed(2) + " px（门限 " + audit.tolerance_px + " px）。" : "";
       const projected = ["homography_height_debiased", "ground_homography_calibrated",
         "homography_ground_calibrated"].includes(speed.status);
       const hasMatrix = /^[a-f0-9]{64}$/i.test(speed.ground_calibration_sha256 || "");
       const estimates = [];
-      if (projected && hasMatrix && (!state || state === "eligible")) {
+      if (projected && (!seven || audit.eligible === true) && hasMatrix && (!state || state === "eligible")) {
         if (contact && valid(speed.contact_kmh)) {
           const value = speed.contact_kmh_at_limit ? "达到模型上限" : "约 " + speed.contact_kmh.toFixed(1) + " km/h";
           estimates.push("候选触球帧 <b>" + value + "</b>" + point(speed.measurement_point));
@@ -845,10 +861,10 @@
         const geometry = speed.max_kmh_geometry_assumptions || speed.geometry_assumptions || {};
         const heights = geometry.height_source === "assumed_same_height" &&
           valid(geometry.camera_height_m) && valid(geometry.racket_height_m)
-          ? "按相机高 " + geometry.camera_height_m + " m、测量点等高 " + geometry.racket_height_m + " m 估算。" : "";
+          ? (seven ? "按测量点等高 " : "按相机高 " + geometry.camera_height_m + " m、测量点等高 ") + geometry.racket_height_m + " m 估算。" : "";
         const description = speed.status === "homography_height_debiased" ? "水平投影速度" : "按地面投影估算的速度";
         const profile = ground?.application?.profile_id;
-        const origin = /^[a-f0-9]{64}$/i.test(profile || "") ? "本场使用机位共享标定 " + profile.slice(0,8) + "。" : "";
+        const origin = seven ? cameraNote : /^[a-f0-9]{64}$/i.test(profile || "") ? "本场使用机位共享标定 " + profile.slice(0,8) + "。" : "";
         const missing = !contact && speed.contact_time_basis === "racket_identity_changed"
           ? "候选触球帧与前一帧的球拍或测量点不一致，无法计算该帧速度。" : "";
         return {image, estimate: '<details class="racket-estimate"><summary>球拍几何估算 · ' +
@@ -871,7 +887,7 @@
         camera_geometry_mismatch: "机位几何与标定快照不符",
         invalid_calibration_snapshot: "标定快照无效",
         outside_calibrated_footprint: "测量点超出该高度对应的标定范围",
-        projection_model_inconsistent: "已载入地面标定，四角与假设相机模型不符",
+        projection_model_inconsistent: seven ? "七点重投影误差超过门限" : "已载入地面标定，四角与假设相机模型不符",
         projection_model_unavailable: "无法核对相机模型与地面四角",
         invalid_projection_height: "请核对相机与测量点高度",
         inconsistent_projection_height: "两帧测量点不满足等高假设",
@@ -886,7 +902,7 @@
       const outside = speed.outside_footprint_count;
       const bounds = Number.isSafeInteger(outside) && outside > 0 && state !== "outside_calibrated_footprint"
         ? "。另有 " + outside + " 段超出该高度对应的标定范围" : "";
-      return {image, estimate: '<div class="racket-estimate">无法估算 km/h · ' + escapeHtml(reason + bounds) + '</div>'};
+      return {image, estimate: '<div class="racket-estimate">无法估算 km/h · ' + escapeHtml(cameraNote + reason + bounds) + '</div>'};
     }
 
     function buildSwingCardHtml(ev) {
@@ -988,6 +1004,7 @@
               ${reviewEvidenceHtml(ev)}
             </div>
             ${speed.estimate}
+            ${stanceDepthHtml(ev)}
 
             ${astraReviewHtml(ev)}
             ${renderEventMeasurements(ev)}

@@ -320,7 +320,8 @@ def derive_manual_coach_events(
     summary = event_document.get("summary") or {}
     dominant_hand = (summary.get("thresholds") or {}).get("dominant_hand", "right")
     coach_configuration = summary.get("coach_configuration")
-    features = extract_motion_features(frame_records, dominant_hand=dominant_hand)
+    features = extract_motion_features(frame_records, dominant_hand=dominant_hand,
+                                       session_metadata=event_document.get('session'))
     model_by_id = {
         event["event_id"]: event
         for event in event_document.get("events") or []
@@ -365,6 +366,8 @@ def derive_manual_coach_events(
         event.update({key: value for key, value in summary.items() if key != "frame_phases"})
         if summary['manual_anchor_evidence']['anchors']['contact_frame']['status'] != 'observed':
             event['contact_status'] = 'unknown'
+        from player_depth import attach_event_depth
+        attach_event_depth(event, frame_records, event_document.get("session"))
         event['timing'] = {'latency_scope': 'manual_recomputation'}
         event.pop('candidate_runtime_timing', None)
         event['phase_timing'] = analyze_event_source_timing(event, frame_records,
@@ -631,7 +634,8 @@ def _auto_calibrate_manual_review(paths: Dict[str, Path], request_payload: Dict,
     thresholds = (event_document.get("summary") or {}).get("thresholds") or {}
     dominant_hand = str(thresholds.get("dominant_hand") or "right")
 
-    features = extract_motion_features(frame_records, dominant_hand=dominant_hand) if frame_records else []
+    features = extract_motion_features(frame_records, dominant_hand=dominant_hand,
+                                       session_metadata=event_document.get('session')) if frame_records else []
     feat_by_frame = {row["frame_id"]: row for row in features}
     energy_by_frame = motion_energy_by_frame(features) if features else {}
     min_fid = min(feat_by_frame, default=0)
