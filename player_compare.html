@@ -180,7 +180,6 @@
     .history-removal p { margin:0; overflow-wrap:anywhere; }
     .history-removal input[type="checkbox"] { accent-color:var(--red); }
     .history-removal label { cursor:pointer; }
-    .history-removal input[type="text"] { width:100%; margin-top:6px; }
     .history-row[aria-current="true"] { background: rgba(103, 168, 255, .06); }
     .history-description { min-width: 0; overflow-wrap: anywhere; }
     .history-detail-text { margin: 1px 0 0; color: var(--muted); font-size: 12px; }
@@ -422,9 +421,6 @@
           <label id="history-source-option" hidden><input type="checkbox" id="history-remove-source">
             同时删除上传原片 <span id="history-source-size"></span></label>
           <p id="history-source-notice"></p>
-          <label for="history-removal-text">输入「彻底删除」确认，操作无法撤销
-            <input type="text" class="compare-select" id="history-removal-text" autocomplete="off" disabled>
-          </label>
         </div>
         <label id="history-confirm-target-field" class="history-form-field" for="history-confirm-target" hidden>
           目标学员

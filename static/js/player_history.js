@@ -19,7 +19,6 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
   const confirmCancel = byId("history-confirm-cancel");
   const confirmError = byId("history-confirm-error");
   const confirmTarget = byId("history-confirm-target");
-  const removalText = byId("history-removal-text");
   const removeSource = byId("history-remove-source");
   const scopeButtons = Array.from(document.querySelectorAll("[data-history-scope]"));
   const dateFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -385,7 +384,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
   function updateRemoval() {
     if (confirmation?.action !== "purge-session") return;
     const plan = confirmation.plan;
-    confirmSubmit.disabled = confirmationPending || !plan || removalText.value.trim() !== "彻底删除";
+    confirmSubmit.disabled = confirmationPending || !plan?.revision;
     if (!plan) return;
     const deleting = plan.source_allowed && removeSource.checked;
     byId("history-source-notice").textContent = deleting
@@ -411,7 +410,6 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
       byId("history-source-option").hidden = !plan.source_allowed;
       byId("history-source-size").textContent = "（" + size(plan.source_bytes) + "）";
       removeSource.disabled = !plan.source_allowed;
-      removalText.disabled = false;
       updateRemoval();
     } catch (error) {
       if (confirmation !== request) return;
@@ -428,8 +426,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
     const permanent = action === "purge" || removal;
     byId("history-removal").hidden = !removal;
     removeSource.checked = false;
-    removeSource.disabled = removalText.disabled = true;
-    removalText.value = "";
+    removeSource.disabled = true;
     const reassign = action === "reassign";
     const label = {
       assign: "确认训练归属", avatar: "设置学员头像", delete: "删除训练记录", restore: "恢复训练记录",
@@ -491,10 +488,11 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
       ? { revision: entry.revision } : { session_id: entry.session_id };
     const removal = action === "purge-session";
     if (removal) {
-      if (!confirmation.plan || removalText.value.trim() !== "彻底删除") return;
+      if (!confirmation.plan?.revision) return;
+      // The explicit submit button confirms the previewed revision.
       Object.assign(payload, {expected_player_id:entry.player_id, revision:confirmation.plan.revision,
-        remove_source:removeSource.checked, confirmation:removalText.value.trim()});
-      removalText.disabled = removeSource.disabled = true;
+        remove_source:confirmation.plan.source_allowed && removeSource.checked, confirmation:"彻底删除"});
+      removeSource.disabled = true;
     }
     if (action === "delete" && entry.deletion_snapshot) payload.snapshot_version = entry.deletion_snapshot;
     if (player) payload.player_id = player.player_id;
@@ -596,8 +594,7 @@ function mountPlayerTrainingHistory({ api, onChanged, showToast, strokeLabel, pl
   });
   reviewDisclosure.addEventListener("toggle", loadReviews);
   byId("history-confirm-form").addEventListener("submit", submitConfirmation);
-  removalText.addEventListener("input", updateRemoval);
-  removeSource.addEventListener("change", () => { removalText.value = ""; updateRemoval(); });
+  removeSource.addEventListener("change", updateRemoval);
   confirmTarget.addEventListener("change", () => {
     confirmSubmit.disabled = !confirmTarget.value;
   });

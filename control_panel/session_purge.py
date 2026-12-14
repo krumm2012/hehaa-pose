@@ -89,6 +89,16 @@ def _plan(store, sid, owner, conn, active):
         if link and (root / unquote(link.removeprefix('/artifacts/'))).resolve().is_relative_to(directory):
             raise ValueError('目录含原片，无法单独删除分析文件')
     if sid in _protected(conn):
+        versions = dict(conn.execute(
+            "SELECT kind, COUNT(*) FROM training_versions "
+            "WHERE session_id=? AND kind!='raw' GROUP BY kind", (sid,)))
+        if versions:
+            names = {'draft': '复核草稿', 'manual': '人工复核版本'}
+            counts = [f'{versions[k]} 个{label}' for k, label in names.items() if k in versions]
+            others = sum(n for kind, n in versions.items() if kind not in names)
+            if others:
+                counts.append(f'{others} 个其他复核版本')
+            raise ValueError('本场有' + '、'.join(counts) + '。为保留复核资料，无法永久删除。')
         raise ValueError('本场关联头像、复核版本、教练报告或复测，已保护。请先核对相关记录。')
     for foreign in conn.execute('SELECT session_dir, source_path FROM sessions WHERE session_id<>?', (sid,)):
         if any(v and '://' not in v and (root / v).resolve().is_relative_to(directory) for v in foreign):

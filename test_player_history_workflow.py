@@ -181,6 +181,18 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
             self.request(self.preview_route,body=dict(body,expected_player_id=self.other))
         self.assertTrue(place.exists() and source.exists())
 
+    def test_session_purge_reports_review_versions_without_removing_them(self):
+        place, source, body = self.managed_session('sample_review')
+        with self.controller._session_store.db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO training_versions(session_id, version_id, kind, recorded_at, source_digest, metadata) "
+                "VALUES (?,?,?,0,'test','{}')",
+                [(body['session_id'], f'review-{i}', kind) for i, kind in enumerate(('draft', 'manual', 'manual'))])
+        with self.assertRaises(HTTPError) as raised:
+            self.request(self.preview_route, body=body)
+        self.assertIn('1 个复核草稿、2 个人工复核版本', json.load(raised.exception)['error'])
+        self.assertTrue(place.exists() and source.exists())
+
     def test_session_purge_rechecks_original_digest_before_commit(self):
         place, source, body = self.managed_session('sample_changed')
         source.write_bytes(b'replaced upload')
