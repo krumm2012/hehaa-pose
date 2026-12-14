@@ -6,10 +6,11 @@ from typing import Dict, List, Optional, Tuple
 
 from practice_scoring import number
 from observation_policy import finite_number
-from racket_identity import front_racket_measurement
+from racket_identity import front_racket_measurement, speed_measurements, speed_point_kind
+from image_motion_measurements import INTERVAL_POLICY, source_intervals
 from collections import Counter
 
-POLICY_VERSION = "kinematic_cross_view_2d_v9_racket_identity"
+POLICY_VERSION = "kinematic_cross_view_2d_v10_fixed_point_local_pts"
 JOINTS = ("left_hip", "right_hip", "left_shoulder", "right_shoulder")
 MIN_CONFIDENCE = .5
 MIN_LINE_SPAN_PX = 12.0
@@ -154,22 +155,23 @@ def _angle_rejection(pose, segment, frame_id):
     return 'projected_line_too_short'
 
 
-def _audit_peak(evidence, alternative, cadence):
-    """Sensitivity only: the alternative never substitutes for an observed peak."""
-    raw, check = evidence.get('peak'), alternative.get('peak')
+def _audit_peak(evidence, original, cadence):
+    """Keep the screened signal. An unstable raw peak can only explain abstention."""
+    raw, check = original.get('peak'), evidence.get('peak')
     stable = (raw is not None and check is not None
               and abs(raw['time'] - check['time']) <= cadence + 1e-9
               and abs(raw['speed'] - check['speed']) <= .25 * max(raw['speed'], 1e-9))
     evidence['cadence_sensitivity'] = {
-        'method': 'exclude_intervals_below_quarter_window_median',
+        'method': INTERVAL_POLICY,
         'accuracy_validated': False, 'stable': stable if raw else None,
-        'alternative_status': alternative['status'], 'alternative_peak': check,
+        'alternative_status': evidence['status'], 'alternative_peak': check,
         'time_tolerance_seconds': cadence, 'relative_speed_tolerance': .25}
     if raw is not None and not stable:
-        evidence.update(candidate_peak=raw, peak=None, status='cadence_sensitive_peak')
+        evidence.update(candidate_peak=dict(raw, speed=None, excluded_by_cadence=True),
+                        peak=None, status='cadence_sensitive_peak')
 
 
-def _view_evidence(rows: List[Dict], times: List[float], view: str, cadence: float, minimum_dt=0.) -> Dict:
+def _view_evidence(rows: List[Dict], times: List[float], view: str, cadence: float, excluded=()) -> Dict:
     """Differentiate each raw view independently, resetting across invalid samples."""
     result = {"status": "unavailable", "segments": {}, "quality": 0.0}
     for segment in ("hip", "shoulder"):
@@ -190,19 +192,19 @@ def _view_evidence(rows: List[Dict], times: List[float], view: str, cadence: flo
                 previous = None
                 continue
             valid_frames += 1
+            if row['frame_id'] in excluded:
+                previous = None
             if previous is None:
                 segment_id += 1
             angle, confidence = observation
             if previous is not None:
                 old_angle, old_time, old_confidence = previous
                 dt = timestamp - old_time
-                if minimum_dt < dt <= 3 * cadence:
+                if 0 < dt <= 3 * cadence:
                     difference = abs((angle - old_angle + 180) % 360 - 180)
                     samples.append({"frame_id": int(row["frame_id"]), "time": timestamp,
                                     "speed": difference / dt, "segment_id": segment_id})
                     confidences.append(min(confidence, old_confidence))
-                elif dt <= minimum_dt:
-                    continue
                 else:
                     segment_id += 1
             previous = angle, timestamp, confidence
@@ -247,29 +249,36 @@ def _signal_agreement(front: Dict, back: Dict) -> Optional[float]:
     return max(-1.0, min(1.0, numerator / denominator)) if denominator > 1e-9 else None
 
 
-def _racket_evidence(rows: List[Dict], times: List[float], cadence: float, minimum_dt=0.,
-                     dominant_hand="right") -> Dict:
+def _racket_evidence(rows: List[Dict], times: List[float], cadence: float, *,
+                     dominant_hand="right", locked_kind=None, excluded=None) -> Dict:
     """Keep each velocity run on a single source, track and anatomical point."""
     previous = None
     samples = []
     point_sources = {}
+    locked_kind = locked_kind or speed_point_kind(rows)
+    if excluded is None:
+        excluded = {v['end_frame_id'] for v in source_intervals(rows, [(t, 'media_pts') for t in times])
+                    if v['reason']}
     segment_id = 0
-    for row, timestamp in zip(rows, times):
+    primary = [front_racket_measurement(row, min_box_score=MIN_CONFIDENCE,
+                                        dominant_hand=dominant_hand) for row in rows]
+    region, measurements = speed_measurements(rows, primary, min_box_score=MIN_CONFIDENCE,
+                                              dominant_hand=dominant_hand)
+    for row, timestamp, measurement in zip(rows, times, measurements):
         fid = int(row["frame_id"])
-        measurement = front_racket_measurement(row, min_box_score=MIN_CONFIDENCE, dominant_hand=dominant_hand)
         point = measurement.point
         point_type = measurement.kind.removesuffix("_7pt")
-        if point is None:
+        if point is None or measurement.kind != locked_kind:
             previous = None
             continue
-        if previous is not None and (previous[2] != measurement.identity or previous[3] + 1 != fid):
+        if previous is not None and (fid in excluded or previous[2] != measurement.identity or previous[3] + 1 != fid):
             previous = None
         if previous is None:
             segment_id += 1
         if previous is not None:
             old_point, old_time = previous[:2]
             dt = timestamp - old_time
-            if minimum_dt < dt <= 3 * cadence:
+            if 0 < dt <= 3 * cadence:
                 speed = math.dist(point, old_point) / dt
                 if not math.isfinite(speed):
                     previous = None
@@ -277,8 +286,6 @@ def _racket_evidence(rows: List[Dict], times: List[float], cadence: float, minim
                 samples.append({"frame_id": fid, "time": timestamp,
                                 "speed": speed, "segment_id": segment_id})
                 point_sources[fid] = point_type
-            elif dt <= minimum_dt:
-                continue
             else:
                 segment_id += 1
         previous = point, timestamp, measurement.identity, fid
@@ -289,6 +296,9 @@ def _racket_evidence(rows: List[Dict], times: List[float], cadence: float, minim
     result["coverage"] = round(coverage, 4)
     selected = result.get("peak") or result.get("candidate_peak") or {}
     result["point_source"] = point_sources.get(selected.get("frame_id"))
+    result["fixed_measurement_point"] = locked_kind
+    if region is not None:
+        result["input_region"] = region
     return result
 
 
@@ -308,6 +318,7 @@ def analyze_kinematic_sequence(
     window_seconds: Optional[Tuple[float, float]] = None,
     regularize_cadence: bool = False,
     dominant_hand: str = "right",
+    locked_kind: Optional[str] = None,
 ) -> Dict:
     """Cross-check per-view timing; disagreement abstains from a combined estimate."""
     win_start, win_end = window_seconds if window_seconds is not None else (-.6, .20)
@@ -384,10 +395,22 @@ def analyze_kinematic_sequence(
         result["cross_validation"]["reason"] = "window_too_short"
         return result
     cadence = median(b-a for a, b in zip(times, times[1:]))
+    locked_kind = locked_kind or speed_point_kind(ordered)
+    window_ids = {r['frame_id'] for r in rows[1:]}
+    # Body angles may use a uniformly subsampled journal. Racket speeds
+    # independently require literal consecutive frame IDs in _racket_evidence.
+    steps = {b['frame_id'] - a['frame_id'] for a, b in zip(ordered, ordered[1:])}
+    stride = next(iter(steps)) if len(steps) == 1 and min(steps) > 0 else 1
+    excluded = {v['end_frame_id'] for v in source_intervals(ordered, stride=stride)
+                if v['reason'] in ('source_interval_short', 'source_interval_long', 'nonconsecutive_observations')
+                and v['end_frame_id'] in window_ids and (not regularize_cadence or
+                                                        v['reason'] == 'nonconsecutive_observations')}
     short_frames = [row['frame_id'] for row, a, b in zip(rows[1:], times, times[1:])
                     if b-a <= .25 * cadence]
     result['cadence_audit'] = {
-        'policy': 'window_median_quarter_interval_sensitivity_v1',
+        'policy': INTERVAL_POLICY,
+        'body_frame_stride': stride,
+        'excluded_interval_end_frames': sorted(excluded),
         'short_interval_source_frames': short_frames,
         'min_interval_ms': round(min(b-a for a,b in zip(times,times[1:]))*1000, 3),
         'median_interval_ms': round(cadence*1000, 3),
@@ -397,18 +420,21 @@ def analyze_kinematic_sequence(
     tolerance = max(.04, 2 * cadence)
     result.update(time_basis=time_basis, sampling_interval_ms=round(cadence*1000, 2),
                   peak_time_uncertainty_ms=round(cadence*1000, 2))
-    result["views"] = {view: _view_evidence(rows, times, view, cadence) for view in ("front", "back")}
-    if short_frames:
+    result["views"] = {view: _view_evidence(rows, times, view, cadence, excluded) for view in ("front", "back")}
+    if excluded:
         for view, evidence in result['views'].items():
-            alternative = _view_evidence(rows, times, view, cadence, .25*cadence)
+            alternative = _view_evidence(rows, times, view, cadence)
             for segment in ('hip', 'shoulder'):
                 _audit_peak(evidence['segments'][segment], alternative['segments'][segment], cadence)
             if any(s['status'] == 'cadence_sensitive_peak' for s in evidence['segments'].values()):
                 evidence.update(status='unavailable', quality=0.)
                 evidence['candidate_latency_hip_to_shoulder_ms'] = evidence.pop('latency_hip_to_shoulder_ms', None)
-    racket = _racket_evidence(rows, times, cadence, dominant_hand=dominant_hand)
-    if short_frames:
-        _audit_peak(racket, _racket_evidence(rows, times, cadence, .25*cadence, dominant_hand), cadence)
+    racket = _racket_evidence(rows, times, cadence, dominant_hand=dominant_hand,
+                              locked_kind=locked_kind, excluded=excluded)
+    if excluded:
+        original = _racket_evidence(rows, times, cadence, dominant_hand=dominant_hand,
+                                    locked_kind=locked_kind, excluded=())
+        _audit_peak(racket, original, cadence)
     result['racket_evidence'] = racket
     if racket.get("candidate_peak") is not None:
         result["racket_candidate_peak_frame"] = racket["candidate_peak"]["frame_id"]

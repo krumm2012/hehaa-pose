@@ -1,6 +1,6 @@
 # 运动候选的源时间契约
 
-2026-10-05。策略 `motion_candidates_v1_source_time`，实现于
+2026-12-14。策略 `motion_candidates_v2_local_interval_audit`，实现于
 `motion_time_contract.py`、`swing_motion_features.py`、`swing_event_segmenter.py`
 和 `RealtimeSwingEventEngine`。这是候选计算的工程修正，独立准确性尚未验证。
 
@@ -9,7 +9,19 @@
 完整 `tennis.source-time.v1` 要求源帧身份与当前记录一致、非负有限时间、
 来源为文件；`media_pts/reported` 与 `nominal_fps/estimated` 分别标记。
 未知格式、错误身份、无效时间不从兼容 `timestamp` 或接收时间补出测量秒数。
-连续原始拍框的像面速度拒绝估计时钟、补点和源帧缺口。
+文件像面测速拒绝估计时钟、补点和源帧缺口。固定频率实时流的名义时间仅保留标明估计来源的像素参考，不换算 km/h。
+
+### 相邻间隔自检
+
+`source_interval_v1_local_median` 保留原始 PTS。对每个连续正间隔，向两侧各取至多 12 个邻近间隔，排除本段。
+遇到丢帧、来源变化、无效时间或倒退即停止取样。至少有 5 个邻居时，以其中位数为参照，
+低于 0.5 倍或高于 2 倍的区间分别记为 `source_interval_short`、`source_interval_long`。
+这是一项局部导数筛查，不能判定设备曝光时刻或修复文件时间轴。短片邻居不足时只执行基本帧对检查，
+`reference_seconds=null` 且保留 `reference_count`。稳定的高帧率和符合范围的可变帧率始终使用实际间隔。
+
+异常段不参与拍速、动力链有效峰值或短缺口补点，不按标称帧率改写时间。
+筛选动作可使用单步位移，显式记录单位，排除该帧对整段速率门槛的直接贡献。
+身体角度保留等间隔抽样日志的固定源帧步长。球拍测速要求源帧号严格相邻。
 
 分段仅在整个上下文的源PTS严格递增且来源一致时使用合格媒体时间。
 旧格式单调 `timestamp` 标为 `legacy_timestamp_unverified`。显式源契约无效、
@@ -23,7 +35,7 @@
 | 原 `wrist_speed/racket_speed/ball_speed` | 相邻观测像面位移，px/observation | 保留兼容字段；不是px/s或km/h；缺点沿用原候选零值语义 |
 | `candidate_motion` | 位移 / (25 × 源dt)，px/25Hz参考区间；加速项是候选率差 | 新鲜连续源身份及正同基准dt；补点明确标为interpolated；无合格dt是顺序启发式 |
 | 25Hz参考 | 历史候选阈值的固定调参单位 | 不代表输入FPS、曝光采样率或可获得的时间精度 |
-| `racket_speed_px_s` | 原始拍框中心位移 / 已知dt | 仅连续原始框；估计时钟、无效来源、缺点和插值拒绝；历史时间标为未核验 |
+| `racket_speed_px_s` | 固定正面测量点位移 / 有效源 dt | 七点会话锁定甜点。纯检测器会话使用框中心代理。仅使用新鲜同源同轨迹的相邻原始观测 |
 | 球拍短缺口补点 | α=(t_missing−t_left)/(t_right−t_left)，线性插值 | 合格源PTS、连续源ID、严格递增且端点间≤0.12s，缺点≤2；仅用于候选，不是观测或速度测量 |
 | 中位平滑 | 当前及过去0.08s的候选信号上中位数 | 合格PTS按时间取窗口；无合格时钟维持3观测启发式 |
 | 挥拍事件接受条件 | 事件范围内平滑后的腕部或球拍运动须达到 `active_energy` | 触球接近分可辅助分段。球在球拍附近时仍需有独立动作信号 |

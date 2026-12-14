@@ -200,6 +200,72 @@ function playbackPage() {
   return {ctx,element,button,player,scheduled};
 }
 
+test('Stopped live sessions play the annotated timeline, without a cloud retry or source-time label',async()=>{
+  const {ctx,element,player,button}=playbackPage();
+  Object.assign(ctx,{URLSearchParams,location:{search:'?session_id=live&case=1'}});
+  element('session').value='live';
+  element('filter').value='all';
+  const calls=[];
+  const state={job:{status:'failed',stage:'old failure'},media_kind:'recording',can_review:false,
+    source:'raw',media_notice:'直播回放仅供本机查看',pending:[],configured:false,has_media:true,
+    events:[{event_id:1,stroke_type:'Forehand',start_frame:7,contact_frame:8,end_frame:10}]};
+  ctx.fetch=async url=>{
+    calls.push(url);
+    return {ok:true,json:async()=>url==='/api/astra'?state:{7:0,8:.037,10:.101}};
+  };
+  await ctx.load(false);
+  assert.deepEqual(calls,['/api/astra','/api/astra/timeline?session_id=live&media=recording']);
+  assert.equal(player.src,'/api/astra/video?session_id=live&media=recording');
+  assert.equal(player.currentTime,.037);
+  assert.equal(element('time').textContent,'F8 · 回放 0.037 s');
+  assert.equal(button.hidden,false);
+  element('next').onclick();
+  assert.equal(player.currentTime,.101);
+  assert.match(element('time').textContent,/F10/);
+  for(const id of ['review-start','interrupted','error','reassess-panel'])assert.equal(element(id).hidden,true);
+  assert.match(element('notice').textContent,/直播回放/);
+  await element('run').onclick();
+  assert.equal(calls.length,2);
+  Object.assign(state,{job:{},media_kind:'source',can_review:true,configured:true});
+  await ctx.load(false);
+  assert.equal(element('review-start').hidden,false);
+  assert.equal(player.src,'/api/astra/video?session_id=live');
+  assert.equal(element('time').textContent,'F8 · 0.037 s');
+});
+
+test('Clip-only sessions follow original event IDs, hiding unindexed controls and clearing unmapped shots',()=>{
+  const {ctx,element,player,button}=playbackPage();
+  element('session').value='live';
+  player.removeAttribute=key=>{delete player[key];};
+  vm.runInContext('current={media_kind:"clip",clip_event_ids:[3],source:"manual"};times={};frames=[]',ctx);
+  ctx.positionVideo(ctx.row,{event_id:2,source_event_id:3},[]);
+  assert.equal(player.src,'/api/astra/video?media=clip&session_id=live&event_id=3');
+  assert.equal(player.hidden,false);
+  assert.equal(element('transport').hidden,true);
+  assert.equal(button.hidden,true);
+  ctx.positionVideo(ctx.row,{event_id:3,source_event_id:null},[]);
+  assert.equal(player.src,undefined);
+  assert.equal(player.hidden,true);
+  assert.match(element('media-error').textContent,/没有对应/);
+});
+
+test('Incomplete recording maps fall back to verified clips without keeping stale frame controls',async()=>{
+  const {ctx,element,player}=playbackPage();
+  Object.assign(ctx,{URLSearchParams,location:{search:'?session_id=live'}});
+  player.removeAttribute=key=>{delete player[key];};
+  element('session').value='live';
+  element('filter').value='all';
+  ctx.fetch=async url=>url==='/api/astra'?{ok:true,json:async()=>({
+    job:{},source:'raw',media_kind:'recording',clip_event_ids:[3],has_media:true,can_review:false,
+    media_notice:'直播回放',events:[{event_id:3,start_frame:7,contact_frame:8,end_frame:10}]
+  })}:{ok:false,json:async()=>({error:'录像帧数不一致'})};
+  await ctx.load(false);
+  assert.equal(player.src,'/api/astra/video?media=clip&session_id=live&event_id=3');
+  assert.match(element('notice').textContent,/帧数不一致.*回看/);
+  assert.equal(element('transport').hidden,true);
+  assert.equal(element('review-start').hidden,true);
+});
+
 test('Slow replay starts at frame zero, follows source timestamps and stops at the adopted end',async()=>{
   const {player,button,element,scheduled}=playbackPage();
   assert.equal(player.currentTime,.304);

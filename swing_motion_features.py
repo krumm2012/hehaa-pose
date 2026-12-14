@@ -17,10 +17,11 @@ from typing import Dict, List, Optional, Tuple
 from observation_policy import (measurement_pose_with_evidence, finite_number,
                                 finite_point, image_joint_angle)
 from image_motion_measurements import (
-    racket_image_velocity, racket_physical_velocity, source_timestamp,
+    racket_image_velocity, racket_physical_velocity, source_timestamp, source_intervals,
     DEFAULT_SPEED_CAMERA_HEIGHT_M, DEFAULT_SPEED_RACKET_HEIGHT_M,
 )
-from racket_identity import IDENTITY_POLICY, front_racket_measurement
+from racket_identity import IDENTITY_POLICY, front_racket_measurement, speed_measurements, speed_point_kind
+from racket_projection import elevated_support, projection_audit, snapshot_mismatch, supported_pair
 from swing_quality_policy import RACKET_CONTACT_DISTANCE_PX
 from motion_time_contract import REFERENCE_HZ, RACKET_GAP_SECONDS, POLICY_VERSION
 
@@ -106,6 +107,7 @@ def _heal_short_racket_gaps(
     times=None,
     frame_ids=None,
     identities=None,
+    intervals=None,
 ) -> List[Tuple[Optional[Point], str]]:
     """Candidate-only interpolation, bounded in source elapsed time when known."""
     n = len(raw_rackets)
@@ -121,6 +123,8 @@ def _heal_short_racket_gaps(
         gap_end = i
         gap_len = gap_end - gap_start
         if gap_len <= max_gap and gap_start > 0 and gap_end < n:
+            if intervals and any(v['reason'] for v in intervals[gap_start:gap_end+1]):
+                continue
             if identities is not None and identities[gap_start - 1] != identities[gap_end]:
                 continue
             p_prev = result[gap_start - 1][0]
@@ -150,12 +154,93 @@ def _heal_short_racket_gaps(
     return result
 
 
+def _front_speed_projection(frames, session, explicit):
+    """Use one eligible, frozen front calibration. Never rebind a replay from disk."""
+    camera = session.get('camera_geometry') or {}
+    geometry = camera.get('ground_reference') if isinstance(camera, dict) else None
+    if not isinstance(camera, dict) or (geometry is not None and not isinstance(geometry, dict)):
+        return None, 'camera_geometry_mismatch'
+    geometry = geometry or {}
+    if geometry.get('unavailable_reasons'):
+        return None, geometry['unavailable_reasons'][0]
+    session_calibration = session.get('ground_calibration') or session.get('calibration')
+    calibration = session_calibration
+    application = session.get('ground_calibration_application')
+    snapshots = references = applications = 0
+    for frame in frames:
+        ref = frame.get('ground_reference') or {}
+        if not isinstance(ref, dict):
+            return None, 'missing_calibration_snapshot'
+        if ref.get('reasons'):
+            return None, ref['reasons'][0]
+        if ref:
+            references += 1
+            if ref.get('source_frame_id', frame.get('frame_id')) != frame.get('frame_id'):
+                return None, 'source_frame_mismatch'
+        candidate = frame.get('ground_calibration') or ref.get('calibration')
+        if candidate:
+            snapshots += 1
+            if calibration is not None and candidate != calibration:
+                return None, 'mixed_calibrations'
+            calibration = candidate
+        if ref and not calibration:
+            return None, 'missing_calibration_snapshot'
+        if not calibration:
+            continue
+        if not isinstance(calibration, dict):
+            return None, 'missing_calibration_snapshot'
+        if ref.get('application'):
+            applications += 1
+            if application is not None and application != ref['application']:
+                return None, 'mixed_applications'
+            application = ref['application']
+        if ref.get('calibration_id') and ref['calibration_id'] != calibration.get('calibration_id'):
+            return None, 'mixed_calibrations'
+        if ref.get('binding') and ref['binding'] != calibration.get('binding'):
+            return None, 'source_binding_mismatch'
+        if ref.get('dimensions_measured') is False:
+            return None, 'dimensions_not_measured'
+        size = calibration.get('image_size')
+        if size and any(s is not None and (not isinstance(s, (list, tuple)) or list(s) != size)
+                        for s in (frame.get('source_frame_size'), ref.get('image_size'))):
+            return None, 'source_image_size_mismatch'
+    if references not in (0, len(frames)) or (not session_calibration and 0 < snapshots < len(frames)):
+        return None, 'missing_calibration_snapshot'
+    if applications not in (0, references):
+        return None, 'mixed_applications'
+    if not calibration:
+        if application or geometry:
+            return None, 'missing_calibration_snapshot'
+        return ({'views': {'front': {'H': explicit}}}, None) if explicit is not None else (None, 'uncalibrated')
+    if application and (not isinstance(application, dict)
+                        or application.get('input_binding') != calibration.get('binding')):
+        return None, 'application_binding_mismatch'
+    # Legacy callers can supply a bare {views: {front: {H}}} for synthetic measurements.
+    for flag, reason in (('camera_geometry_confirmed', 'camera_geometry_not_confirmed'),
+                         ('dimensions_measured', 'dimensions_not_measured')):
+        if (flag in calibration or 'schema' in calibration) and calibration.get(flag) is not True:
+            return None, reason
+    mismatch = snapshot_mismatch(calibration, session, application)
+    if mismatch:
+        return None, mismatch
+    matrix = ((calibration.get('views') or {}).get('front') or {}).get('H')
+    if matrix is None:
+        return None, 'missing_calibration_snapshot'
+    if explicit is not None:
+        supplied = explicit.tolist() if hasattr(explicit, 'tolist') else explicit
+        frozen = matrix.tolist() if hasattr(matrix, 'tolist') else matrix
+        if supplied != frozen:
+            return None, 'mixed_calibrations'
+    return calibration, None
+
+
 def extract_motion_features(
     frames: List[Dict],
     dominant_hand: str = "right",
     homography: Optional[Any] = None,
     camera_height_m: float = DEFAULT_SPEED_CAMERA_HEIGHT_M,
     assumed_racket_height_m: Optional[float] = DEFAULT_SPEED_RACKET_HEIGHT_M,
+    session_metadata: Optional[Dict] = None,
 ) -> List[Dict]:
     """Return one feature dictionary per frame.
 
@@ -165,33 +250,10 @@ def extract_motion_features(
     Frame height takes priority; pass assumed_racket_height_m=None to use the
     prior pose-height heuristic. Displacement and time always come from frames.
     """
-    if homography is None:
-        for f in frames:
-            cal = f.get('ground_calibration') or (f.get('ground_reference') or {}).get('calibration')
-            if isinstance(cal, dict) and 'views' in cal:
-                front_v = cal['views'].get('front')
-                if isinstance(front_v, dict) and 'H' in front_v:
-                    homography = front_v['H']
-                    break
-            g_ref = f.get('ground_reference')
-            if isinstance(g_ref, dict):
-                app = g_ref.get('application') or {}
-                src_id = app.get('source_calibration_id') or g_ref.get('calibration_id')
-                if src_id:
-                    from pathlib import Path
-                    for candidate_dir in [Path('data/control_ground_calibrations'), Path('data/control_camera_profiles')]:
-                        cand_file = candidate_dir / f"{src_id}.json"
-                        if cand_file.exists():
-                            try:
-                                doc = json.loads(cand_file.read_text(encoding='utf-8'))
-                                front_v = (doc.get('calibration') or doc).get('views', {}).get('front', {})
-                                if isinstance(front_v, dict) and 'H' in front_v:
-                                    homography = front_v['H']
-                                    break
-                            except Exception:
-                                pass
-                    if homography is not None:
-                        break
+    calibration, projection_reason = _front_speed_projection(frames, session_metadata or {}, homography)
+    homography = calibration['views']['front']['H'] if calibration else None
+    geometry_audit = (projection_audit(calibration, camera_height_m)
+                      if calibration and 'schema' in calibration else None)
 
     calibration_digest = (hashlib.sha256(json.dumps(
         homography.tolist() if hasattr(homography, 'tolist') else homography,
@@ -208,12 +270,18 @@ def extract_motion_features(
     measurements = [front_racket_measurement(frame, dominant_hand=dominant_hand) for frame in frames]
     raw_rackets = [m.point for m in measurements]
     identities = [m.identity for m in measurements]
+    locked_kind = speed_point_kind(frames, session_metadata)
+    region, speed_observations = speed_measurements(
+        frames, measurements, session_metadata, dominant_hand=dominant_hand)
+    speed_points = [m.point if m.kind == locked_kind else None for m in speed_observations]
 
     time_samples = [source_timestamp(row) for row in frames]
+    intervals = source_intervals(frames, time_samples)
     declared_source = any('source_time' in row for row in frames)
     interpolation_times = [t if b == 'media_pts' else None for t,b in time_samples] if declared_source else None
     healed_rackets = _heal_short_racket_gaps(raw_rackets, max_gap=2,
-        times=interpolation_times, identities=identities, frame_ids=[row.get('frame_id') for row in frames])
+        times=interpolation_times, identities=identities, frame_ids=[row.get('frame_id') for row in frames],
+        intervals=intervals if declared_source else None)
 
     for idx, frame in enumerate(frames):
         # Uncalibrated mirror recovery is display-only, never a measurement.
@@ -254,12 +322,8 @@ def extract_motion_features(
 
         # Raw compatibility fields stay px/observation. Only candidate energy
         # is normalized to an explicit historical 25Hz tuning reference.
-        dt = None
-        if idx and declared_source:
-            t0, b0 = time_samples[idx-1]
-            if (timestamp is not None and t0 is not None and time_basis == b0
-                    and timestamp > t0 and frame_id == frames[idx-1].get('frame_id', -2)+1):
-                dt = timestamp-t0
+        interval = intervals[idx]
+        dt = interval['dt_seconds'] if declared_source and not interval['reason'] else None
         factor = 1. / (dt*REFERENCE_HZ) if dt is not None else 1.
         wrist_rate, racket_rate = wrist_speed*factor, racket_speed*factor
         # A change of landmark is not a displacement. Segmentation may still
@@ -277,12 +341,15 @@ def extract_motion_features(
         source_gap = idx and declared_source and frame_id != frames[idx-1].get('frame_id', -2)+1
         if source_gap:
             wrist_rate = racket_rate = 0.
+        rate_unit = 'px_per_25hz_reference_interval' if dt is not None else 'px_per_observation'
         candidate_motion = {'policy_version': POLICY_VERSION,
             'wrist_rate': wrist_rate, 'racket_rate': racket_rate,
-            'wrist_accel': wrist_rate-float(prev.get('candidate_wrist_rate', 0.)),
+            'wrist_accel': (wrist_rate-prev['candidate_wrist_rate']
+                            if prev.get('candidate_rate_unit') == rate_unit and not source_gap else 0.),
             'basis': time_basis if dt is not None else 'processing_order_unverified',
-            'units': 'px_per_25hz_reference_interval' if dt is not None else 'px_per_observation',
+            'units': rate_unit,
             'racket_source': racket_source, 'source_frame_gap': bool(source_gap),
+            'interval_exclusion': interval['reason'],
             'racket_rate_from_paired_boxes': paired_boxes,
             'accuracy_validated': False, 'coach_eligible': False}
 
@@ -339,10 +406,19 @@ def extract_motion_features(
 
         # Segmentation keeps its existing px/frame signal. Measurement uses only
         # raw consecutive detections and source time, never a guessed shoulder scale.
-        previous_point = raw_rackets[idx-1] if idx and not switched else None
-        image_speed, speed_time_basis = racket_image_velocity(
-            frames[idx-1] if idx else None, frame,
-            previous_point, raw_rackets[idx])
+        previous_point = speed_points[idx-1] if idx else None
+        current_point = speed_points[idx]
+        speed_observation = speed_observations[idx]
+        speed_switched = (idx > 0 and speed_observation.identity is not None
+                          and speed_observations[idx-1].identity is not None
+                          and speed_observation.identity != speed_observations[idx-1].identity)
+        point_reason = ('racket_identity_changed' if speed_switched else
+                        'missing_fixed_point' if previous_point is None or current_point is None else None)
+        speed_time_basis = interval['reason'] or point_reason
+        image_speed = None
+        if not speed_time_basis:
+            image_speed, speed_time_basis = racket_image_velocity(
+                frames[idx-1], frame, previous_point, current_point)
         racket_height = frame.get('racket_height_m')
         height_source = 'frame' if racket_height is not None else 'unavailable'
         if racket_height is None and homography is not None and assumed_racket_height_m is not None:
@@ -350,20 +426,38 @@ def extract_motion_features(
             height_source = 'assumed_same_height'
         if racket_height is None and homography is not None:
             racket_height = estimate_racket_height_from_pose(
-                raw_rackets[idx], wrist, left_ankle, right_ankle, left_shoulder, right_shoulder
+                current_point, wrist, left_ankle, right_ankle, left_shoulder, right_shoulder
             )
             if racket_height is not None:
                 height_source = 'pose_estimate'
-        racket_mps, racket_kmh, speed_status = racket_physical_velocity(
-            frames[idx-1] if idx else None, frame,
-            previous_point, raw_rackets[idx],
-            homography=homography,
-            height_m=racket_height, camera_height_m=camera_height_m)
-
-        if switched:
-            speed_time_basis = "racket_identity_changed"
-            if homography is not None:
+        ground_support = supported_pair(calibration, previous_point, current_point)
+        use_height_plane = geometry_audit is not None and racket_height != 0
+        same_height = (idx > 0 and racket_height == features[-1]['racket_height_m']
+                       and height_source == features[-1]['racket_height_source'])
+        support = None
+        if same_height:
+            support = (elevated_support(calibration, geometry_audit, previous_point, current_point, racket_height)
+                       if use_height_plane else ground_support)
+        model_reason = geometry_audit.get('reason') if use_height_plane else None
+        speed_status = projection_reason or model_reason
+        racket_mps = racket_kmh = None
+        if speed_status is None:
+            if image_speed is None:
                 speed_status = speed_time_basis
+            elif racket_height is None:
+                speed_status = 'missing_projection_height'
+            elif not same_height:
+                speed_status = 'inconsistent_projection_height'
+            elif use_height_plane and support is None:
+                speed_status = 'invalid_projection_height'
+            elif support is False:
+                speed_status = 'outside_calibrated_footprint'
+            else:
+                matrix = geometry_audit['fitted_image_to_ground'] if use_height_plane else homography
+                camera_xy = geometry_audit['camera_xy_m'] if use_height_plane else (0., 0.)
+                racket_mps, racket_kmh, speed_status = racket_physical_velocity(
+                    frames[idx-1], frame, previous_point, current_point, homography=matrix,
+                    height_m=racket_height, camera_height_m=camera_height_m, camera_center_xy=camera_xy)
         ball_racket_distance = _distance(ball, raw_rackets[idx])
         ball_wrist_distance = _distance(ball, wrist)
         contact_score = 0.0
@@ -475,6 +569,19 @@ def extract_motion_features(
             "racket_speed_px_s": image_speed,
             "racket_speed_time_basis": speed_time_basis,
             "racket_speed_calibration_status": speed_status,
+            "racket_speed_interval": interval,
+            "racket_speed_point_type": locked_kind,
+            "racket_speed_point": current_point,
+            "racket_speed_point_exclusion": point_reason,
+            **({"racket_speed_region": region,
+                "racket_speed_observation_type": speed_observation.kind,
+                "racket_speed_association": {"policy": IDENTITY_POLICY, **speed_observation.association},
+                "racket_speed_track_id": speed_observation.track_id}
+               if region is not None else {}),
+            "racket_speed_in_footprint": support,
+            "racket_speed_in_ground_image": ground_support,
+            "racket_speed_geometry_audit": geometry_audit,
+            "racket_speed_projection_reason": projection_reason or model_reason,
             "racket_measurement_point": raw_rackets[idx],
             "racket_measurement_point_type": pt_type,
             "racket_sweet_spot": measurement.sweet_spot,
@@ -493,11 +600,10 @@ def extract_motion_features(
             "racket_speed_is_geometric_estimate": racket_kmh is not None,
             "racket_speed_ground_calibration_sha256": calibration_digest,
             "racket_speed_geometry_assumptions": {
-                "model": "same_height_horizontal_chord_v1",
+                "model": "fitted_camera_horizontal_chord_v3" if use_height_plane else "same_height_horizontal_chord_v2",
                 "camera_height_m": camera_height_m,
                 "racket_height_m": racket_height,
                 "height_source": height_source,
-                "minimum_scale": 0.20,
                 "speed_cap_kmh": round(3.6 * math.sqrt(1050 * 1.20), 3),
             },
             "stance_angle": round(stance_angle, 1) if stance_angle is not None else None,
@@ -518,6 +624,7 @@ def extract_motion_features(
             "wrist_speed": wrist_speed,
             "racket_speed": racket_speed,
             "candidate_wrist_rate": wrist_rate,
+            "candidate_rate_unit": rate_unit,
             "hip_line_angle": hip_line_angle,
             "shoulder_line_angle": shoulder_line_angle,
         }

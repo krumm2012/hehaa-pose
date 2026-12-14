@@ -120,9 +120,12 @@ def event_analysis_metrics(event):
         if row.get('source') == 'extended_biomechanics':
             section = {'drop_depth_ratio':'brush_angle','racket_max_speed':'racket_head_speed'}.get(row['key'],row['key'])
             evidence = dict((ext.get(section) or {}).get('measurement_evidence') or {})
-            field = {'brush_angle':'low_to_high_angle_deg','drop_depth_ratio':'drop_depth_ratio',
+            field = {'racket_head_speed':'contact_px_s','racket_max_speed':'max_px_s',
+                     'brush_angle':'low_to_high_angle_deg','drop_depth_ratio':'drop_depth_ratio',
                      'stance':'image_foot_line_angle_deg','leg_drive':'drive_ratio'}.get(row['key'])
             evidence.update((evidence.get('fields') or {}).get(field, {}))
+            if section == 'racket_head_speed' and evidence.get('source_frames'):
+                row.update(source_frames=evidence['source_frames'], sample_count=evidence['sample_count'])
         _qualification(row, evidence)
     return rows
 

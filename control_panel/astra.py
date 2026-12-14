@@ -15,6 +15,7 @@ from control_panel.recording_time import training_time
 from control_panel.training_policy import eligible_for_training
 from control_panel.coach_practice import WRITES, practice_read, save_practice
 from control_panel.review_progress import ReviewProgress, ResumableTransport
+from control_panel.review_media import media_options, read_playback
 from analysis_metric_delivery import event_analysis_metrics
 
 
@@ -87,8 +88,14 @@ class ReviewCenter:
             self._set(sid, 'completed', '修订重评完成' if revision else '三轮复核完成')
         self.controller._notify_change()
 
-    def start(self, sid, revision=None):
+    def _media_options(self, directory):
+        return media_options(directory, _load_json(discover_session_paths(directory)['events']))
+
+    def start(self, sid, revision=None, *, confirm_retry=False):
         directory = self._directory(sid)
+        media = self._media_options(directory)
+        if not media['can_review']:
+            raise ValueError(media['media_notice'])
         if revision is not None:
             previous = snapshot(directory)
             if not previous or previous['revision_id'] != revision:
@@ -102,6 +109,10 @@ class ReviewCenter:
                 raise ValueError('此训练记录已移除，请刷新')
             if self.jobs.get(sid, {}).get('status') in ('running', 'queued'):
                 return self.jobs[sid]
+            job = self.jobs.get(sid, {})
+            if (job.get('status') in ('failed', 'interrupted') and job.get('revision') == revision
+                    and confirm_retry is not True):
+                raise ValueError('上次任务未完成，请确认重试范围和可能产生的费用')
             try:
                 saved = self.progress.update(sid, revision, 'queued', '排队中') if self.progress else 0
             except (sqlite3.Error, OSError) as exc:
@@ -119,17 +130,19 @@ class ReviewCenter:
                   'manual': paths['state'].exists() or paths['annotations'].exists(),
                   'report': '/artifacts/' + quote(str(paths['report'].relative_to(self.controller.workspace)))}
         doc = _load_json(paths['events'])
+        result.update(media_options(directory, doc))
         revision = load_effective_event_revision(paths['events'])
         source = revision['revision_source'] if revision else 'raw'
         finalized = source == 'manual'
         if job.get('status') in ('failed', 'interrupted') and (
-                result['manual'] or job.get('revision') != (revision or {}).get('publication_id')):
+                not result['can_review'] or result['manual']
+                or job.get('revision') != (revision or {}).get('publication_id')):
             result['job'] = {}
         result.update(source=source, camera_view=camera_view(doc), stream_id=doc.get('session', {}).get('stream_id'),
                       manual_status='finalized' if finalized else ('draft' if result['manual'] else 'none'),
                       event_revision_id=revision['revision_id'] if revision else None,
                       events=[_event_summary(e) for e in (revision or doc)['events']],
-                      pending=[], has_media=any(directory.glob('*_evidence_manifest.json')))
+                      pending=[])
         if finalized:
             return result
         state = snapshot(directory, doc)
@@ -183,6 +196,14 @@ class ReviewCenter:
         if action == 'coach_queue':
             with self.lock:
                 jobs = self.jobs.copy()
+            # Old clients could submit a stream. Preserve its audit row, but never offer a retry.
+            for key, job in list(jobs.items()):
+                if job.get('status') in ('failed', 'interrupted'):
+                    try:
+                        if not self._media_options(self._directory(key))['can_review']:
+                            jobs.pop(key)
+                    except (OSError, ValueError):
+                        jobs.pop(key)
             return practice_read(self.controller._session_store, jobs)
         if action == 'reference_coverage':
             from control_panel.reference_summary import reference_coverage
@@ -200,17 +221,12 @@ class ReviewCenter:
             save_practice(self.controller._session_store, payload)
             self.controller._notify_change()
             return self.request(dict(operation='state', session_id=sid, include_practice=True))
-        job = self.jobs.get(sid, {})
-        if (action in ('start','reassess') and job.get('status') in ('failed','interrupted')
-                and job.get('revision') == (payload.get('revision_id') if action == 'reassess' else None)):
-            if payload.get('confirm_retry') is not True:
-                raise ValueError('上次任务未完成，请确认重试范围和可能产生的费用')
         if action == 'start' and payload.get('send_frames') is True:
-            return self.start(sid)
+            return self.start(sid, confirm_retry=payload.get('confirm_retry'))
         if action == 'reassess' and payload.get('send_frames') is True:
             if not payload.get('revision_id'):
                 raise ValueError('请刷新并选择需要重评的修订')
-            return self.start(sid, payload['revision_id'])
+            return self.start(sid, payload['revision_id'], confirm_retry=payload.get('confirm_retry'))
         if action == 'feedback':
             feedback(directory, payload)
         elif action in ('plan', 'retest'):
@@ -242,21 +258,30 @@ class ReviewCenter:
         self.controller._notify_change()
         return self.request(dict(operation='state', session_id=sid, include_practice=payload.get('include_practice')))
 
-    def source(self, sid):
+    def source(self, sid, *, media='source', event_id=None):
+        # Source-only clients (including two-session comparisons) must never receive a playback clock.
+        if media not in ('source', 'recording', 'clip') or (media == 'clip') != (event_id is not None):
+            raise ValueError('无效的回放类型或动作编号')
+        if event_id is not None and (type(event_id) is not int or event_id < 0):
+            raise ValueError('无效动作编号')
         directory = self._directory(sid)
         paths = discover_session_paths(directory)
+        key = sid, media, event_id
         def stamp(video):
             return tuple(self.controller._file_stamp(p) for p in
                          (video, paths['events'], paths['frames'], manifest_path(directory)))
         # Two players seek alternately. Share the verified timelines between range requests,
         # never video bytes, and invalidate on any source or evidence file change.
         with self._media_lock:
-            cached = self._media.pop(sid, None)
+            cached = self._media.pop(key, None)
             if cached and stamp(cached[0]) == cached[2]:
-                self._media[sid] = cached
+                self._media[key] = cached
                 return cached[0], cached[1]
-            _, _, _, _, times, video = read_session(directory)
-            self._media[sid] = (video, times, stamp(video))
+            if media == 'source':
+                _, _, _, _, times, video = read_session(directory)
+            else:
+                video, times = read_playback(paths, event_id)
+            self._media[key] = (video, times, stamp(video))
             if len(self._media) > 2:
                 self._media.popitem(last=False)
             return video, times

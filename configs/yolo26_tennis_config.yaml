@@ -24,6 +24,9 @@ pose_estimation_debug:
 
 # ==================== 🏓 七点球拍姿态配置 ====================
 racket_pose:
+  # 仅原尺寸本地视频、640 shadow 共享源帧。正面加测只供固定甜点测速。
+  offline_speed_regions:
+    court01-main: {source_size: [2560, 1440], margin_px: 128}
   ipc_transport: queue                         # queue / shared_memory；共享源帧仅连续模式，实验验收后启用
   mode: legacy                                 # 启动方案 legacy / exclusive（七点独占）；shadow / active 保留兼容诊断
   # 原始交付模型有非有限 BN 统计及 FP16 解码溢出；保留原包，使用独立验收候选。

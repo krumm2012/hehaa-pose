@@ -407,6 +407,9 @@
     .telemetry-cell .t-label { font-size: 10px; color: var(--muted); text-transform: uppercase; font-weight: 600; }
     .telemetry-cell .t-val { font-size: 13px; font-weight: 700; color: #fff; }
     .telemetry-cell .t-val small { font-size: 11px; font-weight: 400; color: #8899aa; }
+    .racket-estimate { color: var(--muted); margin-top: 8px; font-size: 12px; line-height: 1.6; }
+    .racket-estimate summary { cursor: pointer; color: #c5d7e9; }
+    .racket-estimate b { color: var(--text); white-space: nowrap; }
     .badge-seq {
       display: inline-block;
       font-size: 10px;

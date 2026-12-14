@@ -69,6 +69,21 @@ def _worker(config, incoming, outgoing, journal_path):
             started_unix_ns=time.time_ns()
             with frames.read(task) as frame:
                 result=detector.detect(frame,task['frame_id'],task['source_time'],task.get('prepared'))
+                if config.get('speed_region'):
+                    from racket_pose_regions import observe_speed_region
+                    # Keep the primary result intact, even when the extra pass fails.
+                    speed_started = time.perf_counter()
+                    try:
+                        speed = observe_speed_region(detector, frame, task['frame_id'],
+                                                     task['source_time'], config['speed_region'])
+                    except (ValueError, RuntimeError, ArithmeticError) as exc:
+                        speed = {'frame_id': task['frame_id'], 'status': 'speed_region_failed',
+                                 'error_type': type(exc).__name__}
+                    result['speed_observation'] = speed
+                    timing = result['timing']
+                    timing['primary_ms'] = timing['total_ms']
+                    timing['speed_region_ms'] = (time.perf_counter() - speed_started) * 1000
+                    timing['total_ms'] = timing['primary_ms'] + timing['speed_region_ms']
             result['input_transport']={'kind':'shared_memory' if task.get('shared_frame') else 'queue',
                                        'frame_id':task['frame_id'],
                                        'generation':(task.get('shared_frame') or {}).get('generation')}

@@ -23,7 +23,7 @@ function request(operation, extra={}) {
 function fail(e){el("error").textContent=e.message;el("error").hidden=false;}
 function showFrame(n,force=false){
   if(n==null||!Object.hasOwn(times,n))return;
-  const label="F"+n+" · "+times[n].toFixed(3)+" s";
+  const label="F"+n+" · "+(current?.media_kind==="recording"?"回放 ":"")+times[n].toFixed(3)+" s";
   if(!force&&el("time").textContent===label)return;
   el("time").textContent=label;
   for(const button of [...el("frames").children,...el("anchors").children]) button.classList.toggle("active",Number(button.dataset.frame)===n);
@@ -227,6 +227,21 @@ function positionVideo(row,actual,refs){
   hideReplay();
   video.pause?.();
   const points=actual?triple(actual):row.case.original;
+  if(current.media_kind==="clip"){
+    // Manual revisions can renumber or add events. Never attach a clip by list position.
+    const eventId=current.source==="raw"?actual?.event_id:actual?.source_event_id;
+    video.onerror=null;
+    video.removeAttribute("src");
+    el("transport").hidden=true;
+    if(current.clip_event_ids.includes(eventId)){
+      video.hidden=false;
+      el("media-error").hidden=true;
+      video.onerror=()=>noVideo("本拍的直播片段无法播放，请核对本机录像文件。");
+      video.src="/api/astra/video?media=clip&session_id="+encodeURIComponent(sid())+"&event_id="+eventId;
+    }else noVideo("本拍没有对应的直播片段，可切换其他拍次查看。");
+    replayControls(row,points);
+    return;
+  }
   const names=["开始","触球","结束"];
   el("anchors").innerHTML=points.map((n,i)=>`<button data-frame="${n}" ${Object.hasOwn(times,n)?"":"disabled"}>
     ${names[i]} <b>${frameLabel(n)}</b></button>`).join("");
@@ -277,9 +292,9 @@ function overview(){
   el("summary").innerHTML=`<div class="meta"><b>${escapeText(heading)}</b><span>${d.source==="manual"?"整段人工定稿":assessed?"已采用人工修订":d.source==="ai"?"Astra 复核版":"原始检测"}</span>
    ${d.updated_at?`<span>更新于 ${new Date(d.updated_at*1000).toLocaleString('zh-CN',{hour12:false})}</span>`:""}</div>
    <div class="stats">${metrics.map(([label,value,hint])=>`<div><small>${label}</small><strong>${value}</strong><small>${hint}</small></div>`).join("")}</div>`;
-  el("reassess-panel").hidden=!d.pending?.length||d.manual;
+  el("reassess-panel").hidden=!d.pending?.length||d.manual||d.can_review===false;
   el("reassess-title").textContent="有 "+(d.pending?.length||0)+" 拍待重评，人工修订已锁定";
-  el("reassess").disabled=!d.configured;
+  el("reassess").disabled=!d.configured||d.can_review===false;
   el("filter").hidden=!all.length;
   el("overview").hidden=false;
 }
@@ -465,6 +480,9 @@ async function save(b){
   finally{b.disabled=false;}
 }
 function summary(){
+  if(current.media_kind==="clip")return "可按拍次回看片段，片段无法逐帧对齐。"+current.media_notice;
+  if(current.media_kind==="recording")return current.media_notice;
+  if(current.media_kind==="none")return "可继续查看动作记录或打开「原始分析快照」。";
   if(!current.items)return current.manual?"查看整段审核记录和已签署的教练意见。":"选择已有证据清单、已绑定机位的训练录像。";
   return [current.items.some(conflict)?"存疑拍保留人工修订，不生成练习。":"",current.camera_view].filter(Boolean).join(" ");
 }
@@ -516,12 +534,12 @@ function renderUsage(){
   const calls=current.calls||[];
   el("usage").textContent=calls.length?calls[0].model+" · 本场累计 "+calls.length+" 次调用 · 输入 "+calls.reduce((s,x)=>s+(x.input_tokens||0),0)+" / 输出 "+calls.reduce((s,x)=>s+(x.output_tokens||0),0)+" tokens · 仅供辅助复核":"";
 }
-function noVideo(){
+function noVideo(message){
   stopReplay();
   el("drill-link").hidden=true;
   video.hidden=el("transport").hidden=true;
   el("media-error").hidden=false;
-  el("media-error").textContent="本场原片或源帧时间不可用，可在「原始分析」查看已有片段。";
+  el("media-error").textContent=message||"本场原片或源帧时间不可用，可在「原始分析快照」查看已有片段。";
 }
 async function load(reset=true,view="review"){
   const turn=++serial;clearTimeout(timer);el("error").hidden=true;
@@ -529,7 +547,7 @@ async function load(reset=true,view="review"){
   if(reset){
     current=null;selected=null;el("overview").hidden=true;el("workspace").hidden=true;
     el("filter").value="all";el("interrupted").hidden=el("review-start").hidden=el("reassess-panel").hidden=true;
-    el("notice").textContent="读取录像证据…";video.removeAttribute("src");times={};frames=[];
+    el("notice").textContent="读取录像证据…";video.onerror=null;video.removeAttribute("src");times={};frames=[];
     setView("review");
   }
   if(["growth","coach"].includes(view)){el("overview").hidden=false;setView(view);return;}
@@ -538,10 +556,11 @@ async function load(reset=true,view="review"){
   const working=["queued","running"].includes(data.job.status);
   overview();
   if(["editor","snapshot"].includes(view)){setView(view);return;}
-  el("review-start").hidden=working||!!data.items||data.manual||!data.has_media;
-  el("run").disabled=!data.configured;
-  el("reassess").disabled=working||!data.configured;
-  const retry=["interrupted","failed"].includes(data.job.status)&&!data.manual;
+  const canReview=data.can_review===true;
+  el("review-start").hidden=working||!!data.items||data.manual||!canReview;
+  el("run").disabled=!canReview||!data.configured;
+  el("reassess").disabled=!canReview||working||!data.configured;
+  const retry=canReview&&["interrupted","failed"].includes(data.job.status)&&!data.manual;
   el("interrupted").hidden=!retry;
   if(retry){
     const stage=(data.job.last_stage||data.job.stage||"排队中").replace(/[a-z]+/g,k=>stages[k]||k);
@@ -551,25 +570,38 @@ async function load(reset=true,view="review"){
   el("reassess").textContent=retry?"核对并重试修订重评":"按修订重新评估";
   el("notice").textContent=working?data.job.stage.replace(/[a-z]+/g,k=>stages[k]||k):
     data.manual_status==="draft"?"本场已有整段审核草稿，请在「整段核查与评分」继续。":
-    !data.configured&&(data.pending.length||!data.items&&!data.manual)?"本机未配置 OPENAI_API_KEY":summary();
-  if(data.job.status==="failed")fail(Error(data.job.stage));
+    canReview&&!data.configured&&(data.pending.length||!data.items&&!data.manual)?"本机未配置 OPENAI_API_KEY":summary();
+  if(retry&&data.job.status==="failed")fail(Error(data.job.stage));
   if(working){
     el("workspace").hidden=true;
     timer=setTimeout(()=>load(false).catch(fail),1800);return;
   }
-  const query="?session_id="+encodeURIComponent(sid());
+  const recording=data.media_kind==="recording";
+  const query="?session_id="+encodeURIComponent(sid())+(recording?"&media=recording":"");
   times={};frames=[];video.onerror=null;
-  if(data.has_media){
+  if(data.has_media&&data.media_kind!=="clip"){
     try{
+      if(recording)el("notice").textContent="正在核对直播录像和逐帧写入记录…";
       const timeline=await get("/api/astra/timeline"+query);
       if(turn!==serial)return;
+      if(recording)el("notice").textContent=summary();
       times=timeline;frames=Object.keys(times).map(Number).sort((a,b)=>a-b);
       el("media-error").hidden=true;
       video.hidden=el("transport").hidden=false;
-      video.onerror=noVideo;
+      video.onerror=()=>noVideo(recording?"本机无法播放这场直播录像，可在「原始分析快照」查看片段。":null);
       video.src="/api/astra/video"+query;
-    }catch(e){if(turn!==serial)return;noVideo();fail(e);}
-  }else noVideo();
+    }catch(e){
+      if(turn!==serial)return;
+      el("review-start").hidden=el("reassess-panel").hidden=true;
+      if(recording&&data.clip_event_ids?.length){
+        data.media_kind="clip";
+        el("notice").textContent=e.message+"。"+summary();
+      }else{
+        el("notice").textContent="请核对本场录像和逐帧记录，或在「原始分析快照」查看已有片段。";
+        noVideo(e.message);
+      }
+    }
+  }else noVideo(data.media_notice);
   const params=new URLSearchParams(location.search);
   if(!selected)selected=requestedCase(params);
   const filter=params.get("filter");
@@ -650,6 +682,7 @@ for(const button of el("overview").querySelectorAll("[data-view]")){
   };
 }
 async function launch(operation,b){
+  if(!current?.can_review)return;
   const retry=["failed","interrupted"].includes(current.job?.status);
   if(retry&&!confirm(`将对${operation==="reassess"?"待重评的 "+current.pending.length+" 拍":"本场未完成的复核"}重试。已校验且请求相同的结果会复用。其余裁剪帧和数值将发送至 OpenAI，可能重复计费。继续吗？`))return;
   b.disabled=true;

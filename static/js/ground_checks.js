@@ -10,6 +10,15 @@ const groundChecks = (() => {
     return rows;
   }
   function status(text) { $("check-status").textContent = text; }
+  function projectionText(audit) {
+    if (!audit) return "完成正面四角并填写场地宽长后可检查。";
+    if (!Number.isFinite(audit.max_reprojection_px)) return "无法检查拍速几何，请核对四角及相机高度。";
+    const result = audit.reason ? "暂停换算 km/h。请核对原图四角、实测宽长、镜头畸变和相机高度。" :
+      "模型自检通过。换算还需两帧在测量高度对应的场地范围内，且测量点和时间有效。精度仍待独立验证。";
+    return result + " 按相机高 " + audit.camera_height_m + " m、主点居中、方形像素、无畸变计算，" +
+      "四角最大重投影残差 " + audit.max_reprojection_px.toFixed(1) + " px（自检容差 " + audit.tolerance_px +
+      " px）。该残差只反映模型假设，不代表实测误差。";
+  }
   function distance(metres) {
     return metres > 0 && metres < .001 ? "不足 0.1 cm" : (metres * 100).toFixed(1) + " cm";
   }
@@ -28,6 +37,8 @@ const groundChecks = (() => {
     $("check-ad").value = "";
     $("check-list").replaceChildren();
     $("check-now").disabled = true;
+    $("projection-check").disabled = true;
+    $("projection-status").textContent = projectionText(null);
     status("无独立检查点，精度未验证。");
   }
   function render(g) {
@@ -36,6 +47,7 @@ const groundChecks = (() => {
     $("pick-check").disabled = !context || pointsForView().length !== 4;
     $("check-now").disabled = true;
     if (!context) return;
+    $("projection-check").disabled = draft.front.length !== 4;
     let rows;
     try { rows = read(); } catch {
       status("检查点格式有误，请在下方 JSON 中修正。");
@@ -78,7 +90,8 @@ const groundChecks = (() => {
       !errors.length ? "共 " + rows.length + " 个点。修改四角或尺寸后请重新计算。" :
       "最大偏差 " + distance(Math.max(...errors)) + "。仅用于核对标定，不参与评分。");
   }
-  function showErrors(rows) {
+  function showErrors(rows, audit) {
+    $("projection-status").textContent = projectionText(audit);
     errors = rows.map(p => p.error_m);
     draw();
   }
@@ -131,19 +144,19 @@ const groundChecks = (() => {
       $("checks").value = JSON.stringify(rows);
       draw();
     };
-    $("check-now").onclick = async () => {
+    $("projection-check").onclick = $("check-now").onclick = async () => {
       const turn = ++generation;
-      $("check-now").disabled = true;
+      $("projection-check").disabled = $("check-now").disabled = true;
       try {
         const calibration = exportDocument();
         const result = await request("/api/ground/check", {...selection(), context_id:context.context_id, calibration});
-        if (turn === generation) showErrors(result.check_points);
+        if (turn === generation) showErrors(result.check_points, result.projection_audit);
       } catch (e) {
-        if (turn === generation) status("未能计算偏差，" + e.message);
+        if (turn === generation) $("projection-status").textContent = "检查失败，" + e.message;
       } finally {
-        if (turn === generation) $("check-now").disabled = false;
+        if (turn === generation) draw();
       }
     };
   }
-  return {bind, select, render, clear, showErrors};
+  return {bind, select, render, clear, showErrors, projectionText};
 })();

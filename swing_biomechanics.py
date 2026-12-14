@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from copy import deepcopy
 from statistics import median
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from metric_source_windows import MetricWindowContext, attach_window, combine_windows
 from image_motion_measurements import POLICY_VERSION as IMAGE_MOTION_POLICY
 from racket_identity import feature_identity
+from racket_pose_regions import SPEED_REGION_POLICY
 from observation_policy import (finite_number, finite_point, image_joint_angle,
                                 measurement_pose_with_evidence, qualified_front_point)
 
@@ -488,16 +490,35 @@ def _calculate_extended_tier_biomechanics(
     features_by_id = {f['frame_id']: f for f in features_in_event}
     # Retain the actual point behind the displayed speed, including window fallback.
     contact_f = next((f for f in features_in_event if f.get("frame_id") == contact_frame), {})
-    speed_samples = [f for f in features_in_event if f.get("racket_speed_px_s") is not None]
+    locked = next((f['racket_speed_point_type'] for f in features_in_event
+                   if f.get('racket_speed_point_type')), None)
+
+    def inside(f, ids):
+        pair = f.get('racket_speed_interval')
+        if pair is None:
+            return locked is None  # historical summary features have only end-frame IDs
+        end = f['frame_id']
+        return (pair.get('end_frame_id') == end and pair.get('start_frame_id') == end-1
+                and end-1 in ids and end in ids and start_frame <= end-1 < end <= end_frame)
+
+    pairs = [f for f in features_in_event if inside(f, features_by_id)]
+    def speed_kind(feature):
+        return feature.get('racket_speed_observation_type', feature.get('racket_measurement_point_type'))
+
+    speed_samples = [f for f in pairs if f.get("racket_speed_px_s") is not None
+                     and (not locked or speed_kind(f) == locked)]
+    by_speed_id = {f['frame_id']: f for f in speed_samples}
+    exclusions = Counter(f.get('racket_speed_time_basis') or 'unavailable' for f in pairs
+                         if f['frame_id'] not in by_speed_id)
     peak_sample = max(speed_samples, key=lambda f: f["racket_speed_px_s"], default=None)
     image_peak = peak_sample["racket_speed_px_s"] if peak_sample else None
-    contact_image_speed = contact_f.get("racket_speed_px_s")
+    contact_image_speed = by_speed_id.get(contact_frame, {}).get("racket_speed_px_s")
 
     contact_speed_window = windows.around(contact_frame, before=0.08, after=0.08, legacy_before=2, legacy_after=2)
     contact_window_speed_samples = [
         features_by_id[fid]
         for fid in contact_speed_window.frame_ids
-        if fid in features_by_id and features_by_id[fid].get("racket_speed_px_s") is not None
+        if fid in by_speed_id and inside(by_speed_id[fid], contact_speed_window.frame_ids)
     ]
     contact_window_best = max(
         contact_window_speed_samples,
@@ -518,14 +539,49 @@ def _calculate_extended_tier_biomechanics(
     display_sample = (contact_f if display_speed_source == "contact_frame" else
                       contact_window_best if display_speed_source == "contact_window_peak" else peak_sample)
 
-    def point_label(feature):
-        kind = (feature or {}).get("racket_measurement_point_type", "box_center")
+    def point_label(feature, *, speed=True):
+        kind = (speed_kind(feature or {}) if speed else
+                (feature or {}).get("racket_measurement_point_type")) or "box_center"
         return "raw_racket_box_center" if kind == "box_center" else kind
 
-    kmh_samples = [f["racket_head_speed_kmh"] for f in features_in_event if f.get("racket_head_speed_kmh") is not None]
-    max_kmh = max(kmh_samples, default=None)
-    contact_kmh = contact_f.get("racket_head_speed_kmh")
+    # Perspective can make the fastest projected interval differ from the
+    # image peak. Keep each sample's own identity, time and assumptions.
+    kmh_samples = [f for f in speed_samples if f.get("racket_head_speed_kmh") is not None]
+    kmh_peak = max(kmh_samples, key=lambda f: f["racket_head_speed_kmh"], default={})
+    max_kmh = kmh_peak.get("racket_head_speed_kmh")
+    peak_geometry = kmh_peak.get("racket_speed_geometry_assumptions") or {}
+    cap = peak_geometry.get("speed_cap_kmh")
+    contact_kmh = by_speed_id.get(contact_frame, {}).get("racket_head_speed_kmh")
+    contact_cap = (contact_f.get("racket_speed_geometry_assumptions") or {}).get("speed_cap_kmh")
     speed_calibrated = contact_kmh is not None or max_kmh is not None
+    height_corrected = any(f.get("racket_speed_calibration_status") == "homography_height_debiased"
+                           for f in kmh_samples)
+    projection_sample = contact_f or kmh_peak or next(iter(features_in_event), {})
+    projection_digest = projection_sample.get("racket_speed_ground_calibration_sha256")
+    projection_state = (projection_sample.get('racket_speed_projection_reason') or
+                        ("eligible" if projection_digest else
+                         projection_sample.get("racket_speed_calibration_status", "uncalibrated")))
+    if projection_state == "eligible" and speed_samples and not kmh_samples:
+        reasons = {f.get('racket_speed_calibration_status') for f in speed_samples}
+        if len(reasons) == 1:
+            projection_state = next(iter(reasons)) or "eligible"
+    contact_exclusion = (None if contact_image_speed is not None else
+                         "outside_event" if contact_f and not inside(contact_f, features_by_id)
+                         else contact_f.get('racket_speed_time_basis') or 'missing_observation')
+
+    def speed_evidence(sample, reason):
+        interval = (sample or {}).get('racket_speed_interval')
+        return {'source_frames': ([interval['start_frame_id'], interval['end_frame_id']] if interval else []),
+                'interval': interval, 'fixed_measurement_point': locked,
+                **({'input_region': sample['racket_speed_region'],
+                    'source_points': [features_by_id[fid]['racket_speed_point'] for fid in
+                                      (interval['start_frame_id'], interval['end_frame_id'])]}
+                   if interval and sample.get('racket_speed_region') else {}),
+                'sample_count': int(bool(sample)), 'display_eligible': bool(sample),
+                'accuracy_validated': False, 'reasons': [reason] if reason else []}
+
+    contact_evidence = speed_evidence(by_speed_id.get(contact_frame), contact_exclusion)
+    peak_evidence = speed_evidence(peak_sample, None if peak_sample else 'no_valid_event_interval')
 
     # 2. 第一梯队：由下向上刷球角与掉拍头下潜深度 (Low-to-High Brush Angle & Drop Depth)
     pre_contact_feats = [features_by_id[fid] for fid in windows.around(
@@ -593,7 +649,13 @@ def _calculate_extended_tier_biomechanics(
     return {
         "racket_head_speed": {
             "max_kmh": round(max_kmh, 1) if max_kmh is not None else None,
+            "max_kmh_frame_id": kmh_peak.get("frame_id"),
+            "max_kmh_measurement_point": point_label(kmh_peak) if kmh_peak else None,
+            "max_kmh_geometry_assumptions": peak_geometry or None,
+            "max_kmh_at_limit": max_kmh is not None and cap is not None and max_kmh >= round(cap, 2),
             "contact_kmh": round(contact_kmh, 1) if contact_kmh is not None else None,
+            "contact_kmh_at_limit": (contact_kmh is not None and contact_cap is not None
+                                     and contact_kmh >= round(contact_cap, 2)),
             "contact_px_s": contact_image_speed,
             "contact_window_px_s": contact_window_px_s,
             "contact_window_frame_id": contact_window_frame_id,
@@ -601,19 +663,42 @@ def _calculate_extended_tier_biomechanics(
             "display_px_s": display_px_s,
             "display_speed_source": display_speed_source,
             "max_px_s": image_peak,
+            "max_frame_id": peak_sample["frame_id"] if peak_sample else None,
             "sample_count": len(speed_samples),
+            "interval_count": len(pairs),
+            "excluded_intervals": dict(exclusions),
+            "time_exclusions": dict(Counter(p['reason'] for f in pairs
+                                     if (p := f.get('racket_speed_interval')) and p.get('reason'))),
+            "outside_footprint_count": sum(f.get('racket_speed_in_footprint') is False for f in speed_samples),
+            "footprint_test_count": sum(f.get('racket_speed_in_footprint') is not None for f in speed_samples),
+            "outside_ground_image_count": sum(f.get('racket_speed_in_ground_image') is False for f in speed_samples),
+            "kmh_sample_count": len(kmh_samples),
+            "fixed_measurement_point": locked,
+            "display_interval": (display_sample or {}).get('racket_speed_interval'),
+            "max_interval": (peak_sample or {}).get('racket_speed_interval'),
+            "max_kmh_interval": kmh_peak.get('racket_speed_interval'),
+            "contact_exclusion": contact_exclusion,
+            "measurement_evidence": {"fields": {"contact_px_s": contact_evidence, "max_px_s": peak_evidence}},
+            "geometry_audit": projection_sample.get('racket_speed_geometry_audit'),
             "source_frames": [f["frame_id"] for f in speed_samples],
             "measurement_policy": IMAGE_MOTION_POLICY,
+            **({"input_region": projection_sample['racket_speed_region'],
+                "region_edge_frames": [f['frame_id'] for f in features_in_event
+                                       if (f.get('racket_speed_association') or {}).get('box_touches_region_edge')],
+                "input_region_policy": SPEED_REGION_POLICY}
+               if projection_sample.get('racket_speed_region') else {}),
             "geometry_assumptions": contact_f.get("racket_speed_geometry_assumptions"),
-            "ground_calibration_sha256": contact_f.get("racket_speed_ground_calibration_sha256"),
+            "ground_calibration_sha256": projection_digest,
+            "ground_calibration_state": projection_state,
             "measurement_point": point_label(display_sample) if display_sample else "unavailable",
             "max_measurement_point": point_label(peak_sample) if peak_sample else "unavailable",
-            "status": ("homography_height_debiased" if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event)
-                       else "ground_homography_calibrated" if speed_calibrated else "uncalibrated"),
+            "status": ("homography_height_debiased" if height_corrected
+                       else "ground_homography_calibrated" if speed_calibrated
+                       else "no_valid_speed" if projection_digest else "uncalibrated"),
             "contact_time_basis": contact_f.get("racket_speed_time_basis"),
-            "confidence": 0.88 if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event) else (0.85 if speed_calibrated else 0.0),
+            "confidence": 0.88 if height_corrected else (0.85 if speed_calibrated else 0.0),
             "coach_eligible": False,
-            "observability": ("height_debiased_projected_speed" if any(f.get("racket_speed_calibration_status") == "homography_height_debiased" for f in features_in_event)
+            "observability": ("height_debiased_projected_speed" if height_corrected
                               else "ground_plane_projected_speed" if speed_calibrated
                               else "image_racket_landmark_speed" if display_sample and point_label(display_sample).endswith("_7pt")
                               else "image_box_center_speed"),
@@ -622,7 +707,7 @@ def _calculate_extended_tier_biomechanics(
             "low_to_high_angle_deg": low_to_high_angle if brush_observed else None,
             "drop_depth_px": racket_drop_px if brush_observed else None,
             "drop_depth_ratio": racket_drop_ratio if brush_observed and body_width else None,
-            "measurement_point": point_label(contact_f),
+            "measurement_point": point_label(contact_f, speed=False),
             "confidence": 0.0,
             "coach_eligible": False,
         },
@@ -921,6 +1006,7 @@ def aggregate_event_biomechanics(
             fps_val,
             window_seconds=(-0.60, follow_through_win),
             dominant_hand=arm_side,
+            locked_kind=ext["racket_head_speed"]["fixed_measurement_point"],
         )
         ks_cross_reason = (ext["kinematic_sequence"].get("cross_validation") or {}).get("reason")
         ks_racket_status = (ext["kinematic_sequence"].get("racket_evidence") or {}).get("status")
@@ -932,6 +1018,7 @@ def aggregate_event_biomechanics(
                 window_seconds=(-0.60, follow_through_win),
                 regularize_cadence=True,
                 dominant_hand=arm_side,
+                locked_kind=ext["racket_head_speed"]["fixed_measurement_point"],
             )
             if (reg_seq.get("cross_validation") or {}).get("status") in ("agree", "single_view"):
                 ext["kinematic_sequence"]["cadence_regularized_reference"] = {
@@ -1056,6 +1143,9 @@ def aggregate_event_biomechanics(
                 "unit": "px/s",
                 "observability": ext["racket_head_speed"].get("observability", "image_box_center_speed"),
                 "sample_count": 1 if ext["racket_head_speed"]["contact_px_s"] is not None else 0,
+                "fixed_measurement_point": ext["racket_head_speed"]["fixed_measurement_point"],
+                "contact_exclusion": ext["racket_head_speed"]["contact_exclusion"],
+                "measurement_evidence": ext["racket_head_speed"]["measurement_evidence"]["fields"]["contact_px_s"],
                 "source_frames": [contact_frame-1, contact_frame] if ext["racket_head_speed"]["contact_px_s"] is not None else [],
                 "contact_kmh": ext["racket_head_speed"].get("contact_kmh") if pose_ratio > 0 else None,
                 "max_kmh": ext["racket_head_speed"].get("max_kmh") if pose_ratio > 0 else None,

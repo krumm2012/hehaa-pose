@@ -1,6 +1,7 @@
 // Keep camera configuration, input resolution and independent measurements separate.
 function groundStatus(info, imageSize) {
   const c = info?.calibration;
+  if (!c && info?.calibration_unavailable_reason) return ["未应用共享标定", info.calibration_unavailable_reason];
   if (!c) return ["尚未标定", "不影响常规挥拍分析"];
   const id = info.application?.profile_id || c.calibration_id;
   const source = (info.application ? "机位共享" : "当前输入") + " · " + id.slice(0, 8);
@@ -17,8 +18,12 @@ function groundStatus(info, imageSize) {
   if (!c.dimensions_measured) checks.push("宽长待实测");
   if (!c.camera_geometry_confirmed) checks.push("机位待核对");
   if (c.views?.back && !c.correspondence_confirmed) checks.push("镜中对应待核对");
+  if (info.projection_audit?.reason === "projection_model_inconsistent") {
+    checks.push("相机模型与四角不符，暂停拍速换算");
+  } else if (info.projection_audit?.reason) checks.push("拍速投影条件待核对");
   if (errors.length) checks.push("偏差仅供核对");
-  return [measured, [source, size, ...checks].join(" · ")];
+  const state = c.camera_geometry_confirmed && c.dimensions_measured ? "正面标定已确认" : "已载入 · 待核对";
+  return [state + " · " + measured, [source, size, ...checks].join(" · ")];
 }
 
 const calibrationPanel = (() => {
@@ -97,8 +102,9 @@ const calibrationPanel = (() => {
     ground = ["正在读取标定…", ""];
     render();
     try {
+      const history_key = video ? state.videoProfile?.key : undefined;
       const res = await api("/api/ground/info", {method: "POST",
-        body: JSON.stringify({stream_id, video_id, mapped_stream_id})});
+        body: JSON.stringify({stream_id, video_id, mapped_stream_id, history_key})});
       const value = await res.json();
       if (turn !== readId) return;
       ground = value;

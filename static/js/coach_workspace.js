@@ -12,7 +12,7 @@ const coachKinds={
   signed_missing:["sign","待核对签分","","查看定稿"],
   recommended:["review","建议复核","查看与初次检测不同的判断","看建议"],
   sample:["review","抽查","核对自动完成的拍次","抽查动作"],
-  raw:["start","原始检测","尚未逐拍复核，可先查看原片","打开复盘"]
+  raw:["start","原始检测","尚未逐拍复核，可先查看动作记录","打开复盘"]
 };
 const jobLabels={running:"复核中",queued:"已排队",interrupted:"上次中断",failed:"复核失败"};
 let coachRequest=0;

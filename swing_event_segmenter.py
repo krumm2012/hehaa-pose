@@ -924,7 +924,11 @@ def _segment_by_peaks(
     if not source_timed and len(features) < 60:
         return None
 
-    peak_floor = _robust_peak_floor(energy, min_peak_energy)
+    # A step with suspect PTS has observation-order units. Keep it as a
+    # candidate cue, but never use it to set a rate threshold for the clip.
+    reference = [value for value, row in zip(energy, features)
+                 if not source_timed or not (row.get('candidate_motion') or {}).get('interval_exclusion')]
+    peak_floor = _robust_peak_floor(reference or energy, min_peak_energy)
     peak_min_distance_seconds = max(float(min_event_gap) / REFERENCE_HZ, 1.6)
     edge_margin_seconds = max(float(min_event_frames) / REFERENCE_HZ, 0.35)
     candidates = _local_peak_candidates(

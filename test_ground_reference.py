@@ -43,6 +43,13 @@ class GroundReferenceTests(unittest.TestCase):
         document=document or calibration()
         return GroundReference(document,binding or document['binding'],size or document['image_size'])
 
+    def test_mirror_reprojection_requires_confirmed_source_and_corner_correspondence(self):
+        reference = self.engine()
+        self.assertIs(reference.paired_calibration, reference.calibration)
+        self.assertIsNone(self.engine(size=[800, 600]).paired_calibration)
+        self.assertIsNone(self.engine(dict(calibration(), correspondence_confirmed=False)).paired_calibration)
+        self.assertIsNone(self.engine(dict(calibration(), camera_geometry_confirmed=False)).paired_calibration)
+
     def test_mirrored_world_correspondences_zero_frame_and_raw_preservation(self):
         raw=record(); old=copy.deepcopy(raw)
         result=self.engine().observe(raw)

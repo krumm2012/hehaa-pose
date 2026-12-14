@@ -451,7 +451,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                     racket_tracker=racket_tracker,
                     detector=detector,
                     base_diagnostics=racket_diagnostics,
-                    ground_calibration=pipeline.ground_reference.calibration if pipeline.ground_reference else None,
+                    ground_calibration=pipeline.ground_reference.paired_calibration if pipeline.ground_reference else None,
                 )
                 racket = racket_res.rackets
                 if pipeline.exclusive_racket_source:

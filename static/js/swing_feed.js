@@ -786,6 +786,109 @@
           `<div><span>${label}</span><meter min="0" max="5" value="${values[i]}"></meter>${values[i]}</div>`).join("")}</div>`;
     }
 
+    function racketSpeedHtml(speed, ground) {
+      const point = kind => kind === "sweet_spot_7pt" ? " · 甜点" :
+        kind === "head_top_7pt" ? " · 拍头顶点" : kind === "raw_racket_box_center" ? " · 拍框中心" : "";
+      const frame = n => Number.isSafeInteger(n) && n >= 0 ? " F" + n : "";
+      const valid = n => Number.isFinite(n) && n >= 0;
+      const peak = valid(speed.max_px_s) ? speed.max_px_s.toFixed(0) : "—";
+      const peakPoint = point(speed.max_measurement_point) + frame(speed.max_frame_id);
+      const contact = valid(speed.contact_px_s);
+      const legacy = !ground && !speed.status && !speed.ground_calibration_state && !speed.ground_calibration_sha256;
+      let image;
+      if (contact || valid(speed.contact_window_px_s)) {
+        const label = contact ? "候选触球帧" + point(speed.measurement_point) :
+          "触球窗口峰值" + (speed.max_measurement_point ? point(speed.measurement_point) : "") +
+          frame(speed.contact_window_frame_id);
+        image = (contact ? speed.contact_px_s : speed.contact_window_px_s).toFixed(0) +
+          " <small>px/s · " + label + "<br>事件峰值 " + peak + " px/s" + peakPoint + "</small>";
+      } else if (valid(speed.max_px_s)) {
+        image = peak + " <small>px/s · 事件峰值" + peakPoint + "（触球窗口无有效速度" +
+          (legacy ? " · km/h 未标定" : "") + "）</small>";
+      } else {
+        image = "未观测";
+      }
+      if (speed.fixed_measurement_point && Number.isInteger(speed.interval_count) && Number.isInteger(speed.sample_count)) {
+        const crop = speed.input_region_policy === "offline_front_sweet_spot_v1";
+        const name = speed.fixed_measurement_point === "sweet_spot_7pt" ?
+          (crop ? "正面裁切 · 固定甜点" : "固定甜点") : "固定拍框中心代理";
+        const excluded = Object.values(speed.time_exclusions || {}).filter(Number.isSafeInteger).reduce((a,b) => a+b,0);
+        image += "<br><small>" + name + " · 有效 " + speed.sample_count + "/" + speed.interval_count +
+          " 段" + (excluded ? " · 时间异常 " + excluded + " 段" : "") + "</small>";
+        const edge = Array.isArray(speed.region_edge_frames) ? speed.region_edge_frames.filter(Number.isSafeInteger) : [];
+        if (crop && edge.length) image += "<br><small>候选框触及裁切边缘 · 请核对 F" +
+          edge.slice(0, 3).join("、F") + (edge.length > 3 ? " 等" : "") + "</small>";
+      } else if (speed.measurement_policy === "image_motion_v2_source_identity") {
+        image += "<br><small>历史算法 · 未筛查局部帧间隔，测量点可能变化</small>";
+      }
+      // Only use this event's frozen estimate. The camera currently selected
+      // in the panel may be unrelated to the session being viewed.
+      if (legacy) return {image, estimate: ""};
+      const rejection = Object.keys(ground?.rejected_reasons || {})[0];
+      const state = rejection || (ground?.dimensions_measured === false ? "dimensions_not_measured" :
+        speed.ground_calibration_state);
+      const projected = ["homography_height_debiased", "ground_homography_calibrated",
+        "homography_ground_calibrated"].includes(speed.status);
+      const hasMatrix = /^[a-f0-9]{64}$/i.test(speed.ground_calibration_sha256 || "");
+      const estimates = [];
+      if (projected && hasMatrix && (!state || state === "eligible")) {
+        if (contact && valid(speed.contact_kmh)) {
+          const value = speed.contact_kmh_at_limit ? "达到模型上限" : "约 " + speed.contact_kmh.toFixed(1) + " km/h";
+          estimates.push("候选触球帧 <b>" + value + "</b>" + point(speed.measurement_point));
+        }
+        if (valid(speed.max_kmh)) {
+          const value = speed.max_kmh_at_limit ? "达到模型上限" : "约 " + speed.max_kmh.toFixed(1) + " km/h";
+          estimates.push("事件峰值 <b>" + value + "</b>" + point(speed.max_kmh_measurement_point) + frame(speed.max_kmh_frame_id));
+        }
+      }
+      if (estimates.length) {
+        const geometry = speed.max_kmh_geometry_assumptions || speed.geometry_assumptions || {};
+        const heights = geometry.height_source === "assumed_same_height" &&
+          valid(geometry.camera_height_m) && valid(geometry.racket_height_m)
+          ? "按相机高 " + geometry.camera_height_m + " m、测量点等高 " + geometry.racket_height_m + " m 估算。" : "";
+        const description = speed.status === "homography_height_debiased" ? "水平投影速度" : "按地面投影估算的速度";
+        const profile = ground?.application?.profile_id;
+        const origin = /^[a-f0-9]{64}$/i.test(profile || "") ? "本场使用机位共享标定 " + profile.slice(0,8) + "。" : "";
+        const missing = !contact && speed.contact_time_basis === "racket_identity_changed"
+          ? "候选触球帧与前一帧的球拍或测量点不一致，无法计算该帧速度。" : "";
+        return {image, estimate: '<details class="racket-estimate"><summary>球拍几何估算 · ' +
+          estimates.join("　") + ' · 未独立验证</summary>' + missing + origin + heights + description +
+          '仅供参考，不参与评分。像素速度和投影速度的峰值可能出现在不同帧。</details>'};
+      }
+      const reasons = {
+        camera_geometry_not_confirmed: "当前原图四角和机位还未确认",
+        dimensions_not_measured: "场地宽长还未实测",
+        source_image_size_mismatch: "原图尺寸与标定不符",
+        source_binding_mismatch: "原片与标定来源不符",
+        source_frame_mismatch: "标定记录和源帧不一致",
+        application_binding_mismatch: "机位标定与输入不符",
+        mixed_applications: "标定来源不一致",
+        mixed_calibrations: "标定版本不一致",
+        calibration_id_mismatch: "标定内容与版本不符",
+        calibration_matrix_mismatch: "投影矩阵与原图四角不符",
+        calibration_coordinate_space_mismatch: "标定坐标系与原图不符",
+        camera_geometry_hash_mismatch: "本场机位快照校验失败",
+        camera_geometry_mismatch: "机位几何与标定快照不符",
+        invalid_calibration_snapshot: "标定快照无效",
+        outside_calibrated_footprint: "测量点超出该高度对应的标定范围",
+        projection_model_inconsistent: "已载入地面标定，四角与假设相机模型不符",
+        projection_model_unavailable: "无法核对相机模型与地面四角",
+        invalid_projection_height: "请核对相机与测量点高度",
+        inconsistent_projection_height: "两帧测量点不满足等高假设",
+        missing_projection_height: "缺少测量点高度",
+        estimated_time_not_a_speed_measurement: "仅有估计时间，不能换算拍速",
+        missing_calibration_snapshot: "本场缺少标定快照",
+        uncalibrated: "本场分析未使用地面标定。已导入标定的原片需重新分析"
+      };
+      const reason = (hasMatrix || ground) && (!state || state === "eligible" || state === "uncalibrated")
+        ? "已载入地面标定，本拍无有效的投影速度"
+        : reasons[state || speed.status] || "本场没有可用的标定证据";
+      const outside = speed.outside_footprint_count;
+      const bounds = Number.isSafeInteger(outside) && outside > 0 && state !== "outside_calibrated_footprint"
+        ? "。另有 " + outside + " 段超出该高度对应的标定范围" : "";
+      return {image, estimate: '<div class="racket-estimate">无法估算 km/h · ' + escapeHtml(reason + bounds) + '</div>'};
+    }
+
     function buildSwingCardHtml(ev) {
         const eid = ev.event_id;
         const isShadow = isShadowEvent(ev);
@@ -798,19 +901,7 @@
 
         const ext = ev.extended_biomechanics || {};
         const blockersHtml = dimensionEvidenceHtml(ev);
-        const speed = ext.racket_head_speed || {};
-        const pointName = kind => kind === "sweet_spot_7pt" ? " · 甜点" :
-          kind === "head_top_7pt" ? " · 拍头顶点" : kind === "raw_racket_box_center" ? " · 拍框中心" : "";
-        const peakPoint = pointName(speed.max_measurement_point);
-        const primarySpeed = speed.contact_px_s ?? speed.contact_window_px_s;
-        const primaryLabel = speed.contact_px_s != null
-          ? "候选触球帧" + pointName(speed.measurement_point)
-          : "触球窗口峰值" + (speed.max_measurement_point ? pointName(speed.measurement_point) : "");
-        const speedContact = primarySpeed != null
-          ? `${primarySpeed.toFixed(0)} <small>px/s · ${primaryLabel}<br>事件峰值 ${speed.max_px_s?.toFixed(0) ?? "—"} px/s${peakPoint}（未标定）</small>`
-          : (speed.max_px_s != null
-            ? `${speed.max_px_s.toFixed(0)} <small>px/s · 事件峰值${peakPoint}（触球窗口无有效速度 · km/h 未标定）</small>`
-            : "未观测 · km/h 未标定");
+        const speed = racketSpeedHtml(ext.racket_head_speed || {}, ev.ground_reference);
         
         const brush = ext.brush_angle || {};
         const brushAngle = qualifiedObservation(brush, 'low_to_high_angle_deg');
@@ -875,7 +966,7 @@
               <div class="swing-telemetry-grid">
                 <div class="telemetry-cell">
                   <span class="t-label">球拍测量点像素速度</span>
-                  <span class="t-val">${speedContact}</span>
+                  <span class="t-val">${speed.image}</span>
                 </div>
                 <div class="telemetry-cell">
                   <span class="t-label">球拍像面轨迹 / 上升比</span>
@@ -896,6 +987,7 @@
               </div>
               ${reviewEvidenceHtml(ev)}
             </div>
+            ${speed.estimate}
 
             ${astraReviewHtml(ev)}
             ${renderEventMeasurements(ev)}

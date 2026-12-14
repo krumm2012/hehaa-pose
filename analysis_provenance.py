@@ -14,6 +14,7 @@ from swing_event_classifier import POLICY_VERSION as CLASSIFICATION_POLICY
 from image_motion_measurements import POLICY_VERSION as IMAGE_MOTION_POLICY
 from observation_policy import POSE_POLICY
 from racket_identity import IDENTITY_POLICY
+from racket_pose_regions import SPEED_REGION_POLICY
 from swing_event_segmenter import PHASE_POLICY_VERSION, MANUAL_ANCHOR_POLICY_VERSION
 from manual_annotation_contract import POLICY_VERSION as MANUAL_ANNOTATION_POLICY
 from evaluation_reference_policy import POLICY_VERSION as EVALUATION_REFERENCE_POLICY
@@ -21,6 +22,8 @@ from evaluation_identity_contract import POLICY_VERSION as EVALUATION_IDENTITY_P
 from report_identity_contract import POLICY_VERSION as REPORT_IDENTITY_POLICY
 from ground_reference import POLICY_VERSION as GROUND_REFERENCE_POLICY
 from ground_camera_profiles import POLICY_VERSION as GROUND_CAMERA_POLICY
+from racket_projection import POLICY_VERSION as RACKET_PROJECTION_POLICY
+from image_motion_measurements import INTERVAL_POLICY
 
 _FILES = ('swing_event_analyzer.py','swing_biomechanics.py','kinematic_sequence.py',
           'osd_evidence.py','realtime_swing_pipeline.py','swing_motion_features.py',
@@ -41,7 +44,8 @@ _FILES += ('evaluation_identity_contract.py',)
 _FILES += ('report_identity_contract.py',)
 _FILES += ('ground_reference.py', 'ground_calibration_store.py', 'ground_calibration.html')
 _FILES += ('dual_view_renderer.py',)
-_FILES += ('ground_camera_profiles.py',)
+_FILES += ('ground_camera_profiles.py', 'racket_projection.py', 'camera_geometry.py')
+_FILES += ('racket_pose_regions.py', 'racket_pose_runtime.py', 'racket_pose_detector.py', 'session_speed_trend.py')
 _FILES += ('dual_view_manager.py', 'dual_pose_front_candidates.py', 'dual_pose_estimator.py',
            'racket_identity.py', 'racket_resolution.py', 'racket_temporal_tracker.py',
            'joint_racket_2d_analysis.py', 'pipeline/inference_worker.py', 'pipeline/analyzer_worker.py')
@@ -63,8 +67,11 @@ def analysis_build_info():
             'body_window_policy':BODY_WINDOW_POLICY,
             'classification_policy':CLASSIFICATION_POLICY,
             'image_motion_policy':IMAGE_MOTION_POLICY,
+            'source_interval_policy':INTERVAL_POLICY,
+            'racket_projection_policy':RACKET_PROJECTION_POLICY,
             'pose_measurement_policy':POSE_POLICY,
             'racket_identity_policy':IDENTITY_POLICY,
+            'racket_speed_region_policy':SPEED_REGION_POLICY,
             'phase_candidate_policy':PHASE_POLICY_VERSION,
             'manual_anchor_policy':MANUAL_ANCHOR_POLICY_VERSION,
             'manual_annotation_policy':MANUAL_ANNOTATION_POLICY,

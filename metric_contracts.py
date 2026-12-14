@@ -1,7 +1,7 @@
 """Shared, versioned metric definitions; evidence quality is not accuracy."""
 from copy import deepcopy
 
-VERSION = 'tennis.metric-contract.v5'
+VERSION = 'tennis.metric-contract.v6'
 # formula, coordinate system, window, qualification; operational definitions only.
 DEFINITIONS = {
     'hip_shoulder_separation': ('abs(wrap180(shoulder_line_angle-hip_line_angle)); sample median', 'front image plane', 'contact source PTS +/-0.08s, clipped to event', 'observed shoulder and hip endpoints; reported source time; projected separation only'),
@@ -14,7 +14,7 @@ DEFINITIONS = {
     'balance_drift': ('distance(sample_median_center(contact),sample_median_center(early_recovery))/event_body_width', 'front image Euclidean displacement, not balance stability', 'endpoint source PTS +/-0.08s; recovery observed PTS nearest contact+0.40s within event', 'both torso centers and positive body scale; reported source time'),
     'takeback_depth': ('max min(2.5,abs(back_wrist_x-back_shoulder_mid_x)/back_shoulder_width)', 'back ROI projection restored to source pixel scale', 'start through contact', 'back wrist and shoulders; width >20 px; not physical depth'),
     'scapular_retraction': ('max min(3,back_shoulder_width/front_shoulder_width)', 'ROI coordinates restored to source pixel scale', 'start through contact', 'both shoulder widths >15 px; not anatomical scapular motion'),
-    'racket_head_speed': ('distance(current_front_racket_point,previous_front_racket_point)/source_dt', 'original image pixels per source second', 'contact and immediately preceding frame', 'fresh consecutive observations of the same sweet spot, head top or box center, source and declared track with positive same-basis source dt'),
+    'racket_head_speed': ('distance(current_front_racket_point,previous_front_racket_point)/source_dt', 'original image pixels per source second', 'contact and immediately preceding frame inside event', 'fixed front sweet spot (box proxy only for detection-only sessions), fresh consecutive same-source and same-track observations passing the local interval screen'),
     'racket_max_speed': ('max valid same-point racket pixel speed', 'original image pixels per source second', 'event window', 'same source-time and observation requirements as contact speed'),
     'brush_angle': ('atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x))', 'front image points of the same kind, source and declared track with y increasing downward', 'source time contact [-.48,0] seconds', 'candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact point; no clock gaps; noncoincident chord'),
     'drop_depth_ratio': ('max(0,lowest_y-contact_y)/event_body_width', 'front original image; normalized by body width', 'source time contact [-.48,0] seconds', 'qualified contact and track coverage plus positive body scale; coincident chord permits zero rise but no direction'),
@@ -71,5 +71,6 @@ def attach_metric_contracts(bio):
         evidence.update((evidence.get('fields') or {}).get(field, {}))
         contract = deepcopy(canonical['contract']) if canonical and 'contract' in canonical else metric_contract(key, {
             'value': ext[section].get(field), 'unit': unit,
+            'source_frames': evidence.get('source_frames'),
             'measurement_evidence': evidence})
         ext[section].setdefault('metric_contracts', {})[key] = contract

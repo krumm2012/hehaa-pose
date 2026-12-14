@@ -80,6 +80,10 @@ class MirrorDepthVisualizationTests(unittest.TestCase):
         self.assertIn("id=\"test-mirror-card\"", card_html)
         self.assertIn("室内光路立体几何与镜面深度剖面", card_html)
         self.assertIn("×1.652", card_html)
+        pending = render_mirror_depth_card_html(ground_calibration={
+            "views": {"front": {}, "back": {}}, "correspondence_confirmed": False})
+        self.assertIn("镜中对应待核对", pending)
+        self.assertNotIn("已融合双视角", pending)
         self.assertIn("双视角地面单应性网格", card_html)
 
     def test_standalone_report_incorporates_mirror_depth(self):

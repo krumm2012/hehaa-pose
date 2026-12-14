@@ -1,6 +1,6 @@
 # 指标计算契约
 
-版本为 `tennis.metric-contract.v5`，定义见 `metric_contracts.py`。更新于 2026-12-13。
+版本为 `tennis.metric-contract.v6`，定义见 `metric_contracts.py`。更新于 2026-12-14。
 
 本文记录当前程序实际计算，不代表独立准确性验证。JSON 的每项 `contract` 与 OSD `metric_contracts`、报告数据行引用同一份定义。历史输出不自动改写；新分析携带版本。
 
@@ -8,6 +8,33 @@
 球道 2 的 3.3×4.8 米已实测，当前四角仍需核对。双视角脚踝投影差不进入技术评分，
 不把脚踝当已知接地点。公式、原图坐标、事件窗口、资格与缺失定义见
 [地面四点标定](GROUND_REFERENCE.md)。现有球拍速度不会因地面标定升级为 km/h。
+
+球拍主指标保持 px/s。`image_motion_v3_fixed_point_local_pts` 在七点会话固定使用正面甜点。
+缺点、补点、仅有拍头顶点或拍框时留空。只有整场纯检测器输入使用拍框中心代理。
+事件峰值要求两端都在事件内，候选触球帧只取该帧及其前一帧。触球窗口峰值另要求两端都在源时间 ±80 ms 窗口。
+逐帧保留 `racket_speed_interval` 和 `racket_speed_point`。事件内的 `max_interval`、`display_interval`、
+`contact_exclusion`、`time_exclusions` 与 `outside_footprint_count` 分别记录采用的帧对和排除依据。
+相同区间可能同时缺点和存在时间异常。时间异常统计优先，几何覆盖只统计已取得像素速度的区间。
+
+球道 1 的本地离线增强分析启用 `offline_front_sweet_spot_v1`。仅在命中机位配置、原图与配置均为
+2560×1440、使用共享原帧的 640 七点 shadow 模式时，对配置正面区域外扩 128 原图像素再推理一次。
+全图观测仍用于分段、触球定位和轨迹方向。测速和动力链的球拍峰值使用裁切观测，按原图浮点坐标
+重新检查正面与镜中手腕竞争、拍柄和甜点资格。逐帧保留 `racket_pose.speed_observation`、
+`racket_speed_region` 和测速关联依据，候选框碰到边界时额外标记。裁切缺点、模型或原帧来源变化时不切回全图测速。
+测速额外核对握拍手。当帧双腕、双肩与双髋齐全，躯干宽度至少 12 px，腕距超过躯干宽度的 75%，
+拍柄离非惯用手更近且两腕距离差超过原图对角线的 0.5% 时，须有当帧可信正面检测框同时支持甜点和拍柄
+（沿用框对角线 10% 容差）。否则记录 `unsupported_offhand_grip`，该点两侧均不测速。
+该条件只限制裁切测速，不更改原始七点、动作分段或触球候选。握拍手判断取决于惯用手配置。
+新旧速度都在原图像素系，点位抖动会改变速度，覆盖率不能用于推断精度或跨场比较成绩。
+
+水平投影速度估算另列。仅采用本场冻结的标定，核对版本、四角、矩阵、来源绑定、原图尺寸和实测宽长。
+地面点需在正面四角内。离地点需通过[假设相机的几何检查](GROUND_REFERENCE.md#球拍等高投影的几何检查)，
+并用同一拟合模型在假设高度上核对两个交点是否都在实测矩形上方。
+`footprint_test_count` 和 `outside_footprint_count` 分别表示能核对的区间和其中超出范围的区间。
+`outside_ground_image_count` 只记录相对原图地面轮廓的位置。模型冲突时不能据此断言球拍在场外。
+标定失效或缺少连续实测点时，米制值留空。镜中角点对应未确认不影响单独的正面估算。
+`max_frame_id` 与 `max_kmh_frame_id` 分别标识两种事件峰值的结束帧，测量点及高度假设随样本保留。
+达到模型限幅时只提示达到上限。估算值不参与技术评分，不代表真实三维挥速。
 
 2026-10-05补充：事件/Coach媒体时长消费者采用`event_phase_media_time_v1`，
 原视频回放不再用帧号/FPS定位。自动建议另由代码批准规则集合约束，当前集合为空；
@@ -24,7 +51,7 @@
 - 缺失值保持 null；`missing_reasons` 描述缺失，`coaching_exclusion_reason` 单独记录评分禁用原因。旧模块未提供详细原因时明确返回 `insufficient_inputs_or_qualification`，不编造原因。
 - OSD资格版本`osd_observation_qualification_v7_racket_identity`：方向角与上升比分别记录`fields`。端点重合时方向角为空，合格上升比0保留为独立canonical metric；已知源帧号不匹配、非法坐标/分数及容器异常拒绝参与测量。缺来源的历史字段不能充分核验。
 - 球拍框必须是有限的四个数值坐标且宽、高为正；声明的模型分数须在[0,1]。异常主观测不能借用兼容框提升测量资格。动力链拍峰仍要求原有>=0.5模型分数，非有限速度断开片段；检测框中心不等于真实拍头。
-- 新记录按 `front_racket_grip_and_box_v1` 选择正面拍点。七点模型的握把须能关联到同帧正面手腕，且通过镜面竞争和拍框一致性检查。优先使用甜点，其次为拍头顶点。无法确认时仅允许合格的正面主框中心兜底。同一检测框若同时记为镜面和正面，不能作正面实测。兼容旧单候选记录时显式标注身份未经核验。
+- 挥拍筛选和复核定位按 `front_racket_grip_and_box_v1` 选择正面拍点。七点模型的握把须能关联到同帧正面手腕，且通过镜面竞争和拍框一致性检查。候选点可为甜点、拍头顶点或合格的正面框中心，保留在 `racket_measurement_point`。测速只读取本场锁定的点。同一检测框若同时记为镜面和正面，不能作正面实测。兼容旧单候选记录时显式标注身份未经核验。
 - 相邻源帧的拍点种类、来源或已声明轨迹 ID 变化时，拍速留空。两个合格同源框的中心位移可单独用于筛选挥拍，不能填补拍速。弱跟踪、插值和镜面投影均不直接参加测量。轨迹 ID 缺失时，逐帧的视角与握把检查不能证明跨帧物理身份。
 - 缺球时仅在存在唯一短缺口、前后各两帧实测球方向反转、连续正面球拍和源时间共同支持时，才允许用缺口内的帧作为人工复核定位。保留 `unknown` 及原始缺帧，`racket_gap_review.measurement_eligible=false`，不生成球坐标、触球分数或教练资格。
 - 双视角解析保留`observed`、`recovered_from_mirror`、`source_frame_id`和`confidence_source`；低分、旧点和镜面补点不能因重新包装而成为新鲜测量。该更改不新增推理或三维重建。
@@ -47,7 +74,7 @@
 
 运动特征、分段、球质量窗口及实时等待/去重的2026-10-05更新见
 [MOTION_SOURCE_TIME.md](MOTION_SOURCE_TIME.md)。旧位移信号与源时间归一候选分开保存，
-原帧参数明确作为25Hz历史调参单位。下表与 v5 实现定义保持一致，并共同应用上述数值资格规则。未标定空间含义和独立准确性仍待验证。
+原帧参数明确作为25Hz历史调参单位。下表与 v6 实现定义保持一致，并共同应用上述数值资格规则。未标定空间含义和独立准确性仍待验证。
 
 | ID | 公式 | 坐标系 | 窗口 | 有效条件 |
 |---|---|---|---|---|
@@ -61,7 +88,7 @@
 | balance_drift | distance(sample_median_center(contact),sample_median_center(early_recovery))/event_body_width | front image Euclidean displacement, not balance stability | endpoint source PTS +/-0.08s; recovery observed PTS nearest contact+0.40s within event | both torso centers and positive body scale; reported source time |
 | takeback_depth | max min(2.5,abs(back_wrist_x-back_shoulder_mid_x)/back_shoulder_width) | back ROI projection restored to source pixel scale | start through contact | back wrist and shoulders; width >20 px; not physical depth |
 | scapular_retraction | max min(3,back_shoulder_width/front_shoulder_width) | ROI coordinates restored to source pixel scale | start through contact | both shoulder widths >15 px; not anatomical scapular motion |
-| racket_head_speed | distance(current_front_racket_point,previous_front_racket_point)/source_dt | original image pixels per source second | contact and immediately preceding frame | fresh consecutive observations of the same sweet spot, head top or box center, source and declared track with positive same-basis source dt |
+| racket_head_speed | distance(current_front_racket_point,previous_front_racket_point)/source_dt | original image pixels per source second | contact and immediately preceding frame inside event | fixed front sweet spot (box proxy only for detection-only sessions), fresh consecutive same-source and same-track observations passing the local interval screen |
 | racket_max_speed | max valid same-point racket pixel speed | original image pixels per source second | event window | same source-time and observation requirements as contact speed |
 | brush_angle | atan2(max(0,lowest_y-contact_y),abs(lowest_x-contact_x)) | front image points of the same kind, source and declared track with y increasing downward | source time contact [-.48,0] seconds | candidate/confirmed contact; >=5 observations; >=.8 coverage; qualified contact point; no clock gaps; noncoincident chord |
 | drop_depth_ratio | max(0,lowest_y-contact_y)/event_body_width | front original image; normalized by body width | source time contact [-.48,0] seconds | qualified contact and track coverage plus positive body scale; coincident chord permits zero rise but no direction |

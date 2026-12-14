@@ -1,7 +1,7 @@
 """Candidate timing and heuristic tuning, separate from measured phase times."""
 from image_motion_measurements import source_timestamp
 
-POLICY_VERSION = 'motion_candidates_v1_source_time'
+POLICY_VERSION = 'motion_candidates_v2_local_interval_audit'
 REFERENCE_HZ = 25.0  # Explicit historical tuning reference, not the input FPS.
 SMOOTH_SECONDS = .08
 RACKET_GAP_SECONDS = .12

@@ -383,8 +383,14 @@ def render_mirror_depth_card_html(
     ground_info = "未绑定独立地面单应性"
     if ground_calibration and isinstance(ground_calibration, dict):
         views = ground_calibration.get("views") or {}
-        if "front" in views and "back" in views:
+        if ground_calibration.get("camera_geometry_confirmed") is False:
+            ground_info = "地面四角已载入 · 机位待核对"
+        elif "front" in views and "back" in views and ground_calibration.get("correspondence_confirmed") is False:
+            ground_info = "正面地面标定已载入 · 镜中对应待核对"
+        elif "front" in views and "back" in views:
             ground_info = "已融合双视角地面单应性网格 (A-D / A′-D′)"
+        elif "front" in views:
+            ground_info = "仅载入正面地面标定"
 
     card_html = f"""
 <div class="mirror-depth-card" id="{html.escape(card_id)}">

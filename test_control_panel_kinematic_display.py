@@ -167,6 +167,64 @@ const escapeHtml = s => String(s).replaceAll('&','&amp;').replaceAll('<','&lt;')
         self.assertIn('事件峰值 4400 px/s · 拍框中心', page)
         self.assertNotIn('球拍框中心像素速度', page)
 
+    def test_frozen_estimate_is_separate_from_image_peak_and_missing_contact(self):
+        from report_rendering import _racket_speed_display
+
+        speed = dict(max_px_s=2340.94, max_frame_id=152, max_measurement_point='sweet_spot_7pt',
+                     max_kmh=41.3, max_kmh_frame_id=183, max_kmh_measurement_point='head_top_7pt',
+                     contact_px_s=None, contact_kmh=None, status='homography_height_debiased',
+                     ground_calibration_sha256='b'*64, ground_calibration_state='eligible',
+                     max_kmh_geometry_assumptions=dict(height_source='assumed_same_height',
+                                                       camera_height_m=3.1, racket_height_m=1.2))
+
+        def render(ground=None, **updates):
+            data = dict(speed, **updates)
+            return (self.render_event({'event_id': 2, 'ground_reference': ground,
+                                       'extended_biomechanics': {'racket_head_speed': data}}),
+                    _racket_speed_display(data, ground)[1])
+
+        for page in render():
+            for text in ('2341', 'F152', '甜点', '触球窗口无有效速度', '事件峰值', '约 41.3 km/h',
+                         '拍头顶点', 'F183', '3.1 m', '1.2 m', '未独立验证'):
+                self.assertIn(text, page)
+            self.assertNotIn('km/h 未标定', page)
+            self.assertNotIn('候选触球帧约', page)
+        for page in render(max_kmh=None, status='no_valid_speed'):
+            self.assertIn('已载入地面标定', page)
+            self.assertNotIn('未标定', page)
+        for page in render(ground_calibration_sha256=None, status='uncalibrated', ground_calibration_state=None):
+            self.assertIn('本场分析未使用地面标定', page)
+            self.assertNotIn('41.3 km/h', page)
+        for page in render(max_kmh_at_limit=True):
+            self.assertIn('达到模型上限', page)
+            self.assertNotIn('41.3 km/h', page)
+        for page in render(contact_px_s=0, contact_kmh=0):
+            self.assertIn('约 0.0 km/h', page)
+            self.assertNotIn('触球窗口无有效速度', page)
+        for page in render(ground={'rejected_reasons': {'camera_geometry_not_confirmed': 20}}):
+            self.assertNotIn('41.3 km/h', page)
+            self.assertIn('2341', page)
+        for page in render(contact_time_basis='racket_identity_changed'):
+            self.assertIn('球拍或测量点不一致', page)
+        for page in render(ground_calibration_state='projection_model_inconsistent',
+                           fixed_measurement_point='sweet_spot_7pt', interval_count=47, sample_count=3,
+                           outside_footprint_count=0, outside_ground_image_count=3,
+                           time_exclusions={'source_interval_short': 2}):
+            self.assertIn('固定甜点 · 有效 3/47 段', page)
+            self.assertIn('时间异常 2 段', page)
+            self.assertIn('四角与假设相机模型不符', page)
+            self.assertNotIn('超出该高度', page)
+            self.assertNotIn('41.3 km/h', page)
+        for page in render(ground_calibration_state='projection_model_inconsistent',
+                           fixed_measurement_point='sweet_spot_7pt', interval_count=47, sample_count=33,
+                           input_region_policy='offline_front_sweet_spot_v1', region_edge_frames=[155, 168]):
+            self.assertIn('正面裁切 · 固定甜点 · 有效 33/47 段', page)
+            self.assertIn('候选框触及裁切边缘 · 请核对 F155、F168', page)
+            self.assertNotIn('41.3 km/h', page)
+        for page in render(ground_calibration_state='outside_calibrated_footprint'):
+            self.assertIn('超出该高度对应的标定范围', page)
+            self.assertNotIn('41.3 km/h', page)
+
 
 if __name__ == '__main__':
     unittest.main()

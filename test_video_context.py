@@ -82,6 +82,57 @@ class VideoContextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.controller._stream_from_payload(payload)
 
+    def test_historical_roi_uses_the_same_ground_profile_as_preview_only_for_original_video(self):
+        from ground_calibration_store import GroundCalibrationStore, source_binding
+        from test_ground_reference import calibration
+
+        key = self.controller.video_context(self.payload)["suggested"]
+        self.assertTrue(key)
+        payload = dict(self.payload, history_key=key)
+        camera = payload["mapped_stream_id"]
+        binding = source_binding(str(self.upload), camera)
+        doc = dict(calibration(), binding=binding, image_size=[800, 450],
+                   correspondence_confirmed=False, views={
+                       "front": {"corner_ids": list("ABCD"), "points": self.profile["points"]}})
+
+        def register(document):
+            return self.controller.import_ground_camera_profile({
+                "target_stream_id": camera, "calibration": document})["profile"]
+
+        def prepared_ground():
+            process = Mock(pid=5, stdout=None)
+            process.poll.return_value = None
+            with patch("local_control_panel.subprocess.Popen", return_value=process), \
+                    patch.object(self.controller, "_start_log_reader") as reader:
+                self.controller.prepare(payload)
+                launch = reader.call_args.args[0]
+                self.addCleanup(shutil.rmtree, launch.runtime_directory, True)
+                self.controller._preparation = None
+                return yaml.safe_load((launch.runtime_directory / "runtime_config.yaml").read_text())["ground_reference"]
+
+        wrong = register(dict(doc, binding=dict(binding, source_id="f"*64)))
+        self.assertEqual(self.controller.ground_info(self.payload)["application"]["profile_id"], wrong["profile_id"])
+        for resolver in (self.controller.ground_info, self.controller.ground_preview):
+            result = resolver(payload)
+            self.assertIsNone(result["calibration"])
+            self.assertIsNone(result["application"])
+            self.assertIn("未沿用", result["calibration_unavailable_reason"])
+        self.assertEqual(prepared_ground(), {})
+        private = GroundCalibrationStore(self.root).save(dict(doc, width_m=3.1), binding)
+        self.assertEqual(prepared_ground()["calibration"], private)
+        self.assertIsNone(self.controller.ground_info(payload)["application"])
+
+        shared = register(doc)
+        runtime = prepared_ground()
+        self.assertFalse(runtime["calibration"]["correspondence_confirmed"])
+        self.assertEqual(runtime["application"]["profile_id"], shared["profile_id"])
+        for resolver in (self.controller.ground_info, self.controller.ground_preview):
+            result = resolver(payload)
+            self.assertEqual(result["calibration"], runtime["calibration"])
+            self.assertEqual(result["application"], runtime["application"])
+            with self.assertRaises(ValueError):
+                resolver(dict(payload, history_key="expired"))
+
     def test_scene_match_requires_stationary_distributed_evidence(self):
         original = features(self.original)
         self.assertGreater(aligned_points(original, features(self.upload)), 32)

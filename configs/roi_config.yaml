@@ -10,34 +10,34 @@ streams:
   - 2560
   - 1440
   roi_points:
-  - - 545
-    - 734
-  - - 1462
-    - 728
+  - - 532
+    - 791
+  - - 1409
+    - 775
   - - 1744
     - 1417
   - - 383
     - 1423
-  roi_description: '4-point ROI: [[545, 734], [1462, 728], [1744, 1417], [383, 1423]]'
-  last_updated: '2026-12-12 09:46:38'
+  roi_description: '4-point ROI: [[532, 791], [1409, 775], [1744, 1417], [383, 1423]]'
+  last_updated: '2026-12-14 09:20:39'
   created_by: Tennis Analyzer ROI Calibration
   version: '2.0'
   mirror_view:
     enabled: true
     reflection_roi:
-    - 0.2086
-    - 0.084
-    - 0.5746
-    - 0.4736
+    - 0.2184
+    - 0.1194
+    - 0.5648
+    - 0.5049
     polygon:
     - - 0.2184
-      - 0.084
-    - - 0.5746
-      - 0.1042
-    - - 0.5566
-      - 0.466
-    - - 0.2086
-      - 0.4736
+      - 0.1194
+    - - 0.5648
+      - 0.1285
+    - - 0.548
+      - 0.4993
+    - - 0.2184
+      - 0.5049
     padding: 0.0
     horizontal_flip: true
     target_size:

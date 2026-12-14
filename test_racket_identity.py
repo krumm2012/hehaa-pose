@@ -483,12 +483,14 @@ class RacketMeasurementTests(unittest.TestCase):
         row["rackets"] = [box(0, [115, 390, 218, 430])]
         self.assertEqual(front_racket_measurement(row).point, (202, 400))
 
-    def test_kinematic_source_reports_peak_instead_of_majority(self):
+    def test_kinematic_source_locks_sweet_spot_even_for_faster_box_run(self):
         rows = [dual_row(i, with_pose=i < 5, with_box=i >= 5) for i in range(7)]
         rows[6]["rackets"][0]["box"] = [146, 380, 246, 420]
         result = _racket_evidence(rows, [i*.04 for i in range(len(rows))], .04)
-        self.assertEqual(result["candidate_peak"]["frame_id"], 6)
-        self.assertEqual(result["point_source"], "box_center")
+        self.assertLess(result["candidate_peak"]["frame_id"], 5)
+        self.assertEqual(result["candidate_peak"]["speed"], 25.)
+        self.assertEqual(result["point_source"], "sweet_spot")
+        self.assertEqual(result["fixed_measurement_point"], "sweet_spot_7pt")
 
     def test_reordered_candidates_do_not_change_kinematic_identity(self):
         rows = [dual_row(i) for i in range(10)]

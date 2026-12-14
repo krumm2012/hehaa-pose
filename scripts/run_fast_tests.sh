@@ -29,6 +29,10 @@ echo "[3/3] Running fast Python unit tests..."
   test_resident_coreml.py \
   test_resident_panel_lifecycle.py \
   test_ground_reference.py \
+  test_physical_speed_homography.py \
+  test_racket_speed_quality.py \
+  test_racket_speed_region.py \
+  test_control_panel_kinematic_display.py \
   test_analysis_metric_delivery.py \
   test_swing_evaluation.py \
   test_swing_biomechanics.py \
@@ -62,6 +66,7 @@ echo "[3/3] Running fast Python unit tests..."
   test_pipeline_performance_controls.py \
   test_effective_config.py \
   test_astra_review.py \
+  test_live_review_media.py \
   test_coach_practice.py \
   test_review_progress.py \
   test_effective_swing_events.py \

@@ -35,6 +35,8 @@ def build_impact_telemetry_card(event_dict: Dict) -> Dict:
         "swing_grade": practice["grade"],
         "racket_speed_kmh": rkt.get("contact_kmh"),
         "racket_speed_px_s": rkt.get("contact_px_s"),
+        "racket_speed_ground_state": rkt.get("ground_calibration_state"),
+        "racket_speed_at_limit": rkt.get("contact_kmh_at_limit", False),
         "foot_line_angle_deg": display_value(stc, "image_foot_line_angle_deg"),
         "racket_max_speed_kmh": rkt.get("max_kmh"),
         "brush_angle_deg": display_value(brush, "low_to_high_angle_deg"),

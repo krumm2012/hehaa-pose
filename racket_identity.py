@@ -9,6 +9,7 @@ from joint_racket_2d_analysis import (
     VIEW_AMBIGUITY_RATIO, associate_rackets, current_racket_pose, declared_racket_view, qualified_point,
 )
 from observation_policy import finite_number, finite_point, qualified_front_point
+from racket_pose_regions import POLICY_VERSION as REGION_VERSION
 
 Point = Tuple[float, float]
 IDENTITY_POLICY = "front_racket_grip_and_box_v1"
@@ -202,17 +203,25 @@ def _front_box(row, bodies, size, min_score):
     return FrontBox(point, bounds, item.get("source", "legacy"), item.get("track_id"), verified)
 
 
-def _unsupported_torso_point(point, grip, body, dominant_hand):
-    """A shirt pattern can produce a convincing grip at the free hand."""
+def _separated_offhand_torso(grip, body, dominant_hand, margin=0.):
+    """Return current torso corners only when the separated off hand is nearer."""
     main = body.get(f"{dominant_hand}_wrist")
     other = body.get("left_wrist" if dominant_hand == "right" else "right_wrist")
     corners = [body.get(name) for name in
                ("left_shoulder", "right_shoulder", "right_hip", "left_hip")]
-    if main is None or other is None or None in corners:
-        return False
+    if dominant_hand not in ("right", "left") or main is None or other is None or None in corners:
+        return None
     width = max(math.dist(*corners[:2]), math.dist(*corners[2:]))
     if (width < 12 or math.dist(main, other) <= SEPARATE_HANDS_RATIO * width
-            or math.dist(grip, main) <= math.dist(grip, other)):
+            or math.dist(grip, main) <= math.dist(grip, other) + margin):
+        return None
+    return corners
+
+
+def _unsupported_torso_point(point, grip, body, dominant_hand):
+    """A shirt pattern can produce a convincing grip at the free hand."""
+    corners = _separated_offhand_torso(grip, body, dominant_hand)
+    if not corners:
         return False
     # Strict interior of a convex torso. Abstain on collapsed or crossed edges.
     x, y = point
@@ -280,6 +289,100 @@ def front_racket_measurement(row, *, min_box_score=None, dominant_hand="right"):
         return RacketMeasurement(None, "unavailable", evidence)
     return RacketMeasurement(box.center, "box_center", evidence, track_id=box.track_id,
                              source=box.source, box=box)
+
+
+def _region_measurement(row, primary, region, digest, dominant_hand, min_box_score):
+    """Check both source identities before reassociating the extra observations."""
+    def missing(reason):
+        return RacketMeasurement(None, 'unavailable', {'reason': reason})
+
+    full = current_racket_pose(row)
+    extra = full.get('speed_observation')
+    if not isinstance(extra, dict) or extra.get('status') != 'observed':
+        return missing('missing_speed_observation')
+    size = row.get('source_frame_size')
+    clock = row.get('source_time')
+    bounds = region.get('box')
+    if (not isinstance(clock, dict) or clock.get('source_kind') != 'video_file'
+            or clock != full.get('source_time') or clock != extra.get('source_time')
+            or not digest or full.get('model_sha256') != digest or extra.get('model_sha256') != digest
+            or extra.get('coordinate_space') != 'original_source_pixels'
+            or extra.get('input_region') != region or row.get('racket_speed_region', region) != region
+            or region.get('policy_version') != REGION_VERSION or region.get('name') != 'front'
+            or region.get('horizontal_flip') is not False or region.get('source_size') != size
+            or not finite_point(size) or not valid_box(bounds)
+            or not (0 <= bounds[0] < bounds[2] <= size[0] and 0 <= bounds[1] < bounds[3] <= size[1])):
+        return missing('speed_observation_mismatch')
+    # A crop can contain both views. Re-run the same wrist and box checks in
+    # source coordinates, never trust its region name or the full-frame index.
+    measured = front_racket_measurement(dict(row, racket_pose=extra, joint_racket_2d_live=None),
+                                        dominant_hand=dominant_hand, min_box_score=min_box_score)
+    if not measured.sweet_spot:
+        return missing(measured.association.get('reason') or 'missing_fixed_point')
+    item = extra['candidates'][measured.association['candidate_index']]
+    grip, _ = qualified_point(item['keypoints'].get('grip_center'), row['frame_id'])
+    box = item.get('box')
+    x1, y1, x2, y2 = bounds
+    if (item.get('input_region') != region or not grip or not valid_box(box)
+            or not all(x1 < x < x2 and y1 < y < y2 for x, y in (measured.sweet_spot, grip))):
+        return missing('landmark_outside_speed_region')
+    if (primary.sweet_spot and primary.track_id is not None
+            and primary.track_id != measured.track_id):
+        return missing('conflicting_speed_tracks')
+    # A plausible sweet spot does not validate a grip assigned to the free
+    # hand. Keep close/two-handed wrists and independently corroborated grips.
+    # measured.box is only populated for a current box supporting the landmark.
+    support = measured.box
+    if (not support or wrist_gap(support.bounds, [grip]) >
+            BOX_PADDING_RATIO * math.dist(support.bounds[:2], support.bounds[2:])):
+        margin = math.hypot(*size) * VIEW_AMBIGUITY_RATIO
+        if _separated_offhand_torso(grip, _bodies(row)['front'], dominant_hand, margin):
+            return RacketMeasurement(None, 'unavailable', dict(
+                measured.association, status='rejected', reason='unsupported_offhand_grip'))
+    edge = box[0] <= x1 or box[1] <= y1 or box[2] >= x2 or box[3] >= y2
+    evidence = dict(measured.association, box_touches_region_edge=edge)
+    return RacketMeasurement(measured.point, measured.kind, evidence, measured.sweet_spot,
+                             measured.head_top, measured.track_id, 'racket_pose_front_region', measured.box)
+
+
+def speed_measurements(rows, primary, session=None, *, dominant_hand='right', min_box_score=None):
+    """Lock a single input region for the whole sequence, including missing frames."""
+    model = ((session or {}).get('models') or {}).get('racket_pose')
+    model = model if isinstance(model, dict) else {}
+    region, digest = model.get('speed_region'), model.get('sha256')
+    declared = 'speed_region' in model
+    for row in rows:
+        if region and digest:
+            break
+        pose = row.get('racket_pose')
+        pose = pose if isinstance(pose, dict) else {}
+        if 'racket_speed_region' in row or 'speed_observation' in pose:
+            declared = True
+            extra = pose.get('speed_observation')
+            if region is None:
+                region = row.get('racket_speed_region')
+                if region is None and isinstance(extra, dict):
+                    region = extra.get('input_region')
+            digest = digest or pose.get('model_sha256')
+    if not declared:
+        return None, primary
+    region = region if isinstance(region, dict) else {}
+    return region, [_region_measurement(row, base, region, digest, dominant_hand, min_box_score)
+                    for row, base in zip(rows, primary)]
+
+
+def speed_point_kind(rows, session=None):
+    """Lock measurement to the model's landmark even through detection holes."""
+    model = ((session or {}).get('models') or {}).get('racket_pose')
+    if isinstance(model, dict) and model.get('mode') in ('active', 'shadow'):
+        return 'sweet_spot_7pt'
+    if any(row.get('racket_pose') is not None or row.get('joint_racket_2d_live') is not None
+           or 'racket_speed_region' in row
+           for row in rows):
+        return 'sweet_spot_7pt'
+    # Detection-only journals have no anatomical point. Keep this distinct
+    # legacy image proxy, never a fallback in a seven-point session.
+    return 'box_center'
 
 
 def feature_identity(feature):

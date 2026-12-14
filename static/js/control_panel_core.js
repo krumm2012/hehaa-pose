@@ -819,7 +819,7 @@
       const ogc = $('open-ground-calibration');
       if (ogc) ogc.addEventListener('click', () => {
         const payload = formPayload(), query = new URLSearchParams();
-        for (const key of ['stream_id','mapped_stream_id','video_id']) if (payload[key]) query.set(key, payload[key]);
+        for (const key of ['stream_id','mapped_stream_id','video_id','history_key']) if (payload[key]) query.set(key, payload[key]);
         window.open('/ground-calibration?' + query, '_blank', 'noopener');
       });
       const sb = $("start-button");

@@ -405,13 +405,20 @@ class DualViewRenderer:
         leg_ratio = card_data.get("leg_drive_ratio")
         seq_text = str(card_data.get("kinematic_sequence_text") or "未观测")
 
-        if speed_kmh is not None:
+        ground_state = card_data.get("racket_speed_ground_state")
+        if card_data.get("racket_speed_at_limit"):
+            speed_str = "est. at model limit"
+        elif speed_kmh is not None:
             if speed_px_s is not None:
                 speed_str = f"{speed_kmh:.1f} km/h ({speed_px_s:.0f}px/s)"
             else:
                 speed_str = f"{speed_kmh:.1f} km/h"
+            if ground_state == "eligible":
+                speed_str = "est. " + speed_str
         elif speed_px_s is not None:
-            speed_str = f"{speed_px_s:.0f} px/s (2D centre)"
+            speed_str = f"{speed_px_s:.0f} px/s" + (" (2D)" if ground_state else " (2D centre)")
+        elif ground_state:
+            speed_str = "N/A - no contact speed"
         else:
             speed_str = "N/A - uncalibrated"
 

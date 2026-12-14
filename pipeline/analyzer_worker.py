@@ -22,6 +22,9 @@ from video_overlay_primitives import draw_ball_outline
 def _attach_racket_observation(frame_record, data, observation, config):
     racket_list = data['racket']
     frame_record['racket_pose'] = observation
+    if config.get('speed_region'):
+        # Keep the lock even in a short replay slice with no successful crop.
+        frame_record['racket_speed_region'] = config['speed_region']
     frame_record['racket_selection_policy'] = config.get('selection_policy', 'mixed')
     frame_record['racket_selection_policy_version'] = config.get('selection_policy_version')
     frame_record['legacy_rackets'] = data.get('legacy_rackets', [])

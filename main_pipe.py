@@ -623,6 +623,14 @@ class MultiprocessPipeline:
             self.roi_profile, self.config, self.dual_view_manager, self.ground_reference,
             target_stream_id=self.stream_id,
         )
+        from racket_pose_regions import offline_speed_region
+        self.racket_pose_config.pop('speed_region', None)
+        speed_region = offline_speed_region(
+            self.racket_pose_config, self.session_metadata['camera_geometry'],
+            processing_mode=self.processing_mode, is_stream=self.is_stream_source)
+        if speed_region:
+            self.racket_pose_config['speed_region'] = speed_region
+            self.session_metadata['models']['racket_pose']['speed_region'] = speed_region
         print(
             f"🗂️ [Session] {self.session_id}"
             + (

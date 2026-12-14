@@ -100,13 +100,14 @@ def map_point_at_height(matrix, point, height_m=0.0, camera_height_m=2.4, camera
     P = C_xy + (P_ground - C_xy) * (1.0 - h / H_cam).
     """
     ground_pt = map_point(matrix, point)
-    h = float(height_m or 0.0)
-    cam_h = float(camera_height_m or 2.4)
-    if h <= 0.0 or cam_h <= h:
+    h, cam_h = finite_number(height_m), finite_number(camera_height_m)
+    if h is None or cam_h is None or not 0 <= h < cam_h:
+        raise ValueError('投影高度须非负且严格低于相机高度')
+    if h == 0.0:
         return ground_pt
-    scale = max(0.20, 1.0 - h / cam_h)
+    scale = 1.0 - h / cam_h
     cx, cy = camera_center_xy
-    return [round(cx + (ground_pt[0] - cx) * scale, 4), round(cy + (ground_pt[1] - cy) * scale, 4)]
+    return [cx + (ground_pt[0] - cx) * scale, cy + (ground_pt[1] - cy) * scale]
 
 
 
@@ -256,6 +257,13 @@ class GroundReference:
                                  [[0, length*i/10], [width, length*i/10]]):
                         lines.append([map_point(inverse, p) for p in pair])
                 self.overlay_geometry[view] = {'corners': geometry['points'], 'lines': lines}
+
+    @property
+    def paired_calibration(self):
+        """A valid front projection alone cannot align the mirror to the front."""
+        if self.reasons or not self.calibration['correspondence_confirmed']:
+            return None
+        return self.calibration if 'back' in self.calibration['views'] else None
 
     def observe(self, record):
         cal = self.calibration

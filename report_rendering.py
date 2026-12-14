@@ -37,7 +37,7 @@ def _image_speed_text(speed: Dict) -> str:
 
     contact, window, peak = (speed.get(k) for k in ("contact_px_s", "contact_window_px_s", "max_px_s"))
     if contact is not None:
-        text = f"{float(contact):.0f} px/s" + point("measurement_point")
+        text = f"候选触球帧 {float(contact):.0f} px/s" + point("measurement_point")
     elif window is not None:
         # Older exports recorded the contact point even for a different fallback sample.
         suffix = point("measurement_point") if "max_measurement_point" in speed else ""
@@ -46,7 +46,79 @@ def _image_speed_text(speed: Dict) -> str:
         text = "触球窗口无有效速度"
     if peak is not None:
         text += f" · 事件峰值 {float(peak):.0f} px/s" + point("max_measurement_point")
+        if type(speed.get("max_frame_id")) is int:
+            text += f" F{speed['max_frame_id']}"
+    if (speed.get('fixed_measurement_point') and type(speed.get('interval_count')) is int
+            and type(speed.get('sample_count')) is int):
+        point_name = "固定甜点" if speed['fixed_measurement_point'] == 'sweet_spot_7pt' else "固定拍框中心代理"
+        if speed.get('input_region_policy') == 'offline_front_sweet_spot_v1' and speed['fixed_measurement_point'] == 'sweet_spot_7pt':
+            point_name = "正面裁切 · 固定甜点"
+        text += f" · {point_name} · 有效 {speed['sample_count']}/{speed['interval_count']} 段"
+        excluded = sum(v for v in (speed.get('time_exclusions') or {}).values() if type(v) is int)
+        if excluded:
+            text += f" · 时间异常 {excluded} 段"
+        edges = speed.get('region_edge_frames')
+        if isinstance(edges, list) and speed.get('input_region_policy') == 'offline_front_sweet_spot_v1':
+            ids = [f"F{v}" for v in edges if type(v) is int]
+            if ids:
+                text += " · 候选框触及裁切边缘 · 请核对 " + "、".join(ids[:3]) + (" 等" if len(ids) > 3 else "")
+    elif speed.get('measurement_policy') == 'image_motion_v2_source_identity':
+        text += " · 历史算法 · 未筛查局部帧间隔，测量点可能变化"
     return text
+
+
+def _racket_speed_display(speed: Dict, ground: Optional[Dict] = None) -> Tuple[str, str]:
+    """Use the same evidence and labels in the live and standalone reports."""
+    status = speed.get("status")
+    state = speed.get("ground_calibration_state")
+    rejected = bool(ground and (ground.get("rejected_reasons") or ground.get("dimensions_measured") is False))
+    digest = speed.get("ground_calibration_sha256")
+    has_matrix = (isinstance(digest, str) and len(digest) == 64
+                  and all(c in "0123456789abcdef" for c in digest))
+    text = _image_speed_text(speed)
+    estimates = []
+    if (not rejected and has_matrix and state in (None, "eligible") and status in (
+            "homography_height_debiased", "ground_homography_calibrated", "homography_ground_calibrated")):
+        contact, peak = speed.get("contact_kmh"), speed.get("max_kmh")
+        if (speed.get("contact_px_s") is not None and type(contact) in (int, float)
+                and math.isfinite(contact) and contact >= 0):
+            value = "达到模型上限" if speed.get("contact_kmh_at_limit") else f"约 {contact:.1f} km/h"
+            estimates.append("候选触球帧" + value)
+        if type(peak) in (int, float) and math.isfinite(peak) and peak >= 0:
+            value = "达到模型上限" if speed.get("max_kmh_at_limit") else f"约 {peak:.1f} km/h"
+            frame = speed.get("max_kmh_frame_id")
+            point = {"sweet_spot_7pt": "甜点", "head_top_7pt": "拍头顶点",
+                     "raw_racket_box_center": "拍框中心"}.get(str(speed.get("max_kmh_measurement_point")))
+            estimates.append(f"事件峰值{value}" + (f"（{point}）" if point else "")
+                             + (f" F{frame}" if type(frame) is int else ""))
+    if estimates:
+        note = "球拍几何估算 · " + " · ".join(estimates) + " · 未独立验证"
+        geometry = speed.get("max_kmh_geometry_assumptions") or speed.get("geometry_assumptions") or {}
+        if geometry.get("height_source") == "assumed_same_height":
+            note += f"（假设相机高 {geometry.get('camera_height_m')} m、测量点等高 {geometry.get('racket_height_m')} m）"
+        if speed.get("contact_px_s") is None and speed.get("contact_time_basis") == "racket_identity_changed":
+            note += "。候选触球帧与前一帧的球拍或测量点不一致，无法计算该帧速度。"
+    elif not rejected and state == 'projection_model_inconsistent':
+        note = "已载入地面标定，四角与假设相机模型不符，无法估算 km/h"
+    elif not rejected and state == 'outside_calibrated_footprint':
+        note = "测量点超出该高度对应的标定范围，无法估算 km/h"
+    elif not rejected and state in ('inconsistent_projection_height', 'invalid_projection_height',
+                                   'missing_projection_height'):
+        note = "测量点高度不满足等高投影条件，无法估算 km/h"
+    elif rejected or (state and state not in ("eligible", "uncalibrated")):
+        note = "标定或投影条件不满足，无法估算 km/h"
+    elif has_matrix or ground:
+        note = "已载入地面标定，本拍无有效的投影速度"
+    elif state == "uncalibrated" or (state is None and status == "uncalibrated"):
+        note = "本场分析未使用地面标定，无法估算 km/h"
+    elif state or status:
+        note = "标定或投影条件不满足，无法估算 km/h"
+    else:
+        note = "缺少标定记录 · km/h 未标定"
+    outside = speed.get('outside_footprint_count')
+    if type(outside) is int and outside > 0 and state != 'outside_calibrated_footprint':
+        note += f"。另有 {outside} 段超出该高度对应的标定范围"
+    return "球拍测量点像素速度", text + "<br><small>" + html.escape(note) + "</small>"
 
 
 @lru_cache(maxsize=1)
@@ -204,7 +276,6 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
         max_px_s = rkt.get("max_px_s")
         contact_kmh = rkt.get("contact_kmh") if rkt.get("contact_kmh") is not None else rkt.get("contact_speed_kmh")
         max_kmh = rkt.get("max_kmh") if rkt.get("max_kmh") is not None else rkt.get("max_speed_kmh")
-        speed_status = rkt.get("status", "uncalibrated")
         brush_angle = brush.get("low_to_high_angle_deg") if brush.get("low_to_high_angle_deg") is not None else brush.get("angle_deg")
         drop_ratio = brush.get("drop_depth_ratio")
         stance_type = stc.get("stance_type") or stc.get("value")
@@ -215,39 +286,7 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
             brush_angle, drop_ratio, stance_type, leg_ratio])
         telemetry_html = ""
         if has_telemetry:
-            if speed_status == "homography_height_debiased":
-                speed_label = "球拍速度估计 (km/h · 几何换算)"
-                val_parts = []
-                if contact_kmh is not None:
-                    val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-                if max_kmh is not None:
-                    val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-                kmh_text = " · ".join(val_parts) if val_parts else "已标定"
-                if contact_px_s is not None:
-                    kmh_text += f' <span style="font-size:10px;color:#059669;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证] (像面 {float(contact_px_s):.0f} px/s)</span>'
-                else:
-                    kmh_text += ' <span style="font-size:10px;color:#059669;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证]</span>'
-            elif speed_status in ("ground_homography_calibrated", "homography_ground_calibrated"):
-                speed_label = "球拍物理估速 (km/h · 地面投影)"
-                val_parts = []
-                if contact_kmh is not None:
-                    val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-                if max_kmh is not None:
-                    val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-                kmh_text = " · ".join(val_parts) if val_parts else "已标定"
-                if contact_px_s is not None:
-                    kmh_text += f' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (像面 {float(contact_px_s):.0f} px/s · 建议核验站位高度)</span>'
-                else:
-                    kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
-            elif "degraded" in speed_status:
-                speed_label = "球拍像面像素速度 (单应性已自动降级)"
-                kmh_text = _image_speed_text(rkt)
-                kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
-            else:
-                speed_label = "球拍测量点像素速度 (未标定)"
-                kmh_text = _image_speed_text(rkt)
-                kmh_text += ' <span style="font-size:10px;color:#dc2626;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
-
+            speed_label, speed_text = _racket_speed_display(rkt, event.get("ground_reference"))
             if brush_angle is not None:
                 brush_text = f"{float(brush_angle):+.1f}°"
             else:
@@ -271,7 +310,7 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
                 stance_text += " · 平立击球 · 无显著下蹲蓄力 (上移极微)"
             telemetry_html = f"""
             <div class="telemetry-grid">
-              <div class="telem-item"><span class="telem-label">{html.escape(speed_label)}</span><strong class="telem-val">{kmh_text}</strong></div>
+              <div class="telem-item"><span class="telem-label">{html.escape(speed_label)}</span><strong class="telem-val">{speed_text}</strong></div>
               <div class="telem-item"><span class="telem-label">球拍像面轨迹与上升比</span><strong class="telem-val">{html.escape(brush_text)}</strong></div>
               <div class="telem-item"><span class="telem-label">足部连线倾角与髋部上移比</span><strong class="telem-val">{html.escape(stance_text)}</strong></div>
             </div>
@@ -710,43 +749,7 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         def qualified(section: Dict, field: str) -> Any:
             return display_value(section, field) if section.get('measurement_evidence') else None
 
-        contact_px_s = rkt.get('contact_px_s')
-        contact_kmh = rkt.get('contact_kmh') if rkt.get('contact_kmh') is not None else rkt.get('contact_speed_kmh')
-        max_kmh = rkt.get('max_kmh') if rkt.get('max_kmh') is not None else rkt.get('max_speed_kmh')
-        speed_status = rkt.get('status', 'uncalibrated')
-
-        if speed_status == 'homography_height_debiased':
-            speed_label = '球拍速度估计 (km/h · 几何换算)'
-            val_parts = []
-            if contact_kmh is not None:
-                val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-            if max_kmh is not None:
-                val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-            speed_text = ' · '.join(val_parts) if val_parts else '已标定'
-            if contact_px_s is not None:
-                speed_text += f' <span style="font-size:10px;color:#34d399;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证] (像面 {float(contact_px_s):.0f} px/s)</span>'
-            else:
-                speed_text += ' <span style="font-size:10px;color:#34d399;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证]</span>'
-        elif speed_status in ('ground_homography_calibrated', 'homography_ground_calibrated'):
-            speed_label = '球拍物理估速 (km/h · 地面投影)'
-            val_parts = []
-            if contact_kmh is not None:
-                val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-            if max_kmh is not None:
-                val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-            speed_text = ' · '.join(val_parts) if val_parts else '已标定'
-            if contact_px_s is not None:
-                speed_text += f' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (像面 {float(contact_px_s):.0f} px/s · 建议核验站位高度)</span>'
-            else:
-                speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
-        elif "degraded" in speed_status:
-            speed_label = "球拍像面像素速度 (单应性已自动降级)"
-            speed_text = _image_speed_text(rkt)
-            speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
-        else:
-            speed_label = '球拍测量点像素速度 (未标定)'
-            speed_text = _image_speed_text(rkt)
-            speed_text += ' <span style="font-size:10px;color:#f87171;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
+        speed_label, speed_text = _racket_speed_display(rkt, event.get("ground_reference"))
 
         brush_angle = qualified(brush, 'low_to_high_angle_deg')
         drop_ratio = qualified(brush, 'drop_depth_ratio')

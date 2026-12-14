@@ -34,6 +34,7 @@ import numpy as np
 import yaml
 
 from analysis_data_contracts import generate_session_id
+from racket_projection import projection_audit
 from calibrate_roi import capture_calibration_frame
 from control_panel import mirror_context
 from manual_review_workflow import (
@@ -524,22 +525,34 @@ class LocalPipelineController:
     def ground_info(self, payload):
         _, binding = self._ground_binding(payload)
         with self._lock:
-            resolved = self._resolve_ground_calibration(binding)
-        return {'binding': binding, **resolved}
+            resolved = self._resolve_ground_calibration(binding, historical=bool(payload.get('history_key')))
+        return {'binding': binding, **resolved, 'projection_audit': projection_audit(resolved['calibration'])}
 
     def _ground_camera_binding(self, stream_id):
         from ground_calibration_store import source_binding
         stream = self._stream(stream_id)
         return source_binding(stream['source'], stream_id)
 
-    def _resolve_ground_calibration(self, binding):
+    def _resolve_ground_calibration(self, binding, *, historical=False):
         from ground_calibration_store import GroundCalibrationStore
         from ground_camera_profiles import GroundCameraProfiles
         profiles = GroundCameraProfiles(self.workspace)
+        skipped_shared = False
         if profiles.directory.exists() and any(s['stream_id'] == binding['stream_id'] for s in self.streams):
             resolved = profiles.resolve(binding, self._ground_camera_binding(binding['stream_id']))
-            if resolved is not None: return resolved
-        return {'calibration': GroundCalibrationStore(self.workspace).load(binding), 'application': None}
+            if resolved is not None:
+                # A historical ROI can predate a camera move. Compare the original
+                # binding, not the copy that resolve() has rebound to this upload.
+                if (not historical or binding['kind'] != 'video_sha256'
+                        or resolved['application']['source_calibration_binding'] == binding):
+                    return resolved
+                skipped_shared = True
+        calibration = GroundCalibrationStore(self.workspace).load(binding)
+        result = {'calibration': calibration, 'application': None}
+        if skipped_shared and calibration is None:
+            result['calibration_unavailable_reason'] = (
+                '已选历史机位，当前视频与共享标定来源不同，未沿用共享四角。请核对本片四角并保存')
+        return result
 
     def import_ground_camera_profile(self, payload):
         from ground_camera_profiles import GroundCameraProfiles
@@ -549,11 +562,11 @@ class LocalPipelineController:
         with self._lock:
             binding = self._ground_camera_binding(target)
             profile = GroundCameraProfiles(self.workspace).save(payload.get('calibration'), binding)
-        return {'profile': profile, 'message': '已应用为机位共享标定；下次分析使用。仅用于该机位实时输入及明确绑定该机位的同尺寸视频。'}
+        return {'profile': profile, 'projection_audit': projection_audit(profile['source_calibration']),
+                'message': '已保存机位共享标定。下次分析按机位和原图匹配，已有结果保持不变。'}
 
     def ground_preview(self, payload):
         import base64
-        from ground_calibration_store import GroundCalibrationStore
         source, binding = self._ground_binding(payload)
         config = yaml.safe_load(self.config_path.read_text(encoding='utf-8')) or {}
         frame = capture_calibration_frame(source, config, warmup_frames=3)
@@ -568,14 +581,15 @@ class LocalPipelineController:
             self._ground_contexts[nonce] = {'binding': binding, 'image_size': [width, height]}
             while len(self._ground_contexts) > 20:
                 self._ground_contexts.pop(next(iter(self._ground_contexts)))
-            resolved = self._resolve_ground_calibration(binding)
+            resolved = self._resolve_ground_calibration(binding, historical=bool(payload.get('history_key')))
             document = resolved['calibration']
-            reason = None
+            reason = resolved.get('calibration_unavailable_reason')
             if document and document['image_size'] != [width, height]:
                 document = None
                 reason = '标定原图尺寸不同，不能自动缩放；请重新核对当前机位四角'
         return {'context_id': nonce, 'binding': binding, 'image_size': [width, height],
                 'image_base64': base64.b64encode(encoded).decode(), 'calibration': document,
+                'projection_audit': projection_audit(document),
                 'application': resolved['application'], 'calibration_unavailable_reason': reason}
 
     def save_ground_calibration(self, payload, *, check_only=False):
@@ -592,9 +606,11 @@ class LocalPipelineController:
             if document['image_size'] != context['image_size']:
                 raise ValueError('标定原图尺寸不匹配')
             if check_only:
-                return {'check_points': document['check_points'], 'accuracy_validated': False}
+                return {'check_points': document['check_points'], 'accuracy_validated': False,
+                        'projection_audit': projection_audit(document)}
             result = GroundCalibrationStore(self.workspace).save(document, binding)
-        return {'calibration': result, 'message': '已保存独立标定版本；下次分析加载。着地与准确性仍待核验。'}
+        return {'calibration': result, 'projection_audit': projection_audit(result),
+                'message': '已保存独立标定版本。下次分析加载，着地与准确性仍待核验。'}
 
     def _resolve_pose_model_path(self, pose_model: str, config: Dict[str, Any]) -> str:
         if pose_model == "configured":
@@ -747,10 +763,7 @@ class LocalPipelineController:
                     binding = source_binding(source, ground_stream_id)
                 if source_stamp:
                     ground_binding = binding_key, binding
-                if historical:
-                    resolved["calibration"] = store.load(binding)
-                else:
-                    resolved = self._resolve_ground_calibration(binding)
+                resolved = self._resolve_ground_calibration(binding, historical=bool(historical))
             config['ground_reference'] = ({**resolved,
                                          'context_stream_id': ground_stream_id}
                                         if resolved['calibration'] is not None else {})

@@ -11,9 +11,12 @@ def speed_contract(event):
     speed = extended.get('racket_head_speed') or event.get('racket_speed') or {}
     if not isinstance(speed, dict):
         speed = {}
-    return {key: speed.get(key) for key in (
+    contract = {key: speed.get(key) for key in (
         'measurement_policy', 'status', 'observability', 'contact_time_basis',
         'geometry_assumptions', 'ground_calibration_sha256', 'measurement_point')}
+    if 'input_region' in speed:
+        contract.update(input_region=speed['input_region'], input_region_policy=speed.get('input_region_policy'))
+    return contract
 
 
 def build_speed_trend(series, baseline, recent, *, overlapping, compatible, camera_shifted):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import shutil
+import re
 import sys
 import threading
 import time
@@ -209,8 +209,16 @@ def create_handler(controller: LocalPipelineController):
                         self.send_error(HTTPStatus.FORBIDDEN)
                         return
                     from urllib.parse import parse_qs, urlsplit
-                    sid = parse_qs(urlsplit(self.path).query).get("session_id", [""])[0]
-                    video, times = controller.review_center.source(sid)
+                    params = parse_qs(urlsplit(self.path).query)
+                    sid = params.get("session_id", [""])[0]
+                    media = params.get("media", ["source"])[0]
+                    event_id = params.get("event_id", [None])[0]
+                    if media == "clip" and path.endswith("/timeline"):
+                        raise ValueError("直播片段没有逐帧时间轴")
+                    if event_id is not None and not event_id.isdecimal():
+                        raise ValueError("无效动作编号")
+                    video, times = controller.review_center.source(
+                        sid, media=media, event_id=int(event_id) if event_id is not None else None)
                     if path.endswith("/video"):
                         self._send_file(video, no_cache=True, head_only=head_only)
                     else:
@@ -455,6 +463,9 @@ def create_handler(controller: LocalPipelineController):
                         self._send_file(artifact, head_only=head_only)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Seeking cancels the previous browser range request. Its response is already closed.
+                self.close_connection = True
             except (ValueError, RuntimeError, OSError) as exc:
                 self._send_json(
                     {"error": str(exc)},
@@ -707,42 +718,27 @@ def create_handler(controller: LocalPipelineController):
             if resolved_type in ("text/css", "text/javascript", "text/html"):
                 resolved_type = f"{resolved_type}; charset=utf-8"
             file_size = path.stat().st_size
-            range_header = self.headers.get("Range")
-            if range_header and range_header.startswith("bytes="):
-                try:
-                    ranges = range_header[6:].split("-", 1)
-                    start = int(ranges[0]) if ranges[0] else 0
-                    end = int(ranges[1]) if ranges[1] else file_size - 1
-                    end = min(end, file_size - 1)
-                    if start > end or start >= file_size:
-                        self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.end_headers()
-                        return
-                    length = end - start + 1
-                    chunk = b""
-                    if not head_only:
-                        with path.open("rb") as f:
-                            f.seek(start)
-                            chunk = f.read(length)
-                    self.send_response(int(HTTPStatus.PARTIAL_CONTENT))
-                    self.send_header("Content-Type", resolved_type)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Content-Length", str(length))
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    if no_cache:
-                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            start, end = 0, file_size - 1
+            requested = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            if requested:
+                first, last = requested.groups()
+                if first:
+                    start = int(first)
+                    if last:
+                        end = min(end, int(last))
+                else:
+                    start = max(0, file_size - int(last or 0))
+                if start > end:
+                    self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
+                    self.send_header("Content-Range", f"bytes */{file_size}")
                     self.end_headers()
-                    if not head_only:
-                        self.wfile.write(chunk)
                     return
-                except Exception:
-                    pass
-
-            self.send_response(int(HTTPStatus.OK))
+            length = end - start + 1
+            self.send_response(int(HTTPStatus.PARTIAL_CONTENT if requested else HTTPStatus.OK))
+            if requested:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.send_header("Content-Type", resolved_type)
-            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -754,8 +750,15 @@ def create_handler(controller: LocalPipelineController):
             self.end_headers()
             if not head_only:
                 with path.open("rb") as f:
-                    shutil.copyfileobj(f, self.wfile)
-
+                    f.seek(start)
+                    # Browsers often ask for the entire remaining movie, then seek again.
+                    while length:
+                        chunk = f.read(min(length, 256 * 1024))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        length -= len(chunk)
 
         def _send_bytes(
             self,

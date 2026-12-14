@@ -8,7 +8,14 @@ body{margin:0;background:#09111b;color:#e7eff8;font:16px/1.6 system-ui,sans-seri
 </style></head><body><main>
 <h1>地面四点标定与双视角参考</h1><p>正面 A → B → C → D 对应原点、宽方向、对角、长方向。镜中 A′–D′ 必须对应同一组实体角点，保留实体顺序。仅使用地面上的参照点。</p>
 <section><div class="row"><label>输入机位 <select id="stream"></select></label><label>本地视频绑定机位 <select id="mapped"><option value="">未绑定</option></select></label><label>选择视频 <input id="video" type="file" accept=".mp4,.mov,.mkv,.avi,.webm,.m4v"></label><button id="preview">加载当前原图</button><a href="/">返回 Analyzer</a></div><p id="status" class="status" role="status" aria-live="polite">正在加载机位列表…</p></section>
-<details class="optional"><summary>从 JSON 导入共享机位标定</summary><section><div class="row"><label>目标机位 <select id="profile-target"></select></label><label>选择机位标定 JSON <input id="profile-file" type="file" accept=".json,application/json"></label><button id="profile-apply" disabled>应用 JSON 为机位标定</button></div><p class="note">保留 JSON 的四角、尺寸和确认状态。共享标定优先用于该机位实时输入及明确绑定该机位的同尺寸视频；不同机位、分辨率、裁剪或移动后的画面需重新标定。</p><p id="profile-result" class="status" role="status" aria-live="polite"></p></section></details>
+<section><div class="row"><strong>球拍速度换算</strong><button type="button" id="projection-check" disabled>检查拍速几何</button></div>
+<p id="projection-status" class="status" role="status"></p>
+<p class="note">仅检查正面四角与假设相机模型是否相容。无需独立检查点，不保存草稿。改变机位、变焦或裁剪后，请重新标定。</p></section>
+<details class="optional"><summary>从 JSON 导入共享机位标定</summary><section>
+<p class="note">首次标定无需 JSON。加载当前原图，依次选取正面 A–D，填入实测宽长，核对机位后保存。已有标定可从本页底部导出 JSON。</p>
+<div class="row"><label>目标机位 <select id="profile-target"></select></label><label>选择机位标定 JSON <input id="profile-file" type="file" accept=".json,application/json"></label><button id="profile-apply" disabled>应用 JSON 为机位标定</button></div>
+<p class="note">导入保留原有确认状态。共享标定用于该机位实时输入和明确绑定的同尺寸视频。选用历史机位时，只自动复用同一原片的标定。镜头移动、变焦或画面裁剪后请重新标定。</p>
+<p id="profile-result" class="status" role="status" aria-live="polite"></p></section></details>
 <section><div class="row"><button id="lane2">载入球道 2 参考</button><label>导入 Vision / Analyzer 标定 <input id="import" type="file" accept=".json,application/json"></label><label><input id="rescale" type="checkbox">允许等比例换算原图尺寸</label></div><p class="note">球道 2 已实测 3.3×4.8 米。旧角点仅作参考；加载当前原图后核对。改变输入或导入参考会撤销机位与角点对应确认。</p>
 <div class="row"><label>AB 宽 / 米 <input id="width" type="number" min="0.1" step="0.01"></label><label>AD 长 / 米 <input id="length" type="number" min="0.1" step="0.01"></label><label><input id="measured" type="checkbox">宽长已实测</label></div></section>
 <section><div class="row"><label>编辑视角 <select id="view"><option value="front">正面 A–D</option><option value="back">镜中 A′–D′</option></select></label><label>调整角点 <select id="corner"><option value="0">A / A′</option><option value="1">B / B′</option><option value="2">C / C′</option><option value="3">D / D′</option></select></label><button id="reset">重选当前视角</button><button id="undo">撤销角点修改</button></div><p class="note">点击依次选四角；完成后拖动角点或点击空处调整所选角。方向键微调 1 原图像素，Shift 为 10 像素。页面使用冻结原图，不写入 ROI。</p><canvas id="image" tabindex="0" aria-label="地面四角原图选点"></canvas><p id="corners" class="corners"></p>
@@ -29,7 +36,14 @@ let token='', videoId=query.get('video_id')||'', context=null, previewImage=null
 let origin={kind:'manual_points'}, inputGeneration=0;
 let profileCandidate=null;
 function invalidate(){ groundChecks.clear(); $('geometry').checked=false; $('paired').checked=false; $('result').textContent=''; }
-function selection(){return {stream_id:$('stream').value,mapped_stream_id:$('mapped').value,video_id:videoId};}
+function selection(){
+ const input={stream_id:$('stream').value,mapped_stream_id:$('mapped').value,video_id:videoId};
+ if(input.stream_id==='local_video' && input.video_id===query.get('video_id') &&
+    input.mapped_stream_id===query.get('mapped_stream_id') && query.has('history_key')){
+  input.history_key=query.get('history_key');
+ }
+ return input;
+}
 async function request(path,payload){const response=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Control-Token':token},body:JSON.stringify(payload)});const value=await response.json();if(!response.ok)throw Error(value.message||value.error||'请求失败');return value;}
 function saveHistory(){history.push({draft:structuredClone(draft),origin:structuredClone(origin),width:$('width').value,length:$('length').value,measured:$('measured').checked,checks:$('checks').value});if(history.length>50)history.shift();invalidate();}
 function pointsForView(){return draft[$('view').value];}
@@ -82,7 +96,48 @@ function exportDocument(){
 }
 function inputChanged(){inputGeneration++;context=null;previewImage=null;draft={front:[],back:[]};history=[];origin={kind:'manual_points'};$('save-scope').value='input';$('width').value='';$('length').value='';$('measured').checked=false;$('checks').value='[]';invalidate();$('save').disabled=true;$('export').disabled=true;$('status').textContent='输入改变，请重新加载原图。';draw();}
 $('stream').onchange=inputChanged;$('mapped').onchange=inputChanged;
-$('preview').onclick=async()=>{const generation=++inputGeneration;$('preview').disabled=true;try{const next=await request('/api/ground/preview',selection());const image=new Image();image.src='data:image/jpeg;base64,'+next.image_base64;await image.decode();if(generation!==inputGeneration)return;context=next;previewImage=image;$('image').width=next.image_size[0];$('image').height=next.image_size[1];$('image').style.setProperty('--image-ratio',next.image_size[0]/next.image_size[1]);draft={front:[],back:[]};history=[];invalidate();$('checks').value='[]';$('width').value='';$('length').value='';$('measured').checked=false;origin={kind:'manual_points'};$('save-scope').value=next.application?.scope==='camera_profile'?'camera_profile':'input';if(next.calibration){const c=next.calibration;draft={front:c.views.front.points,back:c.views.back?.points||[]};$('width').value=c.width_m;$('length').value=c.length_m;$('measured').checked=c.dimensions_measured;$('geometry').checked=c.camera_geometry_confirmed;$('paired').checked=c.correspondence_confirmed;$('checks').value=JSON.stringify(c.check_points.map(({view,image,world_m})=>({view,image,world_m})));origin=c.reference_origin||{kind:'manual_points'};}$('status').textContent=`原图 ${next.image_size.join('×')}；${next.calibration?(next.application?.scope==='camera_profile'?'已加载绑定机位共享标定':'已载入当前输入保存版本'):(next.calibration_unavailable_reason||'尚无该输入的标定')}。`;groundChecks.showErrors(next.calibration?.check_points||[]);}catch(e){$('status').textContent=e.message;}finally{$('preview').disabled=false;}};
+function previewStatus(next,input){
+ const parts=['原图 '+next.image_size.join('×')];
+ if(input.history_key)parts.push('历史机位 '+input.history_key.slice(0,8));
+ if(!next.calibration)parts.push(next.calibration_unavailable_reason||'尚无该输入的标定');
+ else{
+  const shared=next.application?.scope==='camera_profile', c=next.calibration;
+  const version=shared?next.application.profile_id:c.calibration_id;
+  parts.push((shared?'已加载绑定机位共享标定':'已载入当前输入保存版本')+' '+version.slice(0,8));
+  parts.push(c.camera_geometry_confirmed?'正面机位已确认':'正面机位待核对');
+  if(!c.dimensions_measured)parts.push('宽长待实测');
+  if(c.views.back)parts.push(c.correspondence_confirmed?'镜中对应已确认':'镜中对应待核对');
+ }
+ return parts.join(' · ')+'。';
+}
+$('preview').onclick=async()=>{
+ const generation=++inputGeneration,input=selection();
+ $('preview').disabled=true;
+ try{
+  const next=await request('/api/ground/preview',input);
+  const image=new Image();image.src='data:image/jpeg;base64,'+next.image_base64;
+  await image.decode();
+  if(generation!==inputGeneration)return;
+  context=next;previewImage=image;
+  $('image').width=next.image_size[0];$('image').height=next.image_size[1];
+  $('image').style.setProperty('--image-ratio',next.image_size[0]/next.image_size[1]);
+  draft={front:[],back:[]};history=[];invalidate();$('checks').value='[]';
+  $('width').value='';$('length').value='';$('measured').checked=false;origin={kind:'manual_points'};
+  $('save-scope').value=next.application?.scope==='camera_profile'?'camera_profile':'input';
+  if(next.calibration){
+   const c=next.calibration;
+   draft={front:c.views.front.points,back:c.views.back?.points||[]};
+   $('width').value=c.width_m;$('length').value=c.length_m;
+   $('measured').checked=c.dimensions_measured;$('geometry').checked=c.camera_geometry_confirmed;
+   $('paired').checked=c.correspondence_confirmed;
+   $('checks').value=JSON.stringify(c.check_points.map(({view,image,world_m})=>({view,image,world_m})));
+   origin=c.reference_origin||{kind:'manual_points'};
+  }
+  $('status').textContent=previewStatus(next,input);
+  groundChecks.showErrors(next.calibration?.check_points||[],next.projection_audit);
+ }catch(e){if(generation===inputGeneration)$('status').textContent=e.message;}
+ finally{$('preview').disabled=false;}
+};
 $('lane2').onclick=async()=>{const generation=inputGeneration;try{const response=await fetch('/api/ground/lane2-reference');if(!response.ok)throw Error('球道2参考不可用');const value=await response.json();if(generation===inputGeneration)importReference(value);}catch(e){$('result').textContent=e.message;}};
 $('import').onchange=async()=>{const generation=inputGeneration;try{const file=$('import').files[0];if(!file)return;if(file.size>1024*1024)throw Error('标定文件过大');const raw=await file.text();const value=JSON.parse(raw);const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(raw)))).map(v=>v.toString(16).padStart(2,'0')).join('');if(generation===inputGeneration)importReference(value,hash);}catch(e){$('result').textContent=e.message;}finally{$('import').value='';}};
 $('video').onchange=async()=>{try{const file=$('video').files[0];if(!file)return;inputChanged();videoId='';const generation=inputGeneration;const response=await fetch('/api/video/upload',{method:'POST',headers:{'X-Control-Token':token,'X-Video-Suffix':'.'+file.name.split('.').pop().toLowerCase()},body:file});const value=await response.json();if(generation!==inputGeneration)return;if(!response.ok)throw Error(value.error||'视频上传失败');videoId=value.video_id;$('stream').value='local_video';$('status').textContent='视频已上传，请加载原图。';}catch(e){$('status').textContent=e.message;}};
@@ -107,13 +162,13 @@ $('save').onclick=async()=>{
   let unchanged=false;
   try{unchanged=JSON.stringify(calibration)===JSON.stringify(exportDocument());}catch{}
   if(!unchanged){$('result').textContent='已保存前一版，当前草稿仍有改动。';return;}
-  groundChecks.showErrors(saved.check_points);
+  groundChecks.showErrors(saved.check_points,value.projection_audit);
   $('result').textContent=value.message+' 版本 '+(value.profile?.profile_id||saved.calibration_id).slice(0,8)+'。';
  }catch(e){if(context===current)$('result').textContent='保存失败，'+e.message;}
  finally{if(context===current)$('save').disabled=!context||draft.front.length!==4;}
 };
 $('profile-file').onchange=async()=>{profileCandidate=null;$('profile-apply').disabled=true;try{const file=$('profile-file').files[0];if(!file)return;if(file.size>1024*1024)throw Error('标定文件过大');const candidate=JSON.parse(await file.text());if(candidate?.schema!=='tennis.ground-calibration.v1')throw Error('请选择 Analyzer 导出的标定 JSON');profileCandidate=candidate;$('profile-apply').disabled=false;$('profile-result').textContent=`待应用 ${file.name}；尺寸 ${candidate.width_m}×${candidate.length_m} 米，原图 ${candidate.image_size?.join('×')}。`;}catch(e){$('profile-result').textContent=e.message;}};
-$('profile-apply').onclick=async()=>{if(!profileCandidate)return;$('profile-apply').disabled=true;try{const value=await request('/api/ground/profile/import',{target_stream_id:$('profile-target').value,calibration:profileCandidate});try{localStorage.setItem('tennis-ground-saved',String(Date.now()));}catch{}$('profile-result').textContent=value.message+` 版本 ${value.profile.profile_id.slice(0,12)}；镜中对应${value.profile.source_calibration.correspondence_confirmed?'已确认':'待确认'}。请重新加载当前原图查看。`;}catch(e){$('profile-result').textContent='应用失败：'+e.message;}finally{$('profile-apply').disabled=!profileCandidate;}};
+$('profile-apply').onclick=async()=>{if(!profileCandidate)return;$('profile-apply').disabled=true;try{const value=await request('/api/ground/profile/import',{target_stream_id:$('profile-target').value,calibration:profileCandidate});try{localStorage.setItem('tennis-ground-saved',String(Date.now()));}catch{}$('profile-result').textContent=value.message+` 版本 ${value.profile.profile_id.slice(0,8)}，正面机位${value.profile.source_calibration.camera_geometry_confirmed?'已确认':'待核对'}，宽长${value.profile.source_calibration.dimensions_measured?'已实测':'待实测'}，镜中对应${value.profile.source_calibration.correspondence_confirmed?'已确认':'待确认'}。请重新加载当前原图查看。`+(value.projection_audit?groundChecks.projectionText(value.projection_audit):'');}catch(e){$('profile-result').textContent='应用失败：'+e.message;}finally{$('profile-apply').disabled=!profileCandidate;}};
 $('export').onclick=()=>{try{const calibration=exportDocument();const url=URL.createObjectURL(new Blob([JSON.stringify(calibration,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='analyzer_ground_calibration.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(e){$('result').textContent=e.message;}};
 (async()=>{try{const response=await fetch('/api/config');if(!response.ok)throw Error('机位列表不可用');const config=await response.json();token=config.token;for(const stream of config.streams){if(stream.stream_id==='custom_stream')continue;const option=document.createElement('option');option.value=stream.stream_id;option.textContent=stream.label;$('stream').append(option);if(stream.stream_id!=='local_video'){$('mapped').append(option.cloneNode(true));$('profile-target').append(option.cloneNode(true));}}if(!$('stream').querySelector('[value="local_video"]')){const option=document.createElement('option');option.value='local_video';option.textContent='本地视频';$('stream').append(option);}$('stream').value=query.get('stream_id')||config.defaults.stream_id;$('mapped').value=query.get('mapped_stream_id')||'';$('profile-target').value=query.get('mapped_stream_id')||query.get('stream_id')||config.defaults.stream_id;$('status').textContent='请选择输入并加载原图。';}catch(e){$('status').textContent=e.message;}})();
 </script></body></html>

@@ -30,23 +30,45 @@ def manifest_path(directory):
     return manifests[0]
 
 
-def read_session(directory):
-    paths = discover_session_paths(directory)
-    manifest = _load_json(manifest_path(directory))
-    doc = _load_json(paths['events'])
-    session = doc['session']
-    if (manifest.get('status') != 'completed' or session['session_id'] != directory.name
-            or manifest['session']['session_id'] != directory.name
-            or manifest['session'].get('source') != session['source']):
-        raise ValueError('录像尚未完成或会话来源不一致')
-    if (not geometry_key(manifest) or manifest['session'].get('camera_geometry') != session.get('camera_geometry')
-            or manifest['session'].get('stream_id') != session.get('stream_id')):
+LIVE_REVIEW_REASON = '直播回放仅供本机查看。Astra 复核需要上传带原始时间戳的录像并绑定拍摄机位。'
+
+
+def check_session_identity(directory, manifest, session):
+    recorded = manifest.get('session') or {}
+    capture = manifest.get('capture') or {}
+    if (not session.get('source') or session.get('session_id') != directory.name
+            or recorded.get('session_id') != directory.name
+            or recorded.get('source') != session['source']
+            or capture.get('source', session['source']) != session['source']):
+        raise ValueError('录像证据清单与事件的会话来源不一致')
+    if (recorded.get('camera_geometry') != session.get('camera_geometry')
+            or recorded.get('stream_id') != session.get('stream_id')):
+        raise ValueError('录像证据清单与事件的机位或标定版本不一致')
+
+
+def upload_video(directory, manifest, session):
+    """Cheap eligibility check. read_session still verifies all digests and the source clock."""
+    check_session_identity(directory, manifest, session)
+    if (manifest.get('capture') or {}).get('source_kind') == 'stream':
+        raise ValueError(LIVE_REVIEW_REASON)
+    if manifest.get('status') != 'completed':
+        raise ValueError('本地录像分析尚未完成，请使用已完整分析的原片')
+    if not geometry_key(manifest):
         raise ValueError('机位未匹配或标定版本不一致，请绑定真实拍摄机位后重新分析')
     # Only the selected panel upload can leave the workstation. Never follow arbitrary paths.
     uploads = directory.parents[2] / 'control_uploads'
     video = Path(session['source']).resolve()
-    if video.parent != uploads.resolve() or not video.is_file():
+    if (video.parent != uploads.resolve() or not video.is_file()
+            or sum(a.get('role') == 'source_video' for a in manifest['artifacts']) != 1):
         raise ValueError('仅支持控制台上传且保留原片的本地录像')
+    return video
+
+
+def read_session(directory):
+    paths = discover_session_paths(directory)
+    manifest = _load_json(manifest_path(directory))
+    doc = _load_json(paths['events'])
+    video = upload_video(directory, manifest, doc['session'])
     checks = {'source_video': video, 'frame_journal': paths['frames'], 'event_snapshot': paths['events']}
     for role, path in checks.items():
         items = [a for a in manifest['artifacts'] if a.get('role') == role]
