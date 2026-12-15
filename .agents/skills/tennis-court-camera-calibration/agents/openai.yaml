@@ -1,0 +1,4 @@
+interface:
+  display_name: "网球球道相机与镜面标定"
+  short_description: "标定网球球道相机与镜面，按离线录像拍摄时间追溯撞击前后的校准版本"
+  default_prompt: "使用 $tennis-court-camera-calibration 核对机位与离线录像拍摄时间，追溯实际标定和适用候选，标出疑似撞击或视角变化的时段。"
