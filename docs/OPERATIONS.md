@@ -1,6 +1,6 @@
 # 本地运行与运维手册
 
-更新：2026-10-20；当前正式版为[640 Shadow stable](releases/640-shadow-stable-20261019.md)，性能收据绑定`0b5f4e5`；本文是发布后文档同步。运行前阅读 [系统设计](SYSTEM_DESIGN.md) 与 [需求基线](REQUIREMENTS_BASELINE.md)。
+三维功能及验证范围见[本次版本总结](PROJECT_REVIEW_20261230.md)。[640 Shadow 正式版](releases/640-shadow-stable-20261019.md)的性能记录对应 `0b5f4e5`。运行前阅读[系统设计](SYSTEM_DESIGN.md)与[需求基线](REQUIREMENTS_BASELINE.md)。
 
 ## 1. 环境与启动检查
 
@@ -22,7 +22,7 @@ venv_yolo26/bin/python local_control_panel.py --help
 
 已完成的场次可以从「训练复盘 → 3D 动作复盘」打开[镜面双目离线回放](OFFLINE_3D_REPLAY.md)。其中包含复盘条件、离线导出方法和示例验收结果。
 
-本地视频上传后可点「全窗 3D 动作分析」，独立求解镜面、人体与握拍动作，支持原片逐帧对照和复核重算。安装与使用见[本地视频全窗 3D 分析](LOCAL_FILE_3D.md)。
+分析本地视频时，点工作台顶栏的「3D 文件分析」即可选片。工作台已有视频时，顶栏和侧栏的「全窗 3D 动作分析」都指向当前原片。安装、逐帧对照和复核重算见[本地视频全窗 3D 分析](LOCAL_FILE_3D.md)。
 
 **离线姿态复核**默认选「持拍臂精修与稳迹」，复用原始记录，按需调用 YOLO26-M 与 RTMPose-X。选择「M 复核 · X 精修」可复现上一版。选择「仅原始记录」可关闭姿态重测。X 需单独安装，工作台不会联网下载。见[安装、降级与同源视频对照](OFFLINE_POSE_REVIEW.md)。
 

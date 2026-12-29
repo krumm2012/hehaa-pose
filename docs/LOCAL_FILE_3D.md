@@ -34,7 +34,7 @@
 
 ## 本机安装和命令行
 
-主项目继续使用 `./venv_yolo26/bin/python`。独立引擎由 `uv` 安装 Python 3.13 环境。需要可访问上述仓库的 `gh` 登录态，或通过 `--source` 指向该提交的本地检出。为使用源时间和音频线索，请让服务环境能找到 `ffprobe` 和 `ffmpeg`。
+主项目继续使用 `./venv_yolo26/bin/python`。独立引擎由 `uv` 安装 Python 3.13 环境。原版引擎来自私有仓库，首次安装需要有访问权限的 `gh` 登录态，或通过 `--source` 指向该提交的本地检出。没有引擎时仍可使用[实时骨架预览](REALTIME_3D_UPGRADE.md)和[会话双目复盘](OFFLINE_3D_REPLAY.md)。为使用源时间和音频线索，请让服务环境能找到 `ffprobe` 和 `ffmpeg`。
 
 ```bash
 ./venv_yolo26/bin/python -B -m reconstruction.file_engine
