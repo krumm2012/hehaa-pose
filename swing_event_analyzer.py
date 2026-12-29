@@ -204,13 +204,8 @@ def analyze_frame_records(
     if execution_mode not in ('live', 'replay', 'offline'):
         raise ValueError('Unsupported analysis execution mode')
     homography = kwargs.get('homography')
-    if homography is None and session_metadata:
-        cal = session_metadata.get('ground_calibration') or session_metadata.get('calibration')
-        if isinstance(cal, dict) and 'views' in cal:
-            front_v = cal['views'].get('front')
-            if isinstance(front_v, dict) and 'H' in front_v:
-                homography = front_v['H']
-    features = extract_motion_features(frames, dominant_hand=dominant_hand, homography=homography)
+    features = extract_motion_features(frames, dominant_hand=dominant_hand, homography=homography,
+                                       session_metadata=session_metadata)
     segmentation = segment_swing_events(
         features,
         min_peak_energy=min_peak_energy,
@@ -226,7 +221,7 @@ def analyze_frame_records(
     # raw observations still belong to the next contact measurement window.
     evidence_frames = frames if measurement_frames is None else measurement_frames
     evidence_features = features if measurement_frames is None else extract_motion_features(
-        evidence_frames, dominant_hand=dominant_hand, homography=homography
+        evidence_frames, dominant_hand=dominant_hand, homography=homography, session_metadata=session_metadata
     )
     events = enrich_events_with_biomechanics(
         segmentation["events"],
@@ -235,6 +230,8 @@ def analyze_frame_records(
     )
     for event in events:
         from ground_reference import event_ground_reference
+        from player_depth import attach_event_depth
+        attach_event_depth(event, evidence_frames, session_metadata)
         ground = event_ground_reference(event, evidence_frames)
         if ground is not None:
             event['ground_reference'] = ground

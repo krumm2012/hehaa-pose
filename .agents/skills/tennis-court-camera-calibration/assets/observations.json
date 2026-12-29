@@ -1,0 +1,17 @@
+{
+  "stream_id": "",
+  "image_size": [null, null],
+  "camera_height_m": null,
+  "camera_pitch_deg": null,
+  "tolerance_px": null,
+  "ground_distances_m": {"AB":null, "BC":null, "CD":null, "AD":null, "AC":null, "BD":null},
+  "intrinsics": {"f_px":null, "principal_point_px":[null,null], "k1":null},
+  "observations": {
+    "source": "",
+    "sha256": "",
+    "frame_range_inclusive": [null,null],
+    "front_px": {"A":null,"B":null,"C":null},
+    "mirror_px": {"A":null,"B":null,"C":null,"D":null}
+  },
+  "check_points": []
+}

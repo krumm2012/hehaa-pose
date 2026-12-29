@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import bench_common as bc  # noqa: E402
+import benchmark_geometry as geometry  # noqa: E402
 from pipeline import effective_config as ec  # noqa: E402
 
 
@@ -82,11 +83,21 @@ def build(args) -> int:
         raise SystemExit(f"reference already frozen ({lock_path}); use --force to rebuild (will be logged)")
 
     manifest = bc.read_json(run["manifest_path"])
+    if manifest.get("geometry") and (run.get("geometry_inputs") or {}).get("mode") != "pinned":
+        raise SystemExit("a frozen reference requires a run with the manifest's pinned camera geometry")
     by_id = {v["id"]: v for v in manifest["videos"]}
     coverage = bc.run_coverage_failures(run, by_id)
     failed = [result["id"] for result in run["results"] if result["status"] != "ok"]
     if coverage or failed:
         raise SystemExit(f"reference requires a complete successful run: coverage={coverage}, failed={failed}")
+
+    if run.get("geometry_inputs") is not None:
+        try:
+            geometry.verify_run_geometry(run_dir, run)
+            for result in run["results"]:
+                geometry.verify_result_geometry(bc.read_json(run_dir / result["events_file"]), result)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -137,6 +148,8 @@ def build(args) -> int:
             "tier_counts": tiers,
             "events": rows,
         }
+        if result.get("geometry_sha256"):
+            doc["geometry_sha256"] = result["geometry_sha256"]
         path = bc.write_json(out_dir / f"{result['id']}.json", doc)
         files[path.name] = ec.file_sha256(path)
 

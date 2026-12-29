@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from analysis_data_contracts import SOURCE_TIME_SCHEMA_VERSION
+from control_panel.recording_time import VERSION as OSD_VERSION
 from motion_time_contract import POLICY_VERSION as MOTION_TIME_POLICY, REFERENCE_HZ
 from session_evidence_bundle import write_session_evidence_manifest
 
@@ -122,6 +123,10 @@ def write_evidence_manifest(pipeline, status: str) -> Optional[str]:
         'max_frames': pipeline.max_frames,
         'roi': pipeline.roi_profile.as_metadata(),
     }
+    clock = getattr(pipeline, 'recording_clock', None)
+    if clock is not None and clock[0]:
+        capture['recording_clock'] = dict(recorded_at=clock[0], samples=clock[2], version=OSD_VERSION,
+                                          basis='osd_inferred' if clock[1] else 'osd')
     path = write_session_evidence_manifest(
         pipeline.evidence_manifest,
         session=pipeline.session_metadata,

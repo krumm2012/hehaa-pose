@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>3D 动作复盘 · Tennis Analyzer</title>
+<link rel="stylesheet" href="/static/css/motion_3d.css">
+</head>
+<body>
+<header><div class="wrap mast">
+  <div class="identity">
+    <svg width="36" height="36" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <rect width="40" height="40" rx="11" fill="#123d3c"/>
+      <path d="M8 27 19 10l13 6-11 15zM14 18l13 6M15 29l11-16" stroke="#b9f779" stroke-width="1.6" stroke-linejoin="round"/>
+      <circle cx="26" cy="13" r="3.5" fill="#f4ffe6" stroke="#123d3c"/>
+    </svg>
+    <div><div class="label">TENNIS ANALYZER</div><h1 id="title">3D 动作复盘</h1></div>
+  </div>
+  <div class="meta" id="session"></div>
+  <div class="actions">
+    <a id="back" class="back-to-workbench" hidden>返回训练复盘</a>
+    <a id="file-motion" class="back-to-workbench" target="_blank" rel="noopener" hidden>全窗 3D 分析 ↗</a>
+    <button id="export" hidden>导出数据 ↓</button>
+    <button id="details" hidden>证据与假设</button>
+  </div>
+</div></header>
+<main class="wrap">
+  <section id="loading" role="status"><span class="spinner"></span>
+    <h2 id="message">正在核对录像和逐帧记录</h2>
+    <p id="hint">姿态复核只在本机运行，复盘不会改写训练记录。</p>
+    <button id="retry" hidden>重新载入</button>
+  </section>
+  <div id="player" hidden>
+    <div id="warning" role="status" hidden></div>
+    <nav class="shots" aria-label="按挥拍选择">
+      <div id="events"></div>
+      <div id="pages" hidden><button id="earlier">上一段</button><span id="page"></span><button id="later">下一段</button></div>
+    </nav>
+    <section class="coverage" id="poseCoverage" aria-label="当前范围内的姿态复核" hidden>
+      <div><label for="poseMode">人体姿态</label>
+        <select id="poseMode">
+          <option value="recorded">仅原始记录</option><option value="m">YOLO26-M 复核</option>
+          <option value="cascade">M 复核 · X 精修</option>
+          <option value="arm" selected>持拍臂精修与稳迹</option>
+        </select>
+        <span id="poseRecipe" hidden></span>
+      </div>
+      <span id="armBaseline" hidden>相较 M + X</span>
+      <strong id="skeletonCount"></strong><strong id="armCount"></strong>
+      <span id="armLinks"></span>
+      <div class="coverageActions"><span id="poseSource"></span>
+        <button id="poseGain" title="定位到下一帧补回的完整持拍臂">下一补回帧</button>
+        <button id="armGap" title="定位到本段下一个连续缺口的首帧">下一缺口</button>
+      </div>
+    </section>
+    <p id="poseNote" role="status" hidden></p>
+    <section class="coverage" id="coverage" aria-label="当前范围内的球拍覆盖对比" hidden>
+      <div><span id="recipe"></span><strong id="coverageCount"></strong></div>
+      <span id="linkCount"></span>
+      <div class="coverageActions">
+        <button id="gain">下一新增双目帧</button>
+        <button id="refine" hidden>补检球拍</button>
+      </div>
+    </section>
+    <section class="console">
+      <div class="stages">
+        <section class="scene">
+          <div class="bar"><h2 id="sceneTitle">镜面双目</h2>
+            <div id="presets" class="segmented" aria-label="观察方向">
+              <button data-view="oblique" aria-pressed="true">斜视</button><button data-view="front">正面</button>
+              <button data-view="left">左侧</button><button data-view="right">右侧</button>
+              <button data-view="back">背面</button><button data-view="top">俯视</button>
+              <button data-view="rays" title="显示本帧关节的正面和反射光路">光路</button>
+            </div>
+          </div>
+          <div class="viewport">
+            <canvas id="world" tabindex="0" aria-label="旋转三维骨架，拖动旋转，滚轮缩放，双击复位"></canvas>
+            <span id="badge"></span>
+            <div id="zoom"><button id="plus" aria-label="放大">+</button><button id="minus" aria-label="缩小">−</button><button id="reset" aria-label="视角复位" title="视角复位">⟲</button></div>
+            <div id="compareStatus"></div>
+          </div>
+          <div class="legend" id="worldKey">
+            <span><i class="left"></i>左侧</span><span><i class="right"></i>右侧</span>
+            <span><i class="paired"></i>双目拍</span><span><i class="estimate"></i>约束估计</span>
+            <label><input type="checkbox" id="trail" checked>拍迹</label>
+            <label id="wristLabel" title="只连接源时间连续且肩肘腕均有双目观测的帧"><input type="checkbox" id="wristTrail" checked>腕迹</label>
+            <label id="initialLabel" hidden title="虚线表示同一批双目腕点在稳迹前的轨迹"><input type="checkbox" id="initialTrail">稳迹前</label>
+            <label><input type="checkbox" id="only">仅双目</label>
+            <label id="priorLabel" title="在三维视图叠加旧版的球拍和轨迹"><input type="checkbox" id="prior">旧版叠加</label>
+          </div>
+          <div class="legend" id="rayKey" hidden>
+            <span><i class="paired"></i>直视</span><span><i class="left"></i>镜面反射</span>
+            <span id="angle"></span>
+            <select id="landmark" aria-label="光路定位关节">
+              <option value="right_wrist">右腕</option><option value="left_wrist">左腕</option>
+              <option value="right_shoulder">右肩</option><option value="left_shoulder">左肩</option>
+              <option value="right_hip">右髋</option><option value="left_hip">左髋</option>
+            </select>
+          </div>
+        </section>
+        <section class="source">
+          <div class="bar"><h2 id="sourceTitle">原片同步</h2>
+            <div id="layers" class="segmented" aria-label="画面叠加">
+              <button data-layer="clean">原图</button><button data-layer="observed">观测</button>
+              <button data-layer="projected">回投</button><button data-layer="both" aria-pressed="true">叠加</button>
+            </div>
+          </div>
+          <div class="viewport"><canvas id="image" aria-label="同源帧录像及二维回投"></canvas></div>
+          <div class="legend">
+            <span id="imageKey">● 原始点　○ 三维回投</span>
+            <select id="crop" aria-label="原片缩放"><option value="both">全景</option><option value="front">正面</option><option value="back">镜面</option><option value="grip">正面握拍</option><option value="mirrorGrip">镜面握拍</option></select>
+          </div>
+        </section>
+      </div>
+      <div class="transport">
+        <div class="trackRow">
+          <div id="trackLabels" hidden><span>旧版</span><span>当前</span></div>
+          <div class="timeline">
+            <canvas id="strip" aria-hidden="true"></canvas>
+            <input id="scrub" type="range" min="0" step="1" value="0" aria-label="选择源帧">
+          </div>
+        </div>
+        <div class="controls">
+          <div class="buttons">
+            <button id="prev" aria-label="上一帧" title="上一帧 (←)">−1</button>
+            <button id="play" aria-label="播放" title="播放或暂停 (空格)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg></button>
+            <button id="next" aria-label="下一帧" title="下一帧 (→)">+1</button>
+          </div>
+          <div class="clock"><strong id="frame"></strong><span id="time"></span></div>
+          <button id="contact">跳至候选触球</button>
+          <button id="paired" title="定位到下一帧有双视角球拍的画面">下一双目拍帧</button>
+          <label class="loop"><input type="checkbox" id="loop" checked>循环</label>
+          <select id="speed" aria-label="播放速度"><option value=".125">⅛ ×</option><option value=".25" selected>¼ ×</option><option value=".5">½ ×</option><option value="1">1 ×</option><option value="2">2 ×</option></select>
+          <div class="comparison"><select id="compare" aria-label="选择对照拍次"></select><select id="layout" hidden aria-label="对照布局"><option value="overlay">叠加</option><option value="split">并排</option></select></div>
+        </div>
+      </div>
+    </section>
+    <section id="stats" aria-label="当前帧证据"></section>
+    <p id="caption"></p>
+    <details id="evidence"><summary>查看复盘依据与覆盖情况</summary><div id="audit"></div></details>
+    <footer>只读复盘 · 来自原始分析快照，不含后续人工修订。未独立验证三维精度，不参与评分或教练建议。</footer>
+  </div>
+</main>
+<!--DATA-->
+<script src="/static/js/motion_scene.js" defer></script>
+<script src="/static/js/motion_source.js" defer></script>
+<script src="/static/js/motion_timeline.js" defer></script>
+<script src="/static/js/motion_3d.js" defer></script>
+</body>
+</html>

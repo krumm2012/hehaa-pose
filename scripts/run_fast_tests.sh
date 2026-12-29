@@ -18,11 +18,28 @@ echo "[3/3] Running fast Python unit tests..."
 "$PYTHON_BIN" -m unittest \
   test_local_control_panel.py \
   test_control_panel_preparation.py \
+  test_video_context.py \
+  test_recording_time.py \
+  test_control_panel_p0.py \
+  test_mirror_depth_visualization.py \
+  test_calibrate_mirror.py \
   test_control_racket_models.py \
+  test_racket_identity.py \
+  test_racket_temporal_tracker.py \
   test_coreml_rgb_runtime.py \
   test_resident_coreml.py \
   test_resident_panel_lifecycle.py \
   test_ground_reference.py \
+  test_physical_speed_homography.py \
+  test_player_depth.py \
+  test_swing_camera.py \
+  test_motion_3d.py \
+  test_file_motion.py \
+  test_pose_review.py \
+  test_live_3d.py \
+  test_racket_speed_quality.py \
+  test_racket_speed_region.py \
+  test_control_panel_kinematic_display.py \
   test_analysis_metric_delivery.py \
   test_swing_evaluation.py \
   test_swing_biomechanics.py \
@@ -48,10 +65,21 @@ echo "[3/3] Running fast Python unit tests..."
   test_pipeline_runtime_optimizations.py \
   test_reader_runtime.py \
   test_realtime_swing_runtime.py \
+  test_realtime_coach_providers.py \
+  test_deepseek_realtime_coach.py \
+  test_deepseek_evidence_view.py \
   test_processed_video_display.py \
   test_queued_video_display.py \
   test_pipeline_performance_controls.py \
   test_effective_config.py \
+  test_astra_review.py \
+  test_live_review_media.py \
+  test_coach_practice.py \
+  test_review_progress.py \
+  test_effective_swing_events.py \
+  test_player_review_evidence.py \
+  test_benchmark_camera_geometry.py \
+  test_ground_camera_profiles.py \
   test_bench_regression.py
 
 if [[ "${1:-}" == "--bench" ]]; then

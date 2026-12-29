@@ -182,6 +182,92 @@ class PhysicalSpeedHomographyTests(unittest.TestCase):
         self.assertAlmostEqual(features[1]["racket_speed_mps"], 10.0, places=2)
         self.assertAlmostEqual(features[1]["racket_head_speed_kmh"], 36.0, places=2)
 
+    def test_rejected_ground_reference_never_enables_metric_speed_in_replay_or_session(self):
+        from ground_reference import GroundReference
+        from swing_event_analyzer import analyze_frame_records
+        from test_ground_reference import calibration
+
+        for reason in ("camera_geometry_not_confirmed", "source_binding_mismatch",
+                       "source_image_size_mismatch", "dimensions_not_measured",
+                       "application_binding_mismatch", "eligible"):
+            with self.subTest(reason=reason):
+                doc = dict(calibration(), correspondence_confirmed=False,
+                           camera_geometry_confirmed=reason != "camera_geometry_not_confirmed",
+                           dimensions_measured=reason != "dimensions_not_measured")
+                binding = doc["binding"]
+                other = dict(binding, source_id="b"*64)
+                size = [1200, 1080] if reason == "source_image_size_mismatch" else doc["image_size"]
+                ref = GroundReference(doc, other if reason == "source_binding_mismatch" else binding, size,
+                                      {"input_binding": other} if reason == "application_binding_mismatch" else None)
+                self.assertIsNone(ref.paired_calibration)
+                frames = [source_frame(0, 40, 60, 0), source_frame(1, 70, 60, .04)]
+                session = {"ground_calibration": ref.calibration,
+                           "camera_geometry": {"ground_reference": {"unavailable_reasons": ref.reasons}}}
+                session_only = analyze_frame_records(frames, session_metadata=session)["features"]
+                for row in frames:
+                    row.update(ground_calibration=ref.calibration, source_frame_size=size,
+                               pose_observation_coordinate_space="original_source_pixels")
+                    row["ground_reference"] = ref.observe(row)
+                for features in (session_only, extract_motion_features(frames),
+                                 extract_motion_features(frames, homography=ref.calibration["views"]["front"]["H"]),
+                                 analyze_frame_records(frames, session_metadata=session)["features"]):
+                    sample = features[-1]
+                    self.assertEqual(sample["racket_speed_px_s"], 750)
+                    speed = _calculate_extended_tier_biomechanics(features, 0, 1, 1, 40)["racket_head_speed"]
+                    self.assertEqual(speed["ground_calibration_state"], reason)
+                    if reason == "eligible":
+                        self.assertGreater(speed["contact_kmh"], 0)
+                        self.assertEqual(speed["max_kmh_frame_id"], 1)
+                        self.assertEqual(speed["max_frame_id"], 1)
+                    else:
+                        self.assertIsNone(speed["max_kmh"])
+                        self.assertIsNone(speed["contact_kmh"])
+                        self.assertIsNone(speed["ground_calibration_sha256"])
+
+    def test_mixed_snapshots_and_missing_observations_are_distinct(self):
+        frames = [source_frame(0, 40, 60, 0), source_frame(1, 70, 60, .04)]
+        for n, row in enumerate(frames):
+            row["ground_calibration"] = {"views": {"front": {"H": self.H}}, "calibration_id": str(n)}
+        mixed = extract_motion_features(frames)[1]
+        self.assertEqual(mixed["racket_speed_calibration_status"], "mixed_calibrations")
+        self.assertIsNone(mixed["racket_head_speed_kmh"])
+        frames[1]["ground_calibration"] = frames[0]["ground_calibration"]
+        frames[0].pop("racket")
+        features = extract_motion_features(frames)
+        speed = _calculate_extended_tier_biomechanics(features, 0, 1, 1, 40)["racket_head_speed"]
+        self.assertEqual(speed["status"], "no_valid_speed")
+        self.assertEqual(speed["ground_calibration_state"], "eligible")
+        self.assertIsNone(speed["max_kmh"])
+
+    def test_partial_replay_does_not_borrow_a_matrix_from_another_frame_or_current_store(self):
+        from unittest.mock import patch
+
+        rows = [source_frame(0, 40, 60, 0), source_frame(1, 70, 60, .04)]
+        rows[1]["ground_calibration"] = {"views": {"front": {"H": self.H}}}
+        self.assertIsNone(extract_motion_features(rows)[1]["racket_head_speed_kmh"])
+        rows[1].pop("ground_calibration")
+        for row in rows:
+            row["ground_reference"] = {"calibration_id": "a"*64}
+        with patch("pathlib.Path.read_text", side_effect=AssertionError("read outside snapshot")):
+            feature = extract_motion_features(rows)[1]
+        self.assertEqual(feature["racket_speed_calibration_status"], "missing_calibration_snapshot")
+        self.assertEqual(feature["racket_speed_px_s"], 750)
+        self.assertIsNone(feature["racket_head_speed_kmh"])
+
+    def test_image_and_geometric_peaks_retain_independent_points_and_frames(self):
+        features = [{"frame_id": i, "racket_speed_px_s": px, "racket_head_speed_kmh": kmh,
+                     "racket_speed_ground_calibration_sha256": "a"*64,
+                     "racket_speed_calibration_status": "homography_height_debiased",
+                     "racket_measurement_point_type": point}
+                    for i, px, kmh, point in [(152, 2340.94, 33.4, "sweet_spot_7pt"),
+                                              (168, None, None, "box_center"),
+                                              (183, 1547.2, 41.3, "head_top_7pt")]]
+        speed = _calculate_extended_tier_biomechanics(features, 141, 168, 200, 40)["racket_head_speed"]
+        self.assertEqual((speed["max_frame_id"], speed["max_measurement_point"]), (152, "sweet_spot_7pt"))
+        self.assertEqual((speed["max_kmh_frame_id"], speed["max_kmh_measurement_point"]), (183, "head_top_7pt"))
+        self.assertIsNone(speed["contact_kmh"])
+        self.assertIsNone(speed["contact_px_s"])
+
     def test_biomechanics_incorporates_calibrated_speed(self):
         f0 = source_frame(0, 10, 20, 0.0)
         f1 = source_frame(1, 50, 20, 0.04)

@@ -690,6 +690,10 @@
     $("tool-btn-save")?.addEventListener("click", saveRoiBoundary);
 
     async function saveRoiBoundary() {
+      if ($("stream_id").value === "local_video" && state.videoProfile) {
+        showToast("历史标定只用于本次分析，无法覆盖现场机位", true);
+        return;
+      }
       const stream = selectedStream();
       if (!stream || !stream.stream_id) {
         showToast("请先选择机位", true);
@@ -740,6 +744,7 @@
       try {
         const payload = {
           stream_id: stream.stream_id,
+          roi_revision: stream.roi_revision,
           points: courtSourcePoints,
           mirror_exclusion: mirrorExclusion,
         };
@@ -754,6 +759,7 @@
         });
         const result = await response.json();
         if (result.success) {
+          stream.roi_revision = result.roi_revision;
           showToast(`✅ 机位 ${stream.stream_id} ROI 与镜面排除区保存成功！`);
           stream.points = result.points;
           if (result.mirror_view) {

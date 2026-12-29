@@ -11,9 +11,12 @@ def speed_contract(event):
     speed = extended.get('racket_head_speed') or event.get('racket_speed') or {}
     if not isinstance(speed, dict):
         speed = {}
-    return {key: speed.get(key) for key in (
+    contract = {key: speed.get(key) for key in (
         'measurement_policy', 'status', 'observability', 'contact_time_basis',
         'geometry_assumptions', 'ground_calibration_sha256', 'measurement_point')}
+    if 'input_region' in speed:
+        contract.update(input_region=speed['input_region'], input_region_policy=speed.get('input_region_policy'))
+    return contract
 
 
 def build_speed_trend(series, baseline, recent, *, overlapping, compatible, camera_shifted):
@@ -31,7 +34,9 @@ def build_speed_trend(series, baseline, recent, *, overlapping, compatible, came
                 # Pixel measurements are independent of metric-height correction.
                 identity.pop('geometry_assumptions', None)
                 identity['status'] = 'image_plane'
-                identity['observability'] = 'image_box_center_speed'
+                identity['observability'] = (
+                    'image_racket_landmark_speed' if identity.get('measurement_point') in
+                    ('sweet_spot_7pt', 'head_top_7pt') else 'image_box_center_speed')
             key = json.dumps({'unit': unit, 'contract': identity}, sort_keys=True)
             groups[key].append((p['event_id'], value))
     summaries = []

@@ -9,13 +9,14 @@ LABELS = {
     'arm_extension': '持拍侧肘夹角', 'contact_lateral_distance': '触球横向距离',
     'weight_transfer': '躯干中心横移', 'balance_drift': '回位期躯干横移',
     'takeback_depth': '镜面手腕偏移比', 'scapular_retraction': '正背肩宽比',
-    'racket_head_speed': '球拍框中心像素速度', 'brush_angle': '球拍像面轨迹倾角',
+    'racket_head_speed': '球拍测量点像素速度', 'brush_angle': '球拍像面轨迹倾角',
     'stance': '足部连线倾角', 'leg_drive': '髋部上移比例', 'kinematic_sequence': '动力链时序',
-    'drop_depth_ratio': '最低点至触球候选上升比', 'racket_max_speed': '球拍框中心像素峰值',
+    'drop_depth_ratio': '最低点至触球候选上升比', 'racket_max_speed': '球拍测量点像素峰值',
 }
 
 METHOD_LABELS = {
-    'image_plane_proxy_only': '像面投影', 'image_box_center_speed': '源时间 · 原始框中心位移（非拍头）', 'dual_view_anti_collapse': '双视角转体代理',
+    'image_plane_proxy_only': '像面投影', 'image_box_center_speed': '源时间 · 原始框中心位移（非拍头）',
+    'image_racket_landmark_speed': '源时间 · 球拍同一关键点的像面位移', 'dual_view_anti_collapse': '双视角转体代理',
     'image_plane_change': '像面角度变化', 'image_plane_joint_angle': '二维关节角度',
     'swing_peak_window_2d': '挥拍峰值窗口', 'observable_2d': '二维观测',
     'screen_body_center_displacement': '画面身体中心位移',
@@ -44,10 +45,18 @@ def scoring_blockers(event):
         if status != 'confirmed': reasons.append('contact_not_confirmed')
         if event.get('is_shadow_swing') or contact.get('is_shadow_swing'):
             reasons.append('shadow_swing')
-        missing = [key for key in required.get(dimension['id'], []) if metrics.get(key, {}).get('value') is None]
+        keys = required.get(dimension['id'], [])
+        missing = []
+        for key in keys:
+            value = (metrics.get(key) or {}).get('value')
+            if key == 'kinematic_sequence' and isinstance(value, str) and value.strip():
+                continue
+            if type(value) not in (int, float) or not math.isfinite(value):
+                missing.append(key)
         if missing: reasons.append('missing_observations')
         result.append({'dimension':dimension['id'], 'label':dimension['label'],
                        'score':None,'reasons':reasons,'missing_observations':missing,
+                       'observation_keys':keys,
                        'requirements_are_diagnostic_not_validated_rubric':True})
     return result
 
@@ -111,9 +120,12 @@ def event_analysis_metrics(event):
         if row.get('source') == 'extended_biomechanics':
             section = {'drop_depth_ratio':'brush_angle','racket_max_speed':'racket_head_speed'}.get(row['key'],row['key'])
             evidence = dict((ext.get(section) or {}).get('measurement_evidence') or {})
-            field = {'brush_angle':'low_to_high_angle_deg','drop_depth_ratio':'drop_depth_ratio',
+            field = {'racket_head_speed':'contact_px_s','racket_max_speed':'max_px_s',
+                     'brush_angle':'low_to_high_angle_deg','drop_depth_ratio':'drop_depth_ratio',
                      'stance':'image_foot_line_angle_deg','leg_drive':'drive_ratio'}.get(row['key'])
             evidence.update((evidence.get('fields') or {}).get(field, {}))
+            if section == 'racket_head_speed' and evidence.get('source_frames'):
+                row.update(source_frames=evidence['source_frames'], sample_count=evidence['sample_count'])
         _qualification(row, evidence)
     return rows
 
@@ -180,4 +192,8 @@ def normalize_swing_event_for_delivery(event):
     )
     item["analysis_metrics"] = event_analysis_metrics(item)
     item["scoring_blockers"] = scoring_blockers(item)
+    if not item["is_shadow_swing"] and any(
+            isinstance(a, dict) and a.get("code") == "insufficient_technique_evidence" for a in advices):
+        from local_realtime_coach import review_priority
+        item["local_review_priority"] = review_priority(item)
     return item

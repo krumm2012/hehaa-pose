@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import statistics
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -348,49 +349,40 @@ def _select_video_presets(
     }
 
 def _compute_fatigue_split(swings: List[Dict[str, Any]]) -> Dict[str, Any]:
-    if len(swings) < 4:
-        return {"available": False, "reason": "单次有效挥拍不足4拍"}
-    mid = len(swings) // 2
-    first_half = swings[:mid]
-    second_half = swings[mid:]
-
-    def _med(items: List[Dict[str, Any]], key: str) -> Optional[float]:
-        vals = [float(x[key]) for x in items if x.get(key) is not None]
-        return round(float(statistics.median(vals)), 2) if vals else None
-
-    spd1, spd2 = _med(first_half, "racket_max_speed_px_s"), _med(second_half, "racket_max_speed_px_s")
-    turn1, turn2 = _med(first_half, "shoulder_turn_change"), _med(second_half, "shoulder_turn_change")
-    knee1, knee2 = _med(first_half, "preparation_knee_flexion"), _med(second_half, "preparation_knee_flexion")
-    ext1, ext2 = _med(first_half, "arm_extension"), _med(second_half, "arm_extension")
-
-    spd_delta_pct = round(((spd2 - spd1) / max(abs(spd1), 1.0)) * 100.0, 1) if (spd1 and spd2) else None
-    turn_delta = round(turn2 - turn1, 1) if (turn1 is not None and turn2 is not None) else None
-    knee_delta = round(knee2 - knee1, 1) if (knee1 is not None and knee2 is not None) else None
-    ext_delta = round(ext2 - ext1, 1) if (ext1 is not None and ext2 is not None) else None
-
-    tags = []
-    if knee_delta is not None and knee_delta > 6.0:
-        tags.append(f"后半程屈膝变直 (+{knee_delta}°，下肢疲劳)")
-    if turn_delta is not None and turn_delta < -6.0:
-        tags.append(f"后半程转肩缩水 ({turn_delta}°)")
-    if spd_delta_pct is not None and spd_delta_pct < -8.0:
-        tags.append(f"后半程拍速下滑 ({spd_delta_pct}%)")
-    if not tags:
-        if spd_delta_pct is not None and spd_delta_pct > 5.0:
-            tags.append(f"后半程渐入佳境 (拍速 +{spd_delta_pct}%)")
-        else:
-            tags.append("全程动作保持度良好")
-
-    return {
-        "available": True,
-        "first_half_count": len(first_half),
-        "second_half_count": len(second_half),
-        "speed_delta_pct": spd_delta_pct,
-        "turn_delta_deg": turn_delta,
-        "knee_delta_deg": knee_delta,
-        "extension_delta_deg": ext_delta,
-        "summary": "；".join(tags),
+    count = len(swings)
+    coverage = {}
+    deltas = {}
+    labels = {
+        "racket_max_speed_px_s": ("speed_delta_pct", "球拍测量点峰值速度", "%"),
+        "shoulder_turn_change": ("turn_delta_deg", "肩部连线角度变化", "°"),
+        "preparation_knee_flexion": ("knee_delta_deg", "准备期屈膝", "°"),
+        "arm_extension": ("extension_delta_deg", "持拍侧肘夹角", "°"),
     }
+    descriptions = []
+    for metric, (key, label, unit) in labels.items():
+        values = [_safe_float(item.get(metric)) for item in swings]
+        values = [value for value in values if value is not None and math.isfinite(value)]
+        mid = len(values) // 2
+        coverage[metric] = {"count": len(values), "total_swings": count}
+        delta = None
+        if len(values) >= 4:
+            first = statistics.median(values[:mid])
+            last = statistics.median(values[mid:])
+            if unit != "%" or first > 0:
+                delta = round((last - first) * 100.0 / first if unit == "%" else last - first, 1)
+        deltas[key] = delta
+        if delta is not None:
+            descriptions.append(f"{label} {delta:+g}{unit}（{len(values)}/{count} 拍）")
+    return {
+        "available": bool(descriptions),
+        "first_half_count": count // 2,
+        "second_half_count": count - count // 2,
+        "metric_coverage": coverage,
+        **deltas,
+        "summary": "；".join(descriptions),
+        "reason": None if descriptions else "各指标可比较的观测均不足 4 拍",
+    }
+
 
 def _compute_personal_attribution(all_swings: List[Dict[str, Any]]) -> Dict[str, Any]:
     with_speed = [

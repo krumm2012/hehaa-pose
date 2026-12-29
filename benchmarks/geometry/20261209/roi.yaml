@@ -1,0 +1,99 @@
+streams:
+- stream_id: court01-main
+  enabled: true
+  frame_size:
+  - 2560
+  - 1440
+  roi_points:
+  - - 562
+    - 526
+  - - 1509
+    - 504
+  - - 1824
+    - 1278
+  - - 410
+    - 1329
+  exclusion_polygons: []
+  front_view:
+    enabled: true
+    default_roi:
+    - 0.34
+    - 0.28
+    - 0.6
+    - 0.88
+    bbox_padding: 0.45
+    target_size:
+    - 540
+    - 720
+  mirror_view:
+    enabled: true
+    reflection_roi:
+    - 0.2121
+    - 0.0
+    - 0.598
+    - 0.3104
+    polygon:
+    - - 0.2164
+      - 0.0
+    - - 0.598
+      - 0.0
+    - - 0.5813
+      - 0.3069
+    - - 0.2121
+      - 0.3104
+    padding: 0.0
+    horizontal_flip: true
+    target_size:
+    - 540
+    - 720
+    mask_polygon: []
+    exclusion_enabled: true
+- stream_id: court02-main
+  enabled: true
+  frame_size:
+  - 2560
+  - 1440
+  roi_points:
+  - - 1222
+    - 496
+  - - 2085
+    - 553
+  - - 2332
+    - 1226
+  - - 1021
+    - 1196
+  exclusion_polygons: []
+  front_view:
+    enabled: true
+    default_roi:
+    - 0.45
+    - 0.08
+    - 0.75
+    - 0.85
+    bbox_padding: 0.45
+    target_size:
+    - 540
+    - 720
+  mirror_view:
+    enabled: true
+    reflection_roi:
+    - 0.4762
+    - 0.0
+    - 0.8355
+    - 0.3479
+    polygon:
+    - - 0.4824
+      - 0.0
+    - - 0.8355
+      - 0.0035
+    - - 0.8305
+      - 0.3479
+    - - 0.4762
+      - 0.2951
+    padding: 0.0
+    horizontal_flip: true
+    target_size:
+    - 540
+    - 720
+    mask_polygon: []
+    exclusion_enabled: true

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import mimetypes
-import shutil
+import re
 import sys
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
@@ -14,6 +15,8 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import unquote, urlsplit
 
 from control_panel.settings import MAX_REQUEST_BYTES, MAX_VIDEO_BYTES, VIDEO_SUFFIXES
+from control_panel.file_motion import FileMotionJobs
+from control_panel.report_workbench import archive_view, report_mode, report_session, workbench_url
 from manual_review_workflow import MAX_ANNOTATION_BYTES, llm_review_request_is_local
 
 if TYPE_CHECKING:
@@ -42,11 +45,38 @@ def _inject_workbench_back_link(html_text: str) -> str:
     return html_text
 
 
+def _analysis_filters(query):
+    days_raw = query.get("days", [None])[0]
+    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
+    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
+    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+    return days_val, dedup_val
+
+
+def _dashboard_status(status):
+    result = {key: status.get(key) for key in (
+        "state", "pid", "returncode", "elapsed_seconds", "racket_model", "resident_models", "logs",
+    )}
+    artifacts = status.get("artifacts") or {}
+    result["artifacts"] = {key: artifacts.get(key) for key in ("session_id", "evidence_manifest_url")}
+    if artifacts.get("live_3d_path"):
+        result["artifacts"]["live_3d_enabled"] = True
+    return result
+
+
 def create_handler(controller: LocalPipelineController):
+    # Each dashboard stream occupies an HTTP/1 connection for its entire lifetime.
+    # Leave room in a six-connection browser pool for navigation and API calls.
+    stream_slots = threading.BoundedSemaphore(4)
+    motion_slot = threading.Lock()
+    file_motion = FileMotionJobs(controller, motion_slot)
+
     class ControlPanelHandler(BaseHTTPRequestHandler):
         server_version = "TennisControlPanel/1.0"
 
         def log_message(self, format_string, *args):
+            if getattr(self, "path", None) == "/api/live-3d" and len(args) > 1 and str(args[1]) == "200":
+                return
             try:
                 sys.stdout.write(
                     "[web] "
@@ -63,16 +93,19 @@ def create_handler(controller: LocalPipelineController):
             self._do_request(head_only=False)
 
         def _handle_sse(self):
+            from urllib.parse import parse_qs
+            dashboard = parse_qs(urlsplit(self.path).query).get("view") == ["dashboard"]
             self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache, no-transform")
             self.send_header("Connection", "close")
             self.send_header("X-Accel-Buffering", "no")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
             def send_sse_event(event_name: str, data_dict: Any) -> None:
+                if dashboard and event_name == "status":
+                    data_dict = _dashboard_status(data_dict)
                 payload = json.dumps(data_dict, ensure_ascii=False, separators=(",", ":"))
                 msg = f"event: {event_name}\ndata: {payload}\n\n".encode("utf-8")
                 self.wfile.write(msg)
@@ -91,8 +124,8 @@ def create_handler(controller: LocalPipelineController):
             last_preparation = (curr_status.get("preparation_id"), curr_status.get("preparation"))
             last_pid = curr_status.get("pid")
             last_returncode = curr_status.get("returncode")
-            last_log_count = len(curr_status.get("logs") or [])
-            last_total_events = curr_swings.get("total_events", 0)
+            last_logs = curr_status.get("logs") or []
+            last_swings = curr_swings
             last_ping_time = time.time()
             last_status_time = time.time()
 
@@ -120,7 +153,7 @@ def create_handler(controller: LocalPipelineController):
                         or curr_status.get("returncode") != last_returncode
                     )
                     curr_logs = curr_status.get("logs") or []
-                    logs_changed = len(curr_logs) != last_log_count
+                    logs_changed = curr_logs != last_logs
                     elapsed_tick = (curr_status.get("state") == "running" and (now - last_status_time >= 1.0))
 
                     if state_changed or elapsed_tick or logs_changed:
@@ -133,14 +166,19 @@ def create_handler(controller: LocalPipelineController):
                         last_status_time = now
 
                     if logs_changed:
-                        new_logs = curr_logs[last_log_count:] if len(curr_logs) > last_log_count else curr_logs
-                        send_sse_event("logs", {"logs": new_logs, "total": len(curr_logs)})
-                        last_log_count = len(curr_logs)
+                        # Dashboard clients already receive the bounded log in status.
+                        if not dashboard:
+                            appended = curr_logs[:len(last_logs)] == last_logs
+                            new_logs = curr_logs[len(last_logs):] if appended else curr_logs
+                            send_sse_event("logs", {"logs": new_logs, "total": len(curr_logs)})
+                        last_logs = curr_logs
 
                     curr_swings = controller.session_events()
-                    if curr_swings.get("total_events", 0) != last_total_events:
+                    # Cached reads share immutable event lists. Sidecar/clip updates
+                    # replace them without changing the number of swings.
+                    if curr_swings != last_swings:
                         send_sse_event("swings", curr_swings)
-                        last_total_events = curr_swings.get("total_events", 0)
+                        last_swings = curr_swings
 
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     break
@@ -151,14 +189,47 @@ def create_handler(controller: LocalPipelineController):
             path = self.path.split("?", 1)[0]
             try:
                 if path in ("/api/events", "/api/sse"):
+                    if (self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")
+                            or self.headers.get("Origin") not in (None, "http://" + self.headers.get("Host", ""))):
+                        self.send_error(HTTPStatus.FORBIDDEN)
+                        return
                     if head_only:
                         self.send_response(HTTPStatus.OK)
                         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                         self.end_headers()
+                    elif not stream_slots.acquire(blocking=False):
+                        # End EventSource retries. The dashboard falls back to polling.
+                        self.send_response(HTTPStatus.NO_CONTENT)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
                     else:
-                        self._handle_sse()
+                        try:
+                            self._handle_sse()
+                        finally:
+                            stream_slots.release()
                 elif path == "/":
                     self._send_file(controller.frontend_path, "text/html", head_only=head_only)
+                elif path == "/astra":
+                    self._send_file(controller.workspace / "astra.html", "text/html", no_cache=True, head_only=head_only)
+                elif path in ("/api/astra/video", "/api/astra/timeline"):
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        self.send_error(HTTPStatus.FORBIDDEN)
+                        return
+                    from urllib.parse import parse_qs, urlsplit
+                    params = parse_qs(urlsplit(self.path).query)
+                    sid = params.get("session_id", [""])[0]
+                    media = params.get("media", ["source"])[0]
+                    event_id = params.get("event_id", [None])[0]
+                    if media == "clip" and path.endswith("/timeline"):
+                        raise ValueError("直播片段没有逐帧时间轴")
+                    if event_id is not None and not event_id.isdecimal():
+                        raise ValueError("无效动作编号")
+                    video, times = controller.review_center.source(
+                        sid, media=media, event_id=int(event_id) if event_id is not None else None)
+                    if path.endswith("/video"):
+                        self._send_file(video, no_cache=True, head_only=head_only)
+                    else:
+                        self._send_json(times, head_only=head_only)
                 elif path == "/ground-calibration":
                     self._send_file(controller.workspace / 'ground_calibration.html', 'text/html', head_only=head_only)
                 elif path == '/api/ground/lane2-reference':
@@ -178,30 +249,31 @@ def create_handler(controller: LocalPipelineController):
                 elif path in ("/api/mirror/info", "/api/info"):
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
-                    s_id = query.get("stream_id", [None])[0]
-                    self._send_json(controller.mirror_info(stream_id=s_id), head_only=head_only)
+                    self._send_json(controller.mirror_info(query.get("context_id", [""])[0]), head_only=head_only)
                 elif path == "/api/mirror/depth-geometry":
                     from urllib.parse import parse_qs, urlsplit
                     from mirror_depth_visualization import compute_mirror_depth_geometry
                     query = parse_qs(urlsplit(self.path).query)
                     p_y = float(query.get("player_y", ["4.68"])[0])
                     w_y = float(query.get("wall_y", ["6.20"])[0])
-                    cam_h = float(query.get("cam_h", ["3.30"])[0])
-                    pitch = float(query.get("pitch", ["35.0"])[0])
-                    geom = compute_mirror_depth_geometry(player_y=p_y, wall_y=w_y, cam_h=cam_h, cam_pitch_deg=pitch)
+                    options = {}
+                    if query.get("context_id"):
+                        camera = controller.mirror_info(query["context_id"][0])["optics_camera"]
+                        options.update(cam_h=camera["cam_h"], cam_pitch_deg=camera["cam_pitch_deg"])
+                        if camera.get("wall_y") is not None and "wall_y" not in query:
+                            w_y = camera["wall_y"]
+                    if "cam_h" in query:
+                        options["cam_h"] = float(query["cam_h"][0])
+                    if "pitch" in query:
+                        options["cam_pitch_deg"] = float(query["pitch"][0])
+                    geom = compute_mirror_depth_geometry(player_y=p_y, wall_y=w_y, **options)
                     self._send_json(geom, head_only=head_only)
                 elif path in ("/api/mirror/frame", "/api/frame"):
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     f_idx = int(query.get("index", ["0"])[0])
-                    jpeg_bytes = controller.mirror_frame(f_idx)
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "image/jpeg")
-                    self.send_header("Content-Length", str(len(jpeg_bytes)))
-                    self.send_header("Cache-Control", "public, max-age=60")
-                    self.end_headers()
-                    if not head_only:
-                        self.wfile.write(jpeg_bytes)
+                    image = controller.mirror_frame(f_idx, query.get("context_id", [""])[0])
+                    self._send_bytes(image, "image/jpeg", no_cache=True, head_only=head_only)
                 elif path == "/api/config":
                     self._send_json(controller.public_config(), head_only=head_only)
                 elif path == "/api/roi/config":
@@ -210,7 +282,11 @@ def create_handler(controller: LocalPipelineController):
                     s_id = query.get("stream_id", [None])[0]
                     self._send_json(controller.roi_info(stream_id=s_id), head_only=head_only)
                 elif path == "/api/status":
-                    self._send_json(controller.status(), head_only=head_only)
+                    from urllib.parse import parse_qs, urlsplit
+                    status = controller.status()
+                    if parse_qs(urlsplit(self.path).query).get("view") == ["dashboard"]:
+                        status = _dashboard_status(status)
+                    self._send_json(status, head_only=head_only)
                 elif path == "/api/sessions":
                     self._send_json(controller.list_sessions(), head_only=head_only)
                 elif path == "/api/sessions/duplicates":
@@ -220,23 +296,40 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.list_duplicate_sessions(player_id=p_id), head_only=head_only)
                 elif path == "/api/players":
                     self._send_json({"players": controller.list_players()}, head_only=head_only)
+                elif path == "/api/players/avatar":
+                    from urllib.parse import parse_qs, urlsplit
+                    if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+                        self.send_error(HTTPStatus.FORBIDDEN)
+                        return
+                    query = parse_qs(urlsplit(self.path).query)
+                    image = controller.training_history.avatar_bytes(
+                        query.get("player_id", [""])[0], query.get("v", [""])[0])
+                    if not image:
+                        self.send_error(HTTPStatus.NOT_FOUND)
+                        return
+                    self._send_bytes(image, "image/jpeg", no_cache=True, head_only=head_only)
+                elif path == "/api/players/growth":
+                    from urllib.parse import parse_qs, urlsplit
+                    query = parse_qs(urlsplit(self.path).query)
+                    self._send_json(controller.player_growth(query.get("player_id", [""])[0],
+                                                             query.get("session_id", [None])[0]),
+                                    head_only=head_only)
                 elif path == "/api/players/compare":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
                     s_type = query.get("stroke_type", [None])[0]
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
-                        controller.compare_player_sessions(player_id=p_id, stroke_type=s_type),
+                        controller.compare_player_sessions(player_id=p_id, stroke_type=s_type,
+                                                           days=days_val, dedup=dedup_val),
                         head_only=head_only,
                     )
                 elif path == "/api/players/global-profile":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
-                    days_raw = query.get("days", [None])[0]
-                    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
-                    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
-                    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
                         controller.get_player_global_profile(
                             player_id=p_id,
@@ -281,10 +374,7 @@ def create_handler(controller: LocalPipelineController):
                     query = parse_qs(urlsplit(self.path).query)
                     p_id = query.get("player_id", [None])[0]
                     side = query.get("stroke_side", ["forehand"])[0]
-                    days_raw = query.get("days", [None])[0]
-                    days_val = int(days_raw) if days_raw and str(days_raw).isdigit() else None
-                    dedup_raw = str(query.get("dedup", ["1"])[0] or "1").strip().lower()
-                    dedup_val = dedup_raw not in ("0", "false", "no", "off")
+                    days_val, dedup_val = _analysis_filters(query)
                     self._send_json(
                         controller.get_player_trajectory_summary(
                             player_id=p_id,
@@ -310,7 +400,16 @@ def create_handler(controller: LocalPipelineController):
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
                     s_id = query.get("session_id", [None])[0]
-                    self._send_json(controller.session_events(session_id=s_id), head_only=head_only)
+                    feed = controller.session_events(session_id=s_id)
+                    version = feed.get("feed_version")
+                    etag = f'"{version}"' if version else None
+                    if etag and self.headers.get("If-None-Match") == etag:
+                        self.send_response(HTTPStatus.NOT_MODIFIED)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                    else:
+                        self._send_json(feed, head_only=head_only, etag=etag)
                 elif path == "/api/session/summary":
                     from urllib.parse import parse_qs, urlsplit
                     query = parse_qs(urlsplit(self.path).query)
@@ -323,6 +422,9 @@ def create_handler(controller: LocalPipelineController):
                         ),
                         head_only=head_only,
                     )
+                elif path == "/api/live-3d":
+                    after = self.headers.get("X-Live-3D-After")
+                    self._send_json(controller.live_3d_snapshot(after), head_only=head_only)
                 elif path == "/api/live-preview":
                     preview = controller.live_preview_path()
                     if preview is None or not preview.exists():
@@ -349,17 +451,26 @@ def create_handler(controller: LocalPipelineController):
                     artifact = controller.artifact_path(
                         path[len("/artifacts/") :]
                     )
+                    mode = report_mode(self.path)
+                    report_sid = report_session(controller, artifact, mode) if artifact.suffix.lower() == ".html" else None
+                    if report_sid and mode not in ("snapshot", "editor"):
+                        self.send_response(HTTPStatus.FOUND)
+                        self.send_header("Location", workbench_url(report_sid))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
                     if (
                         artifact.is_file()
                         and artifact.suffix.lower() == ".html"
-                        and artifact.stat().st_size <= _MAX_INJECTED_HTML_BYTES
+                        and (report_sid or artifact.stat().st_size <= _MAX_INJECTED_HTML_BYTES)
                     ):
                         try:
                             raw_html = artifact.read_text(encoding="utf-8")
                         except UnicodeDecodeError:
                             self._send_file(artifact, head_only=head_only)
                         else:
-                            rendered = _inject_workbench_back_link(raw_html)
+                            rendered = (archive_view(raw_html, report_sid, mode) if report_sid
+                                        else _inject_workbench_back_link(raw_html))
                             self._send_bytes(
                                 rendered.encode("utf-8"),
                                 "text/html; charset=utf-8",
@@ -370,6 +481,9 @@ def create_handler(controller: LocalPipelineController):
                         self._send_file(artifact, head_only=head_only)
                 else:
                     self.send_error(HTTPStatus.NOT_FOUND)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # Seeking cancels the previous browser range request. Its response is already closed.
+                self.close_connection = True
             except (ValueError, RuntimeError, OSError) as exc:
                 self._send_json(
                     {"error": str(exc)},
@@ -379,24 +493,16 @@ def create_handler(controller: LocalPipelineController):
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            if path in ("/api/save_config", "/api/mirror/save_config"):
-                try:
-                    payload = self._read_json(max_bytes=MAX_REQUEST_BYTES)
-                    self._send_json(controller.mirror_save_config(payload))
-                except Exception as exc:
-                    self._send_json({"success": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-            if path in ("/api/preview_backview", "/api/mirror/preview_backview"):
-                try:
-                    payload = self._read_json(max_bytes=MAX_REQUEST_BYTES)
-                    jpeg_bytes = controller.mirror_preview_backview(payload)
-                    self._send_bytes(jpeg_bytes, "image/jpeg", no_cache=True)
-                except Exception as exc:
-                    self._send_json({"success": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-                return
-
             allowed_paths = {
+                "/api/motion-3d",
+                "/api/motion-3d/file",
+                "/api/mirror/open", "/api/save_config", "/api/mirror/save_config",
+                "/api/preview_backview", "/api/mirror/preview_backview",
+                "/api/astra",
                 "/api/preview",
+                "/api/video/context",
+                "/api/video/reference",
+                "/api/video/face-suggestion",
                 "/api/start",
                 "/api/prepare",
                 "/api/video/upload",
@@ -406,6 +512,7 @@ def create_handler(controller: LocalPipelineController):
                 "/api/roi/config",
                 "/api/ground/preview",
                 "/api/ground/info",
+                "/api/ground/check",
                 "/api/ground/save",
                 "/api/ground/profile/import",
                 "/api/players",
@@ -417,6 +524,8 @@ def create_handler(controller: LocalPipelineController):
                 "/api/players/training-history/restore",
                 "/api/players/training-history/restore-archive",
                 "/api/players/training-history/purge",
+                "/api/players/training-history/purge-preview",
+                "/api/players/training-history/purge-session",
                 "/api/sessions/assign-player",
                 "/api/sessions/assign-player-batch",
                 "/api/sessions/dedup-cleanup",
@@ -445,13 +554,46 @@ def create_handler(controller: LocalPipelineController):
                         else MAX_REQUEST_BYTES
                     )
                 )
-                if path == "/api/preview":
-                    image = controller.preview(payload)
-                    self._send_bytes(
-                        image,
-                        "image/jpeg",
-                        no_cache=True,
-                    )
+                remote_coach = path in ("/api/start", "/api/prepare") and (
+                    payload.get("astra_review") is True or payload.get("llm_coach", "off") != "off"
+                    or payload.get("deepseek_coach"))
+                if (path in ("/api/astra", "/api/video/face-suggestion", "/api/video/reference") or remote_coach) and not llm_review_request_is_local(self.headers):
+                    self._send_json({"error": "llm_requires_local_json_request"}, status=HTTPStatus.FORBIDDEN)
+                    return
+                if path in ("/api/motion-3d", "/api/motion-3d/file"):
+                    if not llm_review_request_is_local(self.headers):
+                        self._send_json({"error": "三维复盘仅支持本机访问"}, status=HTTPStatus.FORBIDDEN)
+                        return
+                    if path == "/api/motion-3d/file":
+                        result = file_motion.request(payload)
+                        if isinstance(result, bytes):
+                            self._send_bytes(result, "application/json; charset=utf-8", no_cache=True)
+                        else:
+                            self._send_json(result)
+                        return
+                    if not motion_slot.acquire(blocking=False):
+                        self._send_json({"error": "另一场三维复盘正在生成，请稍后重试"}, status=HTTPStatus.CONFLICT)
+                        return
+                    try:
+                        data = controller.review_center.motion_replay(payload)
+                    finally:
+                        motion_slot.release()
+                    self._send_bytes(data, "application/json; charset=utf-8", no_cache=True)
+                elif path == "/api/mirror/open":
+                    self._send_json(controller.mirror_open(payload))
+                elif path in ("/api/save_config", "/api/mirror/save_config"):
+                    self._send_json(controller.mirror_save_config(payload))
+                elif path in ("/api/preview_backview", "/api/mirror/preview_backview"):
+                    self._send_bytes(controller.mirror_preview_backview(payload), "image/jpeg", no_cache=True)
+                elif path == "/api/astra":
+                    self._send_json(controller.review_center.request(payload))
+                elif path in ("/api/video/context", "/api/video/face-suggestion"):
+                    self._send_json(controller.video_context(payload, face=path.endswith("/face-suggestion")))
+                elif path == "/api/video/reference":
+                    self._send_bytes(controller.video_reference(payload), "image/jpeg", no_cache=True)
+                elif path == "/api/preview":
+                    image, source_size = controller.preview_with_size(payload)
+                    self._send_bytes(image, "image/jpeg", no_cache=True, source_size=source_size)
                 elif path == "/api/start":
                     self._send_json(controller.start(payload))
                 elif path == "/api/prepare":
@@ -464,6 +606,8 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.ground_preview(payload))
                 elif path == '/api/ground/info':
                     self._send_json(controller.ground_info(payload))
+                elif path == '/api/ground/check':
+                    self._send_json(controller.save_ground_calibration(payload, check_only=True))
                 elif path == '/api/ground/save':
                     self._send_json(controller.save_ground_calibration(payload))
                 elif path == '/api/ground/profile/import':
@@ -480,6 +624,10 @@ def create_handler(controller: LocalPipelineController):
                     self._send_json(controller.training_history.set_avatar(payload))
                 elif path == "/api/players/training-history/purge":
                     self._send_json(controller.purge_missing_training_history(payload))
+                elif path in ("/api/players/training-history/purge-preview",
+                              "/api/players/training-history/purge-session"):
+                    from control_panel.session_purge import purge_session
+                    self._send_json(purge_session(controller, payload, preview=path.endswith("/purge-preview")))
                 elif path in (
                     "/api/players/training-history/delete",
                     "/api/players/training-history/restore",
@@ -501,6 +649,8 @@ def create_handler(controller: LocalPipelineController):
                 elif path == "/api/sessions/dedup-cleanup":
                     self._send_json(controller.cleanup_duplicate_sessions(payload))
                 elif path == "/api/manual-review/evaluate":
+                    if self.headers.get("X-Manual-Review-Version") is not None:
+                        payload["_expected_edit_version"] = self.headers["X-Manual-Review-Version"]
                     self._send_json(
                         controller.evaluate_manual_review(
                             payload,
@@ -574,6 +724,7 @@ def create_handler(controller: LocalPipelineController):
             payload: Dict[str, Any],
             status: HTTPStatus = HTTPStatus.OK,
             head_only: bool = False,
+            etag: Optional[str] = None,
         ):
             self._send_bytes(
                 json.dumps(
@@ -585,6 +736,7 @@ def create_handler(controller: LocalPipelineController):
                 status=status,
                 no_cache=True,
                 head_only=head_only,
+                etag=etag,
             )
 
         def _send_file(
@@ -605,42 +757,27 @@ def create_handler(controller: LocalPipelineController):
             if resolved_type in ("text/css", "text/javascript", "text/html"):
                 resolved_type = f"{resolved_type}; charset=utf-8"
             file_size = path.stat().st_size
-            range_header = self.headers.get("Range")
-            if range_header and range_header.startswith("bytes="):
-                try:
-                    ranges = range_header[6:].split("-", 1)
-                    start = int(ranges[0]) if ranges[0] else 0
-                    end = int(ranges[1]) if ranges[1] else file_size - 1
-                    end = min(end, file_size - 1)
-                    if start > end or start >= file_size:
-                        self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
-                        self.send_header("Content-Range", f"bytes */{file_size}")
-                        self.end_headers()
-                        return
-                    length = end - start + 1
-                    chunk = b""
-                    if not head_only:
-                        with path.open("rb") as f:
-                            f.seek(start)
-                            chunk = f.read(length)
-                    self.send_response(int(HTTPStatus.PARTIAL_CONTENT))
-                    self.send_header("Content-Type", resolved_type)
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                    self.send_header("Content-Length", str(length))
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("X-Content-Type-Options", "nosniff")
-                    if no_cache:
-                        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            start, end = 0, file_size - 1
+            requested = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range", ""))
+            if requested:
+                first, last = requested.groups()
+                if first:
+                    start = int(first)
+                    if last:
+                        end = min(end, int(last))
+                else:
+                    start = max(0, file_size - int(last or 0))
+                if start > end:
+                    self.send_response(int(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE))
+                    self.send_header("Content-Range", f"bytes */{file_size}")
                     self.end_headers()
-                    if not head_only:
-                        self.wfile.write(chunk)
                     return
-                except Exception:
-                    pass
-
-            self.send_response(int(HTTPStatus.OK))
+            length = end - start + 1
+            self.send_response(int(HTTPStatus.PARTIAL_CONTENT if requested else HTTPStatus.OK))
+            if requested:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
             self.send_header("Content-Type", resolved_type)
-            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Length", str(length))
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -652,8 +789,15 @@ def create_handler(controller: LocalPipelineController):
             self.end_headers()
             if not head_only:
                 with path.open("rb") as f:
-                    shutil.copyfileobj(f, self.wfile)
-
+                    f.seek(start)
+                    # Browsers often ask for the entire remaining movie, then seek again.
+                    while length:
+                        chunk = f.read(min(length, 256 * 1024))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        length -= len(chunk)
 
         def _send_bytes(
             self,
@@ -662,12 +806,18 @@ def create_handler(controller: LocalPipelineController):
             status: HTTPStatus = HTTPStatus.OK,
             no_cache: bool = False,
             head_only: bool = False,
+            source_size=None,
+            etag: Optional[str] = None,
         ):
             self.send_response(int(status))
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if etag:
+                self.send_header("ETag", etag)
+            if source_size:
+                self.send_header("X-Source-Size", "%dx%d" % source_size)
             if no_cache:
                 self.send_header(
                     "Cache-Control",

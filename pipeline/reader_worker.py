@@ -5,6 +5,7 @@ Moved verbatim from main_pipe.py:MultiprocessPipeline; bound back as methods."""
 from __future__ import annotations
 
 from multiprocessing import shared_memory
+from control_panel.recording_time import RecordingClock
 from reader_runtime import DeadlinePacer, SourceFrameClock, SourceMediaClock
 import cv2
 import numpy as np
@@ -53,6 +54,7 @@ def run_reader_process(self, ignore_child_interrupts_fn=None, deadline_pacer_cls
         self.is_stream_source
         and (self.config.get('pipeline_perf') or {}).get('stream_nominal_fps_enabled', True)
     )
+    clock = RecordingClock() if getattr(self, 'recording_clock', None) is not None else None
     media_clock = SourceMediaClock(
         self.fps,
         "stream" if self.is_stream_source else "video_file",
@@ -133,6 +135,8 @@ def run_reader_process(self, ignore_child_interrupts_fn=None, deadline_pacer_cls
                 source_frame_id,
                 cap.get(cv2.CAP_PROP_POS_MSEC) if not self.is_stream_source else None,
             )
+            if clock is not None and not clock.done:
+                clock.observe(captured_at if self.is_stream_source else source_time['timestamp_seconds'], frame)
             if frame is not shared_frames[slot]:
                 shared_frames[slot][:] = frame[:]
             import struct
@@ -150,6 +154,9 @@ def run_reader_process(self, ignore_child_interrupts_fn=None, deadline_pacer_cls
             if delay > 0 and self.stop_event.wait(delay):
                 break
     finally:
+        result = clock.result() if clock else None
+        if result:
+            self.recording_clock[:] = (result[0], int(result[1] == 'osd_inferred'), result[2])
         cap.release()
         for s in shms:
             s.close()

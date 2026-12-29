@@ -148,10 +148,18 @@ const request=async(path,payload)=>{calls.push({path,payload});return {message:'
             root=Path(directory);controller=self.controller(root);before=controller.roi_config_path.read_bytes()
             controller.import_ground_camera_profile({'target_stream_id':'court02-main','calibration':self.document()})
             upload=root/'data/control_uploads';upload.mkdir(parents=True);video_id='d'*32+'.mp4';(upload/video_id).write_bytes(b'next video')
-            (root/'main_pipe.py').write_text('import time;time.sleep(.1)\n')
+            (root/'main_pipe.py').write_text('pass\n')
+            runtime = {}
+            spawn = controller._spawn_analysis
+
+            def capture_runtime(*args, **kwargs):
+                launch = spawn(*args, **kwargs)
+                runtime.update(yaml.safe_load((launch.runtime_directory / 'runtime_config.yaml').read_text()))
+                return launch
+
             try:
-                controller.start({'stream_id':'local_video','mapped_stream_id':'court02-main','video_id':video_id,'output_dir':'outputs','session_name':'profile','realtime_swing_events':False,'realtime_coach':False})
-                runtime=yaml.safe_load((controller._runtime_directory/'runtime_config.yaml').read_text())
+                with patch.object(controller, '_spawn_analysis', side_effect=capture_runtime):
+                    controller.start({'stream_id':'local_video','mapped_stream_id':'court02-main','video_id':video_id,'output_dir':'outputs','session_name':'profile','realtime_swing_events':False,'realtime_coach':False})
                 self.assertEqual(runtime['ground_reference']['application']['scope'],'camera_profile')
                 self.assertEqual(runtime['ground_reference']['calibration']['binding']['source_id'],source_binding(str(upload/video_id),'court02-main')['source_id'])
                 self.assertFalse(runtime['ground_reference']['calibration']['correspondence_confirmed'])

@@ -201,6 +201,8 @@ class ControlSettings:
     racket_model_profile: str = "configured"
     pose_model: str = "configured"
     analysis_mode: str = "standard"
+    llm_coach: str = "off"
+    live_3d_preview: bool = False
 
     @classmethod
     def from_payload(cls, payload: Dict[str, Any]) -> "ControlSettings":
@@ -217,7 +219,12 @@ class ControlSettings:
         if not output_dir:
             raise ValueError("output_dir 不能为空")
         realtime_coach = _bool(payload, "realtime_coach", True)
-        deepseek_coach = _bool(payload, "deepseek_coach", False)
+        legacy_deepseek = _bool(payload, "deepseek_coach", False)
+        llm_coach = str(payload.get("llm_coach", "deepseek" if legacy_deepseek else "off"))
+        if llm_coach not in ("off", "astra", "deepseek") or (legacy_deepseek and llm_coach != "deepseek"):
+            raise ValueError("请只选择一个逐拍旁路模型")
+        deepseek_coach = llm_coach == "deepseek"
+        realtime_coach = realtime_coach or llm_coach != "off"
         coach_tts = _bool(payload, "coach_tts", False)
         realtime_swing_events = (
             _bool(payload, "realtime_swing_events", True)
@@ -363,6 +370,7 @@ class ControlSettings:
                 integer=True,
             ),
             deepseek_coach=deepseek_coach,
+            llm_coach=llm_coach,
             coach_tts=coach_tts,
             coach_tts_playback=_bool(payload, "coach_tts_playback", True),
             hdmi_output=_bool(payload, "hdmi_output", False),
@@ -383,6 +391,7 @@ class ControlSettings:
                 integer=True,
             ),
             algo2_dual_view=_bool(payload, "algo2_dual_view", False),
+            live_3d_preview=_bool(payload, "live_3d_preview", False),
         )
 
 
@@ -444,6 +453,11 @@ def load_stream_profiles(path: Path) -> List[Dict[str, Any]]:
                 and len(frame_size) >= 2
                 else [0, 0],
                 "default": bool(profile.get("default", False)),
+                "exclusion_polygons": [
+                    item.get("points") if isinstance(item, dict) else item
+                    for item in (profile.get("exclusion_polygons") or profile.get("exclusion_zones") or [])
+                    if isinstance(item, list) or (isinstance(item, dict) and isinstance(item.get("points"), list))
+                ],
                 "mirror_view": {
                     **dict(profile.get("mirror_view") or {}),
                     **({"polygon": sort_points_tl_tr_br_bl(profile["mirror_view"]["polygon"])}

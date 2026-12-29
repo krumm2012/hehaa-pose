@@ -1,4 +1,4 @@
-"""Asynchronous DeepSeek sidecar guidance for completed Swing events."""
+"""Bounded, optional DeepSeek or Astra guidance for completed swings."""
 
 from __future__ import annotations
 
@@ -15,6 +15,28 @@ from deepseek_evidence_view import build_deepseek_evidence_view
 from swing_coach_data_collector import build_coach_dataset
 from swing_motion_features import extract_motion_features
 from swing_quality_policy import is_ball_capture_advice
+
+# The model chooses the replay target. Coaching prompts stay local and cannot
+# turn uncalibrated image coordinates into technique scores.
+REPLAY_GUIDES = {
+    "contact": ("球与球拍", "逐帧看球和拍框靠近、分开的过程。", "能否定位最近的一帧？有遮挡就保留待核对。"),
+    "turn": ("肩髋配合", "慢放准备到前挥，分别看肩线和髋线何时改变方向。", "换到下一拍，能否看清两条线各自的转动起点？"),
+    "support": ("脚下支撑", "从准备到随挥，跟踪双脚落地和再次起步。", "下一拍能否看清最后一步落地和回位第一步？"),
+    "racket": ("挥拍路径", "从引拍末端慢放到随挥，沿拍框中心看移动方向。", "相邻帧能否连续跟到同一支拍？跳点处先核对原片。"),
+    "sequence": ("整拍节奏", "慢放整拍，找出引拍转为向前挥动的时刻。", "对照下一拍同类动作，能否找出同一个转换点？"),
+}
+
+ADVICE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["message", "focus", "category", "evidence_frames", "confidence", "review_target"],
+    "properties": {
+        "message": {"type": "string"}, "focus": {"type": "string"},
+        "category": {"type": "string", "enum": ["capture", "review", "technique", "positive"]},
+        "evidence_frames": {"type": "array", "items": {"type": "integer"}},
+        "confidence": {"type": "number"},
+        "review_target": {"type": "string", "enum": list(REPLAY_GUIDES)},
+    },
+}
 
 
 class EvidencePolicyError(ValueError):
@@ -47,7 +69,7 @@ class UrllibDeepSeekTransport:
             return json.loads(response.read().decode("utf-8"))
 
 
-class DeepSeekCoachSidecar:
+class RealtimeCoachSidecar:
     """Generate optional remote advice without delaying local Coach output."""
 
     HARD_MAX_CHARS = 15
@@ -62,16 +84,28 @@ class DeepSeekCoachSidecar:
         workers: int = 2,
         transport=None,
         max_pending: int = 2,
+        provider: str = "deepseek",
     ):
-        self.api_key = str(api_key or "")
-        self.model = str(model or "deepseek-v4-flash")
-        self.base_url = str(base_url or "https://api.deepseek.com")
+        self.provider = provider
+        self.source = provider + "_sidecar"
+        if provider == "astra":
+            import astra_transport
+            self.model = astra_transport.MODEL
+            self.available = astra_transport.configured()
+            self.transport = astra_transport.responses
+        elif provider == "deepseek":
+            self.api_key = str(api_key or "").strip()
+            self.available = bool(self.api_key)
+            self.model = str(model or "deepseek-v4-flash")
+            self.base_url = str(base_url or "https://api.deepseek.com")
+            self.transport = transport or UrllibDeepSeekTransport()
+        else:
+            raise ValueError("Unknown coach provider")
         self.timeout_seconds = max(0.2, float(timeout_seconds))
         self.max_chars = min(self.HARD_MAX_CHARS, max(1, int(max_chars)))
-        self.transport = transport or UrllibDeepSeekTransport()
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, int(workers)),
-            thread_name_prefix="deepseek-coach",
+            thread_name_prefix=provider + "-coach",
         )
         self._futures = set()
         self._lock = threading.RLock()
@@ -88,10 +122,10 @@ class DeepSeekCoachSidecar:
         """Queue one completed event and deliver a status document to callback."""
         with self._lock:
             if self._closed:
-                raise RuntimeError("Cannot submit after the DeepSeek Coach sidecar is closed")
+                raise RuntimeError("Cannot submit after the coach sidecar is closed")
             if len(self._futures) >= self._capacity:
                 future = Future()
-                future.set_result({"status": "skipped", "reason": "deepseek_backlog", "model": self.model})
+                future.set_result({"status": "skipped", "reason": self.provider + "_backlog", "model": self.model})
             else:
                 future = self._executor.submit(
                     self._generate_queued, time.perf_counter(),
@@ -111,19 +145,20 @@ class DeepSeekCoachSidecar:
     def _generate_queued(self, submitted, *args):
         queued_ms = self._elapsed_ms(submitted)
         if queued_ms > self.timeout_seconds * 1000:
-            return {"status": "skipped", "reason": "stale_request", "queue_ms": queued_ms}
+            return {"status": "skipped", "reason": "stale_request", "queue_ms": queued_ms,
+                    "total_latency_ms": queued_ms}
         result = self._generate(*args)
         result["queue_ms"] = queued_ms
         result["total_latency_ms"] = self._elapsed_ms(submitted)
         return result
 
     def close(self) -> None:
-        """Wait only for bounded in-flight HTTP calls."""
+        """Drain accepted swings, including the final flush. Queue expiry still applies."""
         if self._closed:
             return
         with self._lock:
             self._closed = True
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._executor.shutdown(wait=True)
 
     def _generate(
         self,
@@ -132,12 +167,12 @@ class DeepSeekCoachSidecar:
         evidence_packet: Optional[Dict],
     ) -> Dict:
         started = time.perf_counter()
-        if not self.api_key:
+        if not self.available:
             return {
                 "status": "unavailable",
                 "reason": "missing_api_key",
                 "model": self.model,
-                "source": "deepseek_sidecar",
+                "source": self.source,
                 "latency_ms": 0,
             }
         try:
@@ -146,19 +181,13 @@ class DeepSeekCoachSidecar:
                 frame_records=frame_records,
                 evidence_packet=evidence_packet,
             )
-            response = self.transport.complete(
-                base_url=self.base_url,
-                api_key=self.api_key,
-                payload=self._request_payload_from_view(model_view),
-                timeout=self.timeout_seconds,
-            )
-            content = response["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
+            parsed, usage = self._complete(model_view)
             message = self._normalize_message(parsed.get("message"))
             if not message:
-                raise ValueError("DeepSeek returned an empty advice message")
+                raise ValueError("Empty advice message")
             category = str(parsed.get("category") or "").strip().lower()
             self._validate_advice(parsed, message, category, model_view)
+            guide = self._replay_guide(parsed, model_view)
             evidence_frames = [
                 int(frame_id)
                 for frame_id in parsed.get("evidence_frames") or []
@@ -175,18 +204,98 @@ class DeepSeekCoachSidecar:
                 "evidence_frames": evidence_frames[:8],
                 "confidence": round(confidence, 4),
                 "model": self.model,
-                "source": "deepseek_sidecar",
+                "source": self.source,
+                **usage,
+                **guide,
                 "latency_ms": self._elapsed_ms(started),
             }
         except Exception as exc:
             return {
                 "status": "failed",
                 "error_type": type(exc).__name__,
-                "error": str(exc)[:200],
+                "reason": "evidence_rejected" if isinstance(exc, EvidencePolicyError) else "provider_error",
                 "model": self.model,
-                "source": "deepseek_sidecar",
+                "source": self.source,
                 "latency_ms": self._elapsed_ms(started),
             }
+
+    @staticmethod
+    def _astra_frame(frame):
+        def point(value):
+            if isinstance(value, (list, tuple)) and len(value) >= 2 and all(
+                type(v) in (float, int) for v in value[:2]
+            ):
+                return value[:2]
+            return None
+
+        observations = frame.get("observations") or {}
+        racket = observations.get("racket") or {}
+        return {
+            "frame_id": frame["frame_id"],
+            "motion": {k: v for k, v in (frame.get("motion") or {}).items() if type(v) in (int, float)},
+            "observations": {
+                "ball": point(observations.get("ball")),
+                "racket_center": point(racket.get("center")),
+                "pose": {k: point(v) for k, v in (observations.get("pose") or {}).items()},
+            },
+        }
+
+    @staticmethod
+    def _replay_options(view, event):
+        options = {key: [] for key in REPLAY_GUIDES}
+        flags = event.get("quality_flags") or {}
+        window = {n for n in flags.get("ball_contact_window_frame_ids") or [] if type(n) is int}
+        if not window and type(event.get("contact_frame")) is int:
+            window.add(event["contact_frame"])
+        for row in view["frame_sequence"]:
+            frame = RealtimeCoachSidecar._astra_frame(row)
+            fid, obs = frame["frame_id"], frame["observations"]
+            if type(fid) is not int or fid < 0:
+                continue
+            options["sequence"].append(fid)
+            if obs["racket_center"]:
+                options["racket"].append(fid)
+                if obs["ball"] and fid in window and not event.get("is_shadow_swing"):
+                    options["contact"].append(fid)
+            pose = obs["pose"]
+            for key, joints in (("turn", ("shoulder", "hip")), ("support", ("ankle",))):
+                if all(pose.get(side + "_" + joint) for joint in joints for side in ("left", "right")):
+                    options[key].append(fid)
+        return {key: ids for key, ids in options.items() if ids}
+
+    @staticmethod
+    def _replay_guide(parsed, view):
+        if "review_target" not in parsed:  # Older compatible providers
+            return {}
+        target = parsed["review_target"]
+        available = view["review_options"].get(target, [])
+        refs = parsed["evidence_frames"]
+        if len(refs) > 8 or not set(available).intersection(refs):
+            raise EvidencePolicyError("review target requires a matching observation")
+        title, action, check = REPLAY_GUIDES[target]
+        return {"review_target": target, "replay_guide": {
+            "title": title, "action": action, "check": check,
+            "frames": [fid for fid in refs if fid in available],
+        }}
+
+    def _complete(self, view):
+        if self.provider == "astra":
+            # Only numeric observations and coaching policy. Exclude paths, identity,
+            # historical text, image data and preceding model replies.
+            event = view["event"]
+            facts = {
+                "event": {k: event[k] for k in ("stroke_type", "start_frame", "contact_frame",
+                                                "end_frame", "peak_frame") if k in event},
+                "decision_policy": view["decision_policy"],
+                "review_options": view["review_options"],
+                "frame_sequence": [self._astra_frame(frame) for frame in view["frame_sequence"]],
+            }
+            parsed, meta = self.transport(self._instructions(), facts, ADVICE_SCHEMA, timeout=self.timeout_seconds)
+            return parsed, {"usage": {k: meta.get(k) for k in ("input_tokens", "output_tokens", "cached_tokens")}}
+        response = self.transport.complete(
+            base_url=self.base_url, api_key=self.api_key,
+            payload=self._request_payload_from_view(view), timeout=self.timeout_seconds)
+        return json.loads(response["choices"][0]["message"]["content"]), {}
 
     def _request_payload(
         self,
@@ -215,10 +324,12 @@ class DeepSeekCoachSidecar:
         model_view.setdefault("decision_policy", {})[
             "max_advice_chars"
         ] = self.max_chars
+        model_view["review_options"] = self._replay_options(model_view, event)
         return model_view
 
-    def _request_payload_from_view(self, model_view: Dict) -> Dict:
-        system_prompt = (
+    @staticmethod
+    def _instructions():
+        return (
             "你是谨慎、简洁的实时网球教练。输入是按证据优先级整理的挥拍JSON。"
             "必须遵守decision_policy：只能使用allowed_advice_categories，绝不讨论"
             "prohibited_claims；null、缺失或低置信度都代表证据不足，不能自行补全。"
@@ -232,16 +343,21 @@ class DeepSeekCoachSidecar:
             "像素和每处理帧速度仅为未校准观测，不能生成技术子分或对标职业标准。"
             "不得讨论blocked_advice_topics、上旋、拍面、落点等被禁止结论。"
             "综合整个frame_sequence，只选一个最重要且立刻可执行的动作。"
+            "review_target从review_options已有键中选一个与建议相符的回看重点，引用1至8帧，至少一帧在该项列表中。"
+            "contact为候选帧附近球拍与球同框，不能确认触球；turn为肩髋，support为双脚，racket为拍框，sequence为整拍。"
+            "优先选择可核对的具体部位。复核时用口语点明看什么变化，不要只说慢放复核，也不要推断技术好坏。"
             "message必须是自然简短中文，不超过decision_policy.max_advice_chars；"
             "拍摄画面使用“入镜”，不要使用“导入”。focus使用snake_case英文标签。"
-            "evidence_frames只能引用输入中真实存在的frame_id。只输出JSON对象："
+            "evidence_frames只能引用本拍真实存在的整数frame_id。技术和正向评价须引用相应候选证据帧。只输出JSON对象："
             '{"message":"建议","focus":"标签","category":"capture|review|technique|positive",'
-            '"evidence_frames":[帧号],"confidence":0到1}。'
+            '"review_target":"回看键","evidence_frames":[帧号],"confidence":0到1}。'
         )
+
+    def _request_payload_from_view(self, model_view: Dict) -> Dict:
         return {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": self._instructions()},
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -254,7 +370,7 @@ class DeepSeekCoachSidecar:
             "thinking": {"type": "disabled"},
             "response_format": {"type": "json_object"},
             "temperature": 0.1,
-            "max_tokens": 120,
+            "max_tokens": 180,
             "stream": False,
         }
 
@@ -277,7 +393,7 @@ class DeepSeekCoachSidecar:
                 event_copy["end_frame"] - event_copy["start_frame"] + 1,
             )
         features = extract_motion_features(records)
-        fps = DeepSeekCoachSidecar._estimate_fps(records)
+        fps = RealtimeCoachSidecar._estimate_fps(records)
         coach_metrics = {}
         if records and frame_ids:
             coach_document = build_coach_dataset(
@@ -383,15 +499,24 @@ class DeepSeekCoachSidecar:
             raise EvidencePolicyError(
                 f"advice focus {response_focus or 'missing'} is not an evidence candidate"
             )
-        valid_frames = {
-            int(row["frame_id"])
-            for row in model_view.get("frame_sequence") or []
-        }
+        event = model_view.get("event") or {}
+        start, end = event.get("start_frame"), event.get("end_frame")
+        valid_frames = {row["frame_id"] for row in model_view.get("frame_sequence") or []
+                        if type(row.get("frame_id")) is int and row["frame_id"] >= 0
+                        and (start is None or type(start) is int and row["frame_id"] >= start)
+                        and (end is None or type(end) is int and row["frame_id"] <= end)}
         evidence_frames = parsed.get("evidence_frames")
         if not isinstance(evidence_frames, list):
             raise EvidencePolicyError("evidence_frames must be a list")
-        if any(int(frame_id) not in valid_frames for frame_id in evidence_frames):
+        if any(type(f) is not int or f not in valid_frames for f in evidence_frames):
             raise EvidencePolicyError("advice cites a frame outside the event")
+        if category in {"technique", "positive"}:
+            anchors = {f for candidate in candidates if candidate.get("focus") == response_focus
+                       for f in candidate.get("evidence_frames") or [] if type(f) is int}
+            if (policy.get("coaching_allowed") is not True or not response_focus
+                    or response_focus not in candidate_focuses or not evidence_frames
+                    or (anchors and not anchors.intersection(evidence_frames[:8]))):
+                raise EvidencePolicyError("technical advice requires evidence for the selected focus")
         claim_text = f"{parsed.get('focus') or ''} {message}".lower()
         if (
             "intermittent_ball_detection"
@@ -418,10 +543,10 @@ class DeepSeekCoachSidecar:
                     f"advice uses prohibited claim {claim}"
                 )
 
-    @staticmethod
-    def _deliver(future: Future, callback: Callable[[Dict], None]) -> None:
+    def _deliver(self, future: Future, callback: Callable[[Dict], None]) -> None:
         try:
-            callback({"status": "skipped", "reason": "session_closed"} if future.cancelled() else future.result())
+            data = {"status": "skipped", "reason": "session_closed"} if future.cancelled() else future.result()
+            callback({"model": self.model, "source": self.source, **data})
         except Exception:
             # Callback failures must not escape the sidecar worker thread.
             return
@@ -429,3 +554,7 @@ class DeepSeekCoachSidecar:
     @staticmethod
     def _elapsed_ms(started: float) -> int:
         return max(0, int(round((time.perf_counter() - started) * 1000)))
+
+
+# Existing CLI scripts may still import the original class name.
+DeepSeekCoachSidecar = RealtimeCoachSidecar

@@ -8,6 +8,26 @@
     "configs/dual_view_config.yaml": "efd9e510a4d20714e669f4876bcc305d879d407b2c2f79b0a58d78584983094b",
     "configs/roi_config.yaml": "adc235de740ed992d71266cdd3c3be88c402983685b3170de479ca5db52eb9a4"
   },
+  "geometry": {
+    "schema": "tennis.benchmark-camera-geometry.v1",
+    "roi": {
+      "path": "geometry/20261209/roi.yaml",
+      "sha256": "0da3dd9e192e202238b979086b2cb4813e14bb1cf13efb29beb8b29b1ab161ad",
+      "source_sha256": "adc235de740ed992d71266cdd3c3be88c402983685b3170de479ca5db52eb9a4"
+    },
+    "dual_view": {
+      "path": "geometry/20261209/dual_view.yaml",
+      "sha256": "7d7001114f5f66f557b3aa1e995fffbf3f2ddcfdc1c934c848560d416b7bfc4c",
+      "source_sha256": "efd9e510a4d20714e669f4876bcc305d879d407b2c2f79b0a58d78584983094b"
+    },
+    "roi_settings": {
+      "enabled": true,
+      "auto_load_config": true,
+      "crop_margin": 12,
+      "preserve_upper_airspace": true,
+      "filter_balls_outside_roi": true
+    }
+  },
   "videos": [
     {
       "id": "court01-main_04.39",

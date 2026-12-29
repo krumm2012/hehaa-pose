@@ -12,8 +12,11 @@ from swing_event_classifier import classify_swing_event
 from motion_time_contract import (REFERENCE_HZ, SMOOTH_SECONDS, candidate_timeline,
                                   attach_candidate_timing)
 from metric_source_windows import MetricWindowContext
+from ball_observation_contract import measurement_ball
+from observation_policy import finite_number, finite_point
+from racket_identity import BOX_PADDING_RATIO, feature_identity, valid_box, wrist_gap
 from swing_quality_policy import (
-    BALL_CONTACT_WINDOW_RADIUS,
+    BALL_CONTACT_WINDOW_RADIUS, RACKET_CONTACT_DISTANCE_PX,
     ball_tracking_requires_capture,
 )
 
@@ -557,6 +560,85 @@ def _evaluate_swing_kinematic_bounds(
     return wrist_sweep, arm_range
 
 
+def _observed_review_racket(row):
+    """Only a current measurement with a hand-supported detector box may anchor review."""
+    support = row.get("racket_support_box")
+    point = finite_point(row.get("racket_measurement_point"))
+    wrist = finite_point(row.get("wrist"))
+    if (point is None or wrist is None or row.get("racket_center_source") != "detected"
+            or not isinstance(support, dict) or type(support.get("source_frame_id")) is not int
+            or support["source_frame_id"] != row["frame_id"] or not valid_box(support.get("box"))):
+        return None
+    box = support["box"]
+    padding = BOX_PADDING_RATIO * math.dist(box[:2], box[2:])
+    if max(wrist_gap(box, [wrist]), wrist_gap(box, [point])) > padding:
+        return None
+    identity = feature_identity(row), support.get("source"), support.get("track_id")
+    return point, box, identity
+
+
+def _racket_review_anchor(window):
+    """Locate an unknown hit for review without creating a ball or a contact score.
+
+    A corrected racket track can lose a false peak and leave follow-through as
+    the strongest motion. Consider only one short gap with a reversal of the
+    observed ball direction and consecutive front-racket support in the gap.
+    """
+    if not window.qualified or list(window.by_id) != window.ids:
+        return None
+    rows, times = window.by_id, window.times
+    balls = {}
+    for fid, row in rows.items():
+        if not isinstance(row.get("ball_observation"), dict):
+            return None
+        ball, provenance = measurement_ball(row)
+        if provenance == "fresh_model_observation":
+            # Do not re-anchor a real contact even at a rounded zero score.
+            distance = finite_number(row.get("ball_racket_distance"))
+            if distance is not None and distance <= RACKET_CONTACT_DISTANCE_PX:
+                return None
+            balls[fid] = ball
+    observed = list(balls)
+    radius = BALL_CONTACT_WINDOW_RADIUS / REFERENCE_HZ
+    proposals = []
+    for left, right in zip(observed, observed[1:]):
+        if (not 2 <= right-left-1 <= BALL_CONTACT_WINDOW_RADIUS
+                or left-1 not in balls or right+1 not in balls):
+            continue
+        gap = range(left+1, right)
+        if (any(i not in times or times[i]-times[i-1] > SMOOTH_SECONDS
+                for i in range(left, right+2))
+                or any(rows[i].get("ball") is not None for i in gap)):
+            continue
+        a, b, c, d = (balls[i] for i in (left-1, left, right, right+1))
+        if sum((y-x)*(v-u) for x, y, u, v in zip(a, b, c, d)) >= 0:
+            continue
+        rackets = {i: _observed_review_racket(rows[i]) for i in gap}
+        ranked = []
+        for i, racket in rackets.items():
+            if not racket or max(times[i]-times[left], times[right]-times[i]) > radius:
+                continue
+            point, box, identity = racket
+            neighbors = [j for j in (i-1, i+1) if rackets.get(j) and rackets[j][2] == identity
+                         and wrist_gap(box, [rackets[j][0]]) == 0]
+            if not neighbors:
+                continue
+            if max(wrist_gap(box, [b]), wrist_gap(box, [c])) > RACKET_CONTACT_DISTANCE_PX:
+                continue
+            before, after = math.dist(point, b), math.dist(point, c)
+            if before < math.dist(point, a) and after < math.dist(point, d):
+                ranked.append((max(before, after), i, neighbors))
+        ranked.sort()
+        if ranked:
+            if len(ranked) > 1 and math.isclose(ranked[0][0], ranked[1][0]):
+                return None
+            _, fid, neighbors = ranked[0]
+            proposals.append({"review_frame_id": fid, "racket_frame_ids": sorted([fid] + neighbors),
+                              "observed_ball_frame_ids": [left-1, left, right, right+1],
+                              "missing_ball_frame_ids": list(gap), "measurement_eligible": False})
+    return proposals[0] if len(proposals) == 1 else None
+
+
 def _best_contact_frame(features: List[Dict], start_idx: int, end_idx: int,
                         peak_idx: int, evidence: Optional[Dict] = None) -> int:
     event_features = features[start_idx : end_idx + 1]
@@ -570,19 +652,24 @@ def _best_contact_frame(features: List[Dict], start_idx: int, end_idx: int,
         fid = int(feature['frame_id'])
         return abs(windows.times[fid] - windows.times[peak_frame]) if qualified else abs(fid - peak_frame)
     best = max(scored, key=lambda f: (float(f['contact_score']), -distance(f))) if scored else None
-    selected = int(best['frame_id']) if best else peak_frame
+    review = _racket_review_anchor(windows) if qualified and not best else None
+    selected = int(best['frame_id']) if best else (review['review_frame_id'] if review else peak_frame)
     if evidence is not None:
-        evidence.update(policy_version='contact_candidate_selection_v2_source_time',
+        fallback = 'unconfirmed_racket_review_inside_ball_gap' if review else 'no_positive_contact_score_using_motion_peak_candidate'
+        evidence.update(policy_version='contact_candidate_selection_v3_front_racket',
             source_time_qualified=qualified,
             tie_break_basis='media_pts' if qualified else 'source_frame_offsets_unverified',
-            tie_break_semantics='nearest_motion_peak_among_equal_candidate_scores',
+            tie_break_semantics=('minimize_worst_distance_to_observed_ball_endpoints' if review
+                                 else 'nearest_motion_peak_among_equal_candidate_scores'),
             selected_source_frame_id=selected, peak_source_frame_id=peak_frame,
             selected_score=best['contact_score'] if best else None,
             tied_candidate_frame_ids=[f['frame_id'] for f in scored
                 if best and f['contact_score'] == best['contact_score']],
             reasons=list(windows.reasons) + ([] if qualified else ['candidate_window_time_unverified'])
-                + ([] if best else ['no_positive_contact_score_using_motion_peak_candidate']),
+                + ([] if best else [fallback]),
             accuracy_validated=False, sensor_exposure_verified=False, coach_eligible=False)
+        if review:
+            evidence['racket_gap_review'] = review
     return selected
 
 
@@ -837,7 +924,11 @@ def _segment_by_peaks(
     if not source_timed and len(features) < 60:
         return None
 
-    peak_floor = _robust_peak_floor(energy, min_peak_energy)
+    # A step with suspect PTS has observation-order units. Keep it as a
+    # candidate cue, but never use it to set a rate threshold for the clip.
+    reference = [value for value, row in zip(energy, features)
+                 if not source_timed or not (row.get('candidate_motion') or {}).get('interval_exclusion')]
+    peak_floor = _robust_peak_floor(reference or energy, min_peak_energy)
     peak_min_distance_seconds = max(float(min_event_gap) / REFERENCE_HZ, 1.6)
     edge_margin_seconds = max(float(min_event_frames) / REFERENCE_HZ, 0.35)
     candidates = _local_peak_candidates(

@@ -2,9 +2,10 @@
 import math
 from statistics import median
 from image_motion_measurements import source_timestamp
+from racket_identity import feature_identity
 from observation_policy import qualified_front_point, finite_number
 
-POLICY = 'osd_observation_qualification_v6_finite_values'
+POLICY = 'osd_observation_qualification_v7_racket_identity'
 PARAMETERS = {'minimum_coverage': .8, 'minimum_point_score': .5,
               'minimum_ankle_span_body_width': .2, 'maximum_foot_range_deg': 25,
               'hip_motion_floor_body_width': .04}
@@ -78,8 +79,11 @@ def qualify_extended_observations(ext, event, frames, features, scale):
     anchor_reasons=[] if contact_status in ('candidate','confirmed') else ['contact_anchor_unconfirmed']
     ids=window(.48,0)
     valid=[]
+    contact_identity = feature_identity(feats.get(contact, {}))
     for i in ids:
         feat_i = feats.get(i, {})
+        if feature_identity(feat_i) != contact_identity:
+            continue
         pt = feat_i.get('racket_measurement_point')
         if pt is None:
             continue
@@ -87,11 +91,14 @@ def qualify_extended_observations(ext, event, frames, features, scale):
             rpose = rows[i].get('racket_pose') or {}
             if isinstance(rpose, dict) and rpose.get('status') == 'observed' and rpose.get('frame_id') in (None, i):
                 valid.append(i)
-                continue
+            continue
         detections=rows[i].get('rackets') or []
         d=detections[0] if isinstance(detections, (list, tuple)) and detections and isinstance(detections[0], dict) else {}
         score = finite_number(d.get('confidence'))
-        if d.get('observed') is True and score is not None and .5<=score<=1 and (d.get('source_frame_id') is None or (type(d['source_frame_id']) is int and d['source_frame_id'] == i)):
+        if (d.get('observed') is True and score is not None and .5<=score<=1
+                and not d.get('recovered_from_mirror') and d.get('measurement_eligible') is not False
+                and d.get('association_view') != 'back'
+                and (d.get('source_frame_id') is None or (type(d['source_frame_id']) is int and d['source_frame_id'] == i))):
             valid.append(i)
     reasons=list(anchor_reasons)
     if len(valid)<5: reasons.append('too_few_racket_observations')
@@ -109,7 +116,7 @@ def qualify_extended_observations(ext, event, frames, features, scale):
         if not dx and not dy: reasons.append('path_endpoints_coincide')
     else:
         low_id=None
-    record('brush_angle',ids,valid,reasons,{'definition':'box-centre chord from lowest observed point to contact candidate; not brush/spin', 'window_seconds':[-.48,0], 'path_endpoint_frames':[low_id,contact]})
+    record('brush_angle',ids,valid,reasons,{'definition':'same-point image chord from lowest observation to contact candidate', 'point_type':contact_identity[0], 'window_seconds':[-.48,0], 'path_endpoint_frames':[low_id,contact]})
 
     ids=window(.12,.12);valid=[];angles=[];spans=[]
     for i in ids:

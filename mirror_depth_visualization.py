@@ -5,7 +5,7 @@ mirror_depth_visualization.py
 基于室内训练仓物理光学关系（正面高挂相机 + 选手站位 + 后墙平镜），
 生成 2.5D Isometric 立体空间几何模型与光线追迹（Ray Optics）矢量图（SVG/HTML）。
 
-核心物理参数与公式：
+无会话标定时的示意参数（仅用于光路图）：
 - 相机光心：位于 (X=0, Y=0, H_cam=3.3m)，俯仰角 θ_pitch ≈ 35°
 - 选手站位：位于 Y_player ≈ 4.68m
 - 后墙平镜：垂直位于地面深度 Y_wall ≈ 6.20m
@@ -81,7 +81,7 @@ def compute_mirror_depth_geometry(
         "virtual_y": round(virtual_y, 2),
         "delta_y": round(delta_y, 2),
         "cam_h": round(safe_cam_h, 2),
-        "cam_pitch_deg": round(safe_pitch, 1),
+        "cam_pitch_deg": round(safe_pitch, 2),
         "target_h": round(safe_target_h, 2),
         "reflect_z": round(reflect_z, 2),
         "scale_x": round(scale_x, 3),
@@ -89,6 +89,60 @@ def compute_mirror_depth_geometry(
         "anisotropy_ratio": round(anisotropy_ratio, 2),
         "incident_angle_deg": round(incident_angle_deg, 1),
     }
+
+
+def preview_camera(config, stream_id, size):
+    """Resolve a current calibration preview, never a saved report."""
+    from swing_camera import configured_profile
+
+    profile = configured_profile(config, stream_id, size)
+    if profile:
+        from player_depth import wall_depth
+        return dict(cam_h=profile['camera_height_m'], cam_pitch_deg=profile['camera_pitch_deg'],
+                    wall_y=wall_depth(config, stream_id),
+                    source='profile')
+    defaults = compute_mirror_depth_geometry()
+    return dict(cam_h=defaults['cam_h'], cam_pitch_deg=defaults['cam_pitch_deg'], source='example')
+
+
+def render_session_mirror_depth(session, events, ground_calibration, card_id, *, dual_view=False):
+    """Reports use only their own verified snapshot, including on offline replay."""
+    from swing_camera import session_projection
+
+    audit = session_projection(session, [])
+    if audit is not None:
+        if 'camera_pitch_deg' not in audit:
+            return '<p class="summary">本场机位快照校验失败，无法绘制镜面光路。</p>'
+        camera = session['camera_geometry']
+        wall = camera.get('mirror_wall_depth_m')
+        if wall is not None:
+            if not audit['eligible']:
+                return '<p class="summary">本场机位几何自检未通过，无法计算动态站位。</p>'
+            from report_rendering import get_jinja_environment
+            swings = []
+            for event in events:
+                depth = event.get('player_depth') or {}
+                if (depth.get('geometry_sha256') == camera['sha256']
+                        and depth.get('contact_frame') == event.get('contact_frame')
+                        and depth.get('wall_y_m') == wall and isinstance(depth.get('track'), list)):
+                    swings.append(dict(start=event['start_frame'], end=event['end_frame'],
+                                       contact=event['contact_frame'], track=depth['track']))
+            return get_jinja_environment().get_template("mirror_stance.html.j2").render(
+                card_id=html.escape(card_id), swings=swings, wall=wall, height=audit['camera_height_m'],
+                pitch=audit['camera_pitch_deg'])
+        geom = compute_mirror_depth_geometry(cam_h=audit['camera_height_m'],
+                                             cam_pitch_deg=audit['camera_pitch_deg'])
+        geom['from_session'] = True
+    elif ground_calibration or dual_view or any(
+            e.get('dual_view') or e.get('mirror_racket_box') or e.get('relative_depth_z')
+            for e in events):
+        geom = compute_mirror_depth_geometry()
+    else:
+        return ''
+    depths = [float(e['relative_depth_z']) for e in events if e.get('relative_depth_z') is not None]
+    return render_mirror_depth_card_html(
+        geometry_data=geom, measured_relative_z=sum(depths)/len(depths) if depths else None,
+        ground_calibration=ground_calibration, card_id=card_id)
 
 
 def render_mirror_depth_isometric_svg(
@@ -140,6 +194,11 @@ def render_mirror_depth_isometric_svg(
 
     # 2. 相机光心
     cam_u, cam_v = to_screen(0.0, c_h)
+
+    # Project the optical axis with the same oblique mapping as the scene.
+    pitch_rad = math.radians(pitch)
+    axis_u, axis_v = to_screen(math.cos(pitch_rad), c_h - math.sin(pitch_rad))
+    screen_pitch = math.degrees(math.atan2(axis_v - cam_v, axis_u - cam_u))
 
     # 3. 选手中心 (真像)
     player_target_u, player_target_v = to_screen(p_y, t_h)
@@ -220,7 +279,7 @@ def render_mirror_depth_isometric_svg(
 
     <!-- 镜面铭牌标签 -->
     <rect x="{wall_ground_u - 48}" y="{wall_ground_v + 12}" width="96" height="20" rx="4" fill="#182336" stroke="#f5d04c" stroke-width="1"/>
-    <text x="{wall_ground_u}" y="{wall_ground_v + 26}" text-anchor="middle" fill="#f5d04c" font-size="11" font-weight="600">🪞 后墙平镜 Y={w_y}m</text>
+    <text x="{wall_ground_u}" y="{wall_ground_v + 26}" text-anchor="middle" fill="#f5d04c" font-size="11" font-weight="600">平镜 Y={w_y}m</text>
   </g>
 
   <!-- 3. 光线追踪光路 (Ray Optics) -->
@@ -267,7 +326,7 @@ def render_mirror_depth_isometric_svg(
 
     <!-- 真实选手铭牌 -->
     <rect x="{player_ground_u - 50}" y="{player_ground_v + 12}" width="100" height="20" rx="4" fill="#14241d" stroke="#40d68b" stroke-width="1"/>
-    <text x="{player_ground_u}" y="{player_ground_v + 26}" text-anchor="middle" fill="#40d68b" font-size="11" font-weight="600">👤 真实选手 Y={p_y}m</text>
+    <text x="{player_ground_u}" y="{player_ground_v + 26}" text-anchor="middle" fill="#40d68b" font-size="11" font-weight="600">选手 Y={p_y}m</text>
   </g>
 
   <!-- 5. 镜中虚像 (Virtual Image, Y={v_y}m) -->
@@ -289,7 +348,7 @@ def render_mirror_depth_isometric_svg(
 
     <!-- 虚像铭牌 -->
     <rect x="{virtual_ground_u - 54}" y="{virtual_ground_v + 12}" width="108" height="20" rx="4" fill="#20162e" stroke="#a855f7" stroke-width="1"/>
-    <text x="{virtual_ground_u}" y="{virtual_ground_v + 26}" text-anchor="middle" fill="#c084fc" font-size="11" font-weight="600">🪞 镜中虚像 Y={v_y}m</text>
+    <text x="{virtual_ground_u}" y="{virtual_ground_v + 26}" text-anchor="middle" fill="#c084fc" font-size="11" font-weight="600">虚像 Y={v_y}m</text>
   </g>
 
   <!-- 6. 相机支架与光心 (Camera, Y=0m, H={c_h}m) -->
@@ -298,15 +357,13 @@ def render_mirror_depth_isometric_svg(
     <line x1="{cam_ground_u}" y1="{cam_ground_v}" x2="{cam_u}" y2="{cam_v}" stroke="#4a5f78" stroke-width="2.5"/>
     <circle cx="{cam_ground_u}" cy="{cam_ground_v}" r="4" fill="#4a5f78"/>
     
-    <!-- 摄像机壳体与镜头 -->
-    <rect x="{cam_u - 16}" y="{cam_v - 11}" width="26" height="18" rx="3" fill="#182336" stroke="#00f0ff" stroke-width="1.5"/>
-    <!-- 镜头倾角指示器 (指向斜下方 pitch={pitch}°) -->
-    <polygon points="{cam_u + 10},{cam_v - 5} {cam_u + 20},{cam_v - 1} {cam_u + 20},{cam_v + 11} {cam_u + 10},{cam_v + 7}" fill="#00f0ff" opacity="0.85"/>
-    <circle cx="{cam_u - 2}" cy="{cam_v - 2}" r="3" fill="#ff6e73"/>
-
-    <!-- 相机铭牌 -->
-    <rect x="{cam_u - 54}" y="{cam_v - 32}" width="108" height="20" rx="4" fill="#0f1926" stroke="#00f0ff" stroke-width="1"/>
-    <text x="{cam_u}" y="{cam_v - 18}" text-anchor="middle" fill="#00f0ff" font-size="11" font-weight="600">📷 相机 H={c_h}m (俯角{pitch}°)</text>
+    <g class="camera-lens" transform="rotate({screen_pitch:.2f} {cam_u} {cam_v})">
+      <rect x="{cam_u - 16}" y="{cam_v - 9}" width="26" height="18" rx="3" fill="#182336" stroke="#00f0ff" stroke-width="1.5"/>
+      <polygon points="{cam_u + 10},{cam_v - 4} {cam_u + 20},{cam_v - 6} {cam_u + 20},{cam_v + 6} {cam_u + 10},{cam_v + 4}" fill="#00f0ff" opacity="0.85"/>
+      <circle cx="{cam_u - 2}" cy="{cam_v}" r="3" fill="#ff6e73"/>
+    </g>
+    <rect x="{cam_u - 74}" y="{cam_v - 42}" width="162" height="22" rx="4" fill="#0f1926" stroke="#00f0ff" stroke-width="1"/>
+    <text x="{cam_u + 7}" y="{cam_v - 27}" text-anchor="middle" fill="#00f0ff" font-size="11" font-weight="600">相机 H={c_h:.2f}m · 俯角{pitch:.2f}°</text>
   </g>
 
   <!-- 7. 深度几何双箭头尺寸标注线 (Dimension Annotations) -->
@@ -316,7 +373,7 @@ def render_mirror_depth_isometric_svg(
     <line x1="{player_ground_u}" y1="{origin_v + 38}" x2="{player_ground_u}" y2="{origin_v + 50}"/>
     <line x1="{virtual_ground_u}" y1="{origin_v + 38}" x2="{virtual_ground_u}" y2="{origin_v + 50}"/>
     <rect x="{(player_ground_u + virtual_ground_u)/2 - 58}" y="{origin_v + 34}" width="116" height="18" rx="3" fill="#0e1420" stroke="#8d9caf" stroke-width="0.8"/>
-    <text x="{(player_ground_u + virtual_ground_u)/2}" y="{origin_v + 47}" text-anchor="middle" fill="#eef4fb" font-size="10.5" font-weight="600">虚实相对深度 ΔY = {d_y}m</text>
+    <text x="{(player_ground_u + virtual_ground_u)/2}" y="{origin_v + 47}" text-anchor="middle" stroke="none" fill="#eef4fb" font-size="10.5" font-weight="600">虚实深度差 {d_y}m</text>
   </g>
 
   <!-- 8. 右上角：光学空间与各向异性尺度 HUD 核心数据看板 -->
@@ -340,27 +397,27 @@ def _render_hud_box(k_x: float, k_y: float, p_y: float, w_y: float, v_y: float, 
     <!-- 标题栏 -->
     <text x="12" y="20" fill="#00f0ff" font-size="11.5" font-weight="700" letter-spacing="0.5">🪞 算法 2.0 镜面光学空间几何</text>
     <rect x="186" y="8" width="76" height="16" rx="3" fill="rgba(64, 214, 139, 0.15)" stroke="#40d68b" stroke-width="0.8"/>
-    <text x="224" y="20" text-anchor="middle" fill="#40d68b" font-size="9.5" font-weight="600">仿射解耦已启用</text>
+    <text x="224" y="20" text-anchor="middle" fill="#40d68b" font-size="9.5" font-weight="600">光路示意</text>
     
     <line x1="12" y1="28" x2="{hud_w - 12}" y2="28" stroke="#223046" stroke-width="1"/>
 
     <!-- 指标网格 -->
     <!-- 行 1: 横向放大率 k_x 与 纵向透视尺度 k_y -->
     <text x="12" y="47" fill="#8d9caf" font-size="11">横向放大率 k_x:</text>
-    <text x="120" y="47" fill="#f5d04c" font-size="12" font-weight="700">×{k_x:.2f}</text>
-    <text x="160" y="47" fill="#8d9caf" font-size="11">纵向透视 k_y:</text>
-    <text x="240" y="47" fill="#00f0ff" font-size="12" font-weight="700">×{k_y:.2f}</text>
+    <text x="134" text-anchor="end" y="47" fill="#f5d04c" font-size="12" font-weight="700">×{k_x:.2f}</text>
+    <text x="148" y="47" fill="#8d9caf" font-size="11">纵向透视 k_y:</text>
+    <text x="262" text-anchor="end" y="47" fill="#00f0ff" font-size="12" font-weight="700">×{k_y:.2f}</text>
 
     <!-- 行 2: 虚实深度比率与视差跨度 -->
     <text x="12" y="69" fill="#8d9caf" font-size="11">虚像深度 Y_v:</text>
-    <text x="120" y="69" fill="#a855f7" font-size="12" font-weight="700">{v_y:.2f}m</text>
-    <text x="160" y="69" fill="#8d9caf" font-size="11">相对视差 ΔY:</text>
-    <text x="240" y="69" fill="#eef4fb" font-size="12" font-weight="700">{d_y:.2f}m</text>
+    <text x="134" text-anchor="end" y="69" fill="#a855f7" font-size="12" font-weight="700">{v_y:.2f}m</text>
+    <text x="148" y="69" fill="#8d9caf" font-size="11">相对视差 ΔY:</text>
+    <text x="262" text-anchor="end" y="69" fill="#eef4fb" font-size="12" font-weight="700">{d_y:.2f}m</text>
 
     <!-- 行 3: 各向异性投影偏差与解耦说明 -->
     <rect x="12" y="79" width="{hud_w - 24}" height="42" rx="5" fill="rgba(24, 32, 48, 0.7)" stroke="#273449" stroke-width="0.8"/>
-    <text x="20" y="95" fill="#eef4fb" font-size="10.5">📐 <b>各向异性偏差:</b> +{anisotropy_pct}% (横纵比 {k_x/k_y:.2f})</text>
-    <text x="20" y="111" fill="#8d9caf" font-size="9.5">避免单一身长缩放导致引拍横向位移严重低估</text>
+    <text x="20" y="95" fill="#eef4fb" font-size="10.5"><tspan font-weight="600">横纵尺度差</tspan> +{anisotropy_pct}% (横纵比 {k_x/k_y:.2f})</text>
+    <text x="20" y="111" fill="#8d9caf" font-size="9.5">经验尺度仅供示意，不用于球拍测速</text>
   </g>"""
 
 
@@ -374,7 +431,7 @@ def render_mirror_depth_card_html(
     渲染嵌入在分析报告或控制面板中的镜面深度立体可视化卡片 (完整 HTML 模块)。
     """
     geom = geometry_data or compute_mirror_depth_geometry()
-    svg_code = render_mirror_depth_isometric_svg(geom, width=860, height=360, show_hud=True)
+    svg_code = render_mirror_depth_isometric_svg(geom, width=860, height=442, show_hud=True)
 
     rel_z_text = f"×{measured_relative_z:.3f}" if measured_relative_z is not None else "待击球点计算"
     rel_z_badge = "badge-optimal" if measured_relative_z is not None else "badge-pending"
@@ -383,8 +440,14 @@ def render_mirror_depth_card_html(
     ground_info = "未绑定独立地面单应性"
     if ground_calibration and isinstance(ground_calibration, dict):
         views = ground_calibration.get("views") or {}
-        if "front" in views and "back" in views:
+        if ground_calibration.get("camera_geometry_confirmed") is False:
+            ground_info = "地面四角已载入 · 机位待核对"
+        elif "front" in views and "back" in views and ground_calibration.get("correspondence_confirmed") is False:
+            ground_info = "正面地面标定已载入 · 镜中对应待核对"
+        elif "front" in views and "back" in views:
             ground_info = "已融合双视角地面单应性网格 (A-D / A′-D′)"
+        elif "front" in views:
+            ground_info = "仅载入正面地面标定"
 
     card_html = f"""
 <div class="mirror-depth-card" id="{html.escape(card_id)}">
@@ -393,7 +456,7 @@ def render_mirror_depth_card_html(
       <span class="icon">🪞</span>
       <div>
         <h3 class="title">室内光路立体几何与镜面深度剖面</h3>
-        <p class="subtitle">3D Mirror Optical Depth &amp; Anisotropic Perspective Profile (算法 2.0 虚拟双机位)</p>
+        <p class="subtitle">{"相机高度和俯角取自本场标定。站位、镜距与透视尺度为示意值。" if geom.get("from_session") else "本场未记录挥拍相机参数。下图采用示例机位，仅说明光路。"}</p>
       </div>
     </div>
     <div class="status-tags">
@@ -411,13 +474,13 @@ def render_mirror_depth_card_html(
     <div class="metrics-grid">
       <div class="metric-item">
         <span class="label">📷 相机光心与俯角</span>
-        <strong class="val val-cyan">H={geom['cam_h']}m / θ={geom['cam_pitch_deg']}°</strong>
-        <span class="desc">俯角导致像面纵向缩放 k_y={geom['scale_y']}</span>
+        <strong class="val val-cyan">H={geom['cam_h']:.2f}m / θ={geom['cam_pitch_deg']:.2f}°</strong>
+        <span class="desc">纵向透视示意 k_y={geom['scale_y']}</span>
       </div>
       <div class="metric-item">
-        <span class="label">👤 真实选手基准深度</span>
+        <span class="label">👤 选手示例站位</span>
         <strong class="val val-green">Y={geom['player_y']}m</strong>
-        <span class="desc">击球区前视角正面解剖坐标系</span>
+        <span class="desc">距相机的水平距离</span>
       </div>
       <div class="metric-item">
         <span class="label">🪞 虚像距离与视差跨度</span>

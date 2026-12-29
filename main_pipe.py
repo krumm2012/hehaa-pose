@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Optional
 from motion_time_contract import REFERENCE_HZ, POLICY_VERSION as MOTION_TIME_POLICY
 
+from camera_geometry import applied_camera_geometry
 from analysis_data_contracts import (
     SOURCE_TIME_SCHEMA_VERSION,
     build_session_metadata,
@@ -117,7 +118,9 @@ class MultiprocessPipeline:
         processing_mode=None,
         inference_schedule=None,
         racket_ipc=None,
+        live_3d_preview=False,
     ):
+        self.live_3d_preview = bool(live_3d_preview)
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
 
@@ -420,6 +423,11 @@ class MultiprocessPipeline:
         )
         deepseek_cfg = realtime_cfg.get('deepseek') or {}
         deepseek_overrides = deepseek_coach_options or {}
+        provider = deepseek_overrides.get('provider')
+        if provider is None:
+            provider = 'deepseek' if deepseek_overrides.get('enabled') or deepseek_cfg.get('enabled') else 'off'
+        if provider not in ('off', 'astra', 'deepseek'):
+            raise ValueError('不支持的逐拍旁路模型')
 
         def deepseek_option(name, default):
             override = deepseek_overrides.get(name)
@@ -428,10 +436,8 @@ class MultiprocessPipeline:
             return deepseek_cfg.get(name, default)
 
         self.deepseek_coach_options = {
-            'enabled': bool(
-                deepseek_overrides.get('enabled', False)
-                or deepseek_cfg.get('enabled', False)
-            ),
+            'enabled': provider != 'off',
+            'provider': provider,
             'model': str(deepseek_option('model', 'deepseek-v4-flash')),
             'base_url': str(
                 deepseek_option('base_url', 'https://api.deepseek.com')
@@ -450,6 +456,10 @@ class MultiprocessPipeline:
                 max(1, int(deepseek_option('max_chars', 15))),
             ),
         }
+        if provider == 'astra':
+            from astra_transport import MODEL
+            self.deepseek_coach_options.update(model=MODEL, api_key_env='OPENAI_API_KEY',
+                                               base_url=None, timeout_seconds=15.0)
         coach_tts_cfg = realtime_cfg.get('coach_tts') or {}
         coach_tts_overrides = coach_tts_options or {}
 
@@ -557,6 +567,14 @@ class MultiprocessPipeline:
                 f"⚠️ [ROI] 未启用裁剪: {self.roi_profile.reason}"
                 f" | {self.roi_profile.source}"
             )
+        self.dual_view_manager = None
+        if self.algo2_dual_view:
+            from dual_view_manager import DualViewManager
+
+            self.dual_view_manager = DualViewManager(
+                config_path=self.algo2_config_path,
+                stream_profile=self.roi_profile,
+            )
         racket_model_metadata = {}
         if self.racket_pose_config['mode'] != 'legacy':
             from racket_pose_detector import model_digest
@@ -603,6 +621,18 @@ class MultiprocessPipeline:
             self.session_metadata['ground_calibration'] = self.ground_reference.calibration
             if ground.get('application'):
                 self.session_metadata['ground_calibration_application'] = ground['application']
+        self.session_metadata['camera_geometry'] = applied_camera_geometry(
+            self.roi_profile, self.config, self.dual_view_manager, self.ground_reference,
+            target_stream_id=self.stream_id,
+        )
+        from racket_pose_regions import offline_speed_region
+        self.racket_pose_config.pop('speed_region', None)
+        speed_region = offline_speed_region(
+            self.racket_pose_config, self.session_metadata['camera_geometry'],
+            processing_mode=self.processing_mode, is_stream=self.is_stream_source)
+        if speed_region:
+            self.racket_pose_config['speed_region'] = speed_region
+            self.session_metadata['models']['racket_pose']['speed_region'] = speed_region
         print(
             f"🗂️ [Session] {self.session_id}"
             + (
@@ -660,6 +690,8 @@ class MultiprocessPipeline:
         self.rd_done = mp.Event()
         self.inf_done = mp.Event()
         self.dropped_stale_frames = mp.Value('i', 0)
+        # Single reader writes once on exit, parent consumes after join.
+        self.recording_clock = mp.RawArray('q', 3) if self.evidence_manifest else None
 
     def _open_capture(self):
         if not self.is_stream_source:

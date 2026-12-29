@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import struct
 import time
 import traceback
 from multiprocessing import shared_memory
@@ -22,6 +23,9 @@ from video_overlay_primitives import draw_ball_outline
 def _attach_racket_observation(frame_record, data, observation, config):
     racket_list = data['racket']
     frame_record['racket_pose'] = observation
+    if config.get('speed_region'):
+        # Keep the lock even in a short replay slice with no successful crop.
+        frame_record['racket_speed_region'] = config['speed_region']
     frame_record['racket_selection_policy'] = config.get('selection_policy', 'mixed')
     frame_record['racket_selection_policy_version'] = config.get('selection_policy_version')
     frame_record['legacy_rackets'] = data.get('legacy_rackets', [])
@@ -71,12 +75,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
         print("⚡ [Analyzer] 无渲染纯 JSON 离线极速模式：跳过窗口、录像与视觉叠画")
 
     if pipeline.algo2_dual_view and not headless_no_render:
-        from dual_view_manager import DualViewManager
-
-        dual_view_mgr = DualViewManager(
-            config_path=pipeline.algo2_config_path,
-            stream_profile=pipeline.roi_profile,
-        )
+        dual_view_mgr = pipeline.dual_view_manager
         fw = dual_view_mgr.front_target_size[0] if dual_view_mgr.front_target_size else 540
         bw = dual_view_mgr.mirror_target_size[0] if dual_view_mgr.mirror_target_size else 540
         fh = dual_view_mgr.front_target_size[1] if dual_view_mgr.front_target_size else 720
@@ -236,10 +235,11 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             thresholds=pipeline.realtime_coach_biomechanics,
         )
     if pipeline.deepseek_coach_options['enabled']:
-        from deepseek_realtime_coach import DeepSeekCoachSidecar
+        from deepseek_realtime_coach import RealtimeCoachSidecar
 
         api_key_env = pipeline.deepseek_coach_options['api_key_env']
-        deepseek_sidecar = DeepSeekCoachSidecar(
+        deepseek_sidecar = RealtimeCoachSidecar(
+            provider=pipeline.deepseek_coach_options.get('provider', 'deepseek'),
             api_key=os.environ.get(api_key_env, ''),
             model=pipeline.deepseek_coach_options['model'],
             base_url=pipeline.deepseek_coach_options['base_url'],
@@ -248,9 +248,9 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             max_pending=pipeline.deepseek_coach_options['max_pending'],
             max_chars=pipeline.deepseek_coach_options['max_chars'],
         )
-        key_status = '已配置' if os.environ.get(api_key_env) else '未配置'
+        key_status = '已配置' if deepseek_sidecar.available else '未配置'
         print(
-            f'🧠 [DeepSeek] 旁路Coach已开启'
+            f'🧠 [逐拍旁路] 已开启'
             f' | 模型: {pipeline.deepseek_coach_options["model"]}'
             f' | 超时: {pipeline.deepseek_coach_options["timeout_seconds"]:.1f}s'
             f' | {api_key_env}: {key_status}'
@@ -359,7 +359,7 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             f' | HTML: {realtime_html}'
             f' | 异步片段线程: {pipeline.realtime_clip_workers}'
             f' | 本地Coach: {"开启" if realtime_coach is not None else "关闭"}'
-            f' | DeepSeek旁路: {"开启" if deepseek_sidecar is not None else "关闭"}'
+            f' | 逐拍旁路: {deepseek_sidecar.model if deepseek_sidecar is not None else "关闭"}'
             f' | Qwen3-TTS: {"开启" if coach_tts_sidecar is not None else "关闭"}'
         )
         if pipeline.realtime_open_report:
@@ -384,7 +384,17 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
         dual_view_renderer.font_mgr.warmup_fonts()
     if queued_display is not None:
         queued_display.wait_ready()
+    from player_depth import PlayerDepth
+    depth_model = PlayerDepth.for_session(pipeline.session_metadata)
     pipeline.analyzer_ready.set()
+    preview_3d = None
+    if getattr(pipeline, 'live_3d_preview', False):
+        try:
+            from pipeline.live_3d import LivePreview
+            preview_3d = LivePreview(pipeline.session_metadata, (pipeline.width, pipeline.height),
+                                     f'{output_stem}_3d_latest.json')
+        except Exception as exc:
+            print(f'⚠️ [Live-3D] 三维预览不可用 ({type(exc).__name__})')
     startup_shadow_error = None
     while not pipeline.stop_event.is_set():
         try:
@@ -406,8 +416,10 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             fps_tracker.start()
         if headless_no_render:
             canvas = None
-            pipeline.q_free.put(slot)
-            slot_released = True
+            # Do not return the original pixels until the two shoe ROIs have been read.
+            slot_released = depth_model is None
+            if slot_released:
+                pipeline.q_free.put(slot)
         else:
             # 双视角可先只读切片并提前归还 shm 槽，省去每帧 11–25MB 原图拷贝；7点球拍骨架与 2D 叠加在切片后绘制
             draw_full_frame_racket = bool(
@@ -468,10 +480,18 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
             )
             if pose_res is not None:
                 from kinematic_sequence import serialize_kinematic_views
+                frame_record["source_frame_size"] = [pipeline.width, pipeline.height]
+                frame_record["back_foreground_rejections"] = getattr(pose_res, "back_foreground_rejections", 0)
                 frame_record["kinematic_views"] = serialize_kinematic_views(pose_res)
                 frame_record["pose_observations"] = serialize_kinematic_views(pose_res, all_joints=True)
                 frame_record["pose_input_geometry"] = data.get('pose_input_geometry')
                 frame_record['pose_observation_coordinate_space'] = 'original_source_pixels'
+            if depth_model is not None:
+                slot_id, = struct.unpack_from('<q', shms[slot].buf, pipeline.frame_size)
+                frame_record['player_depth'] = depth_model.observe(frame_record, shared_frames[slot], slot_id)
+                if headless_no_render:
+                    pipeline.q_free.put(slot)
+                    slot_released = True
             if pipeline.ground_reference is not None:
                 frame_record['ground_reference'] = pipeline.ground_reference.observe(frame_record)
                 frame_record['ground_calibration'] = pipeline.ground_reference.calibration
@@ -699,6 +719,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                     frame_record['joint_racket_2d_live'] = joint_2d_live.update(
                         frame_record, (pipeline.width, pipeline.height)
                     )
+        if preview_3d is not None:
+            preview_3d.submit(frame_record, data)
         if realtime_runtime is not None and frame_record is not None:
             realtime_runtime.submit_frame(frame_record)
             if rendered_canvas is not None:
@@ -729,6 +751,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                 f" | 100F: {snapshot.window_100_fps:.2f}"
             )
 
+    if preview_3d is not None:
+        preview_3d.close()
     if realtime_runtime is not None:
         try:
             realtime_runtime.close()

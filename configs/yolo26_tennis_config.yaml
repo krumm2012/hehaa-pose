@@ -24,6 +24,9 @@ pose_estimation_debug:
 
 # ==================== 🏓 七点球拍姿态配置 ====================
 racket_pose:
+  # 仅原尺寸本地视频、640 shadow 共享源帧。正面加测只供固定甜点测速。
+  offline_speed_regions:
+    court01-main: {source_size: [2560, 1440], margin_px: 128}
   ipc_transport: queue                         # queue / shared_memory；共享源帧仅连续模式，实验验收后启用
   mode: legacy                                 # 启动方案 legacy / exclusive（七点独占）；shadow / active 保留兼容诊断
   # 原始交付模型有非有限 BN 统计及 FP16 解码溢出；保留原包，使用独立验收候选。
@@ -177,3 +180,10 @@ realtime_swing:
     streaming_interval_seconds: 0.32           # Qwen3-TTS 每段音频目标时长；越小首段越快
     streaming_prebuffer_chunks: 2              # 预缓冲两段后播放，吸收推理与设备抖动
   open_report: false                           # 启动时自动打开实时HTML
+
+# 仅匹配指定机位、原图尺寸的新会话。逐拍估算不参与评分。
+swing_camera_profiles:
+  court01-main: court01_camera_geometry_reference_20261214.json
+# 相机垂足至镜面与地面交线，沿镜墙法向。用户指定暂用值，不改七点测速模型。
+mirror_wall_depth_m:
+  court01-main: 6.81

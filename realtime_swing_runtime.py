@@ -35,6 +35,8 @@ def build_impact_telemetry_card(event_dict: Dict) -> Dict:
         "swing_grade": practice["grade"],
         "racket_speed_kmh": rkt.get("contact_kmh"),
         "racket_speed_px_s": rkt.get("contact_px_s"),
+        "racket_speed_ground_state": rkt.get("ground_calibration_state"),
+        "racket_speed_at_limit": rkt.get("contact_kmh_at_limit", False),
         "foot_line_angle_deg": display_value(stc, "image_foot_line_angle_deg"),
         "racket_max_speed_kmh": rkt.get("max_kmh"),
         "brush_angle_deg": display_value(brush, "low_to_high_angle_deg"),
@@ -175,11 +177,12 @@ class RealtimeSwingRuntime:
 
     def _publish(self, events, final: bool = False) -> None:
         if self.deepseek_sidecar is not None:
+            source = getattr(self.deepseek_sidecar, "source", "deepseek_sidecar")
             for event in events:
-                event["deepseek_advice"] = {
+                event["llm_advice" if source == "astra_sidecar" else "deepseek_advice"] = {
                     "status": "pending",
                     "model": self.deepseek_sidecar.model,
-                    "source": "deepseek_sidecar",
+                    "source": source,
                 }
         if self.coach_tts_sidecar is not None:
             for event in events:
@@ -236,7 +239,7 @@ class RealtimeSwingRuntime:
                 frame_records = self.engine.frame_records_for_event(event)
                 self.deepseek_sidecar.submit(
                     event,
-                    lambda result, target_event_id=event_id: self._publish_deepseek(
+                    lambda result, target_event_id=event_id: self._publish_remote_coach(
                         target_event_id,
                         result,
                     ),
@@ -271,17 +274,19 @@ class RealtimeSwingRuntime:
                 "active": False,
             }
 
-    def _publish_deepseek(self, event_id: int, result: Dict) -> None:
-        self.output.update_event(event_id, {"deepseek_advice": result})
+    def _publish_remote_coach(self, event_id: int, result: Dict) -> None:
+        astra = result.get("source") == "astra_sidecar"
+        label = "Astra" if astra else "DeepSeek"
+        self.output.update_event(event_id, {"llm_advice" if astra else "deepseek_advice": result})
         if result.get("status") == "ready":
             self.logger(
-                f"🧠 [DeepSeek] Swing #{event_id}"
+                f"🧠 [{label}] Swing #{event_id}"
                 f" | {result['message']}"
                 f" | {int(result.get('latency_ms') or 0)}ms"
             )
         elif result.get("status") in {"failed", "unavailable", "skipped"}:
             self.logger(
-                f"⚠️ [DeepSeek] Swing #{event_id}"
+                f"⚠️ [{label}] Swing #{event_id}"
                 f" | {result.get('status')}"
                 " | 本地建议继续生效"
             )

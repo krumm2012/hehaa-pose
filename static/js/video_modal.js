@@ -58,15 +58,18 @@
       const video = document.getElementById("modal-clip-video");
       const title = document.getElementById("modal-clip-title");
       if (modal && video) {
-        if (title) title.textContent = `Event #${eventId} · ${strokeText} (质量评分: ${score}分)`;
+        if (title) title.textContent = `Event #${eventId} · ${strokeText}${score === "—" ? "" : " · " + score + " 分"}`;
         const metrics = document.getElementById("modal-event-metrics");
         if (metrics) {
           const event = latestRawEvents.find(e => e.event_id === eventId) || {};
-          metrics.innerHTML = (event.clip_telemetry_event_id !== eventId ? `<p style="color:var(--muted);font-size:12px">历史切片未绑定当前事件遥测，视频卡片可能保留上一拍数值。复核请查看下方当前事件指标。</p>` : "") + renderEventMeasurements(event);
+          metrics.innerHTML = (event.clip_telemetry_event_id !== eventId ? `<p style="color:var(--muted);font-size:12px">历史切片未绑定当前事件遥测，视频卡片可能保留上一拍数值。复核请查看下方当前事件指标。</p>` : "") + renderEventMeasurements(event, true);
         }
         video.src = clipUrl;
-        video.playbackRate = 0.5;
+        setModalSpeed(0.5);
         modal.hidden = false;
+        for (const panel of modal.querySelectorAll(".clip-modal-body, .clip-playback, #modal-event-metrics")) {
+          panel.scrollTop = 0;
+        }
         video.play().catch(() => {});
       }
     }

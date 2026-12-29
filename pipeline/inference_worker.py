@@ -97,13 +97,9 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
         dual_pose_estimator = None
 
         if pipeline.algo2_dual_view:
-            from dual_view_manager import DualViewManager
             from dual_pose_estimator import DualPoseEstimator
 
-            dual_view_mgr = DualViewManager(
-                config_path=pipeline.algo2_config_path,
-                stream_profile=pipeline.roi_profile,
-            )
+            dual_view_mgr = pipeline.dual_view_manager
             dual_pose_estimator = DualPoseEstimator(
                 model_path=pipeline.config.get('yolo_pose_model_path'),
                 dominant_hand=pipeline.swing_analysis_options.get('dominant_hand', 'right'),
@@ -455,7 +451,7 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                     racket_tracker=racket_tracker,
                     detector=detector,
                     base_diagnostics=racket_diagnostics,
-                    ground_calibration=pipeline.ground_reference.calibration if pipeline.ground_reference else None,
+                    ground_calibration=pipeline.ground_reference.paired_calibration if pipeline.ground_reference else None,
                 )
                 racket = racket_res.rackets
                 if pipeline.exclusive_racket_source:
@@ -528,6 +524,9 @@ def run_inference_process(pipeline, ignore_child_interrupts_fn=None):
                             'coordinate_size': list(info.view_size),
                             'model_input_size': list(model.input_size) if hasattr(model, 'input_size') else None,
                             'source_pixels': raw,
+                            'player_search': name == 'front' and bool(
+                                getattr(getattr(dual_frame, 'player_area', None), 'searching', False)
+                            ),
                         }
                         for name, info, image, model, raw in (
                             ('front', dual_frame.front_info, dual_frame.front_frame,

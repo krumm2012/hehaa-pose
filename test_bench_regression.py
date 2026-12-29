@@ -10,12 +10,22 @@ sys.path.insert(0, str(ROOT / "scripts" / "bench"))
 
 import accept_baseline  # noqa: E402
 import bench_common as bc  # noqa: E402
+import build_manifest  # noqa: E402
 import build_reference  # noqa: E402
 import compare_runs  # noqa: E402
 import sweep  # noqa: E402
 from pipeline import effective_config as ec  # noqa: E402
 
 GATES = bc.read_json(ROOT / "benchmarks" / "gates.json")
+
+
+class ManifestSelectionTests(unittest.TestCase):
+    def test_even_selection_includes_single_clip_and_empty_pool(self):
+        pool = ["first", "middle", "last"]
+        self.assertEqual(build_manifest.pick_even(pool, 0), [])
+        self.assertEqual(build_manifest.pick_even([], 1), [])
+        self.assertEqual(build_manifest.pick_even(pool, 1), ["middle"])
+        self.assertEqual(build_manifest.pick_even(pool, 2), ["first", "last"])
 
 
 def make_event(eid, contact, ts, stroke="Forehand", validity="candidate", value=40.0):

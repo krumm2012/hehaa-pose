@@ -11,7 +11,8 @@ dual_view_manager.py
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -19,7 +20,70 @@ import cv2
 import numpy as np
 import yaml
 
+from observation_policy import finite_number
+
 logger = logging.getLogger("DualViewManager")
+
+
+def _reliable(point):
+    return (point is not None and len(point) >= 3 and
+            all(finite_number(v) is not None for v in point[:3]) and .5 <= point[2] <= 1)
+
+
+@dataclass(frozen=True, eq=False)
+class PlayerArea:
+    """Matched detection region in source pixels. No physical scale or floor measurement."""
+    size: Tuple[int, int]
+    polygon: np.ndarray
+    reflection_bottom: float
+    bounds: Tuple[int, int, int, int]
+    searching: bool = False
+
+    def contains_foot(self, x, y):
+        return (y > self.reflection_bottom and
+                cv2.pointPolygonTest(self.polygon, (float(x), float(y)), False) > 0)
+
+    def outside_lane(self, point):
+        # All four landmarks must be beyond the whole court on the same side.
+        legs = [point(f"{side}_{joint}") for joint in ("hip", "ankle") for side in ("left", "right")]
+        if not all(_reliable(p) for p in legs):
+            return False
+        return max(p[0] for p in legs) < self.bounds[0] or min(p[0] for p in legs) > self.bounds[2]
+
+
+def reject_front_pose(cx, cy, bottom_y, upper_candidate, point, in_mirror, player_area=None):
+    """One observed leg can disambiguate a foreground player covering the mirror.
+
+    Use source coordinates. A foot sticking out sideways is insufficient. If
+    the polygon also covers the bottom, require independent stream geometry.
+    """
+    if player_area and player_area.outside_lane(point):
+        return True
+    search = player_area and player_area.searching
+    bottom_inside = in_mirror(cx, bottom_y)
+    if bottom_inside and player_area is None:
+        return True
+    if not search and not bottom_inside and (not upper_candidate or not in_mirror(cx, cy)):
+        return False
+    for side in ("left", "right"):
+        leg = [point(f"{side}_{joint}") for joint in ("hip", "knee", "ankle")]
+        if not all(_reliable(p) for p in leg):
+            continue
+        hip, knee, ankle = leg
+        if not hip[1] < knee[1] < ankle[1] <= bottom_y:
+            continue
+        # A lone outlier far below a reflected knee is not ground evidence.
+        thigh = math.dist(hip[:2], knee[:2])
+        shin = math.dist(knee[:2], ankle[:2])
+        if not .5 * thigh <= shin <= 2 * thigh:
+            continue
+        if bottom_inside:
+            if player_area.contains_foot(*ankle[:2]) and player_area.contains_foot(cx, ankle[1]):
+                return False
+        elif ((not search or player_area.contains_foot(*ankle[:2]))
+              and not in_mirror(*ankle[:2]) and not in_mirror(cx, ankle[1])):
+            return False
+    return True
 
 
 @dataclass
@@ -99,6 +163,7 @@ class DualViewFrame:
     # still the canonical coordinate space expected by analysis and rendering.
     front_source_pixels: bool = False
     back_source_pixels: bool = False
+    player_area: Optional[PlayerArea] = None
 
 
 
@@ -143,6 +208,7 @@ class DualViewManager:
         self._tracked_player_bbox: Optional[Tuple[float, float, float, float]] = None
         self._tracking_lost_counter: int = 0
         self._last_frame_shape: Optional[Tuple[int, int]] = None
+        self._last_frame_id: Optional[int] = None
 
         # 解析镜像机位配置
         m_cfg = self.config.get("mirror_view", {})
@@ -162,6 +228,9 @@ class DualViewManager:
         self.mirror_flip = bool(m_cfg.get("horizontal_flip", True))
         self.mirror_target_size = tuple(m_cfg.get("target_size", [540, 720]))
         self.mirror_padding = float(m_cfg.get("padding", 0.0))
+        # The stream's detection ROI is independent of the mirror polygon.
+        # It is evidence for person selection only, never a ground calibration.
+        self._player_area = self._resolve_player_area(stream_profile)
 
         # 解析正面人像屏蔽区配置 (Mask Polygon)
         mask_poly = m_cfg.get("mask_polygon")
@@ -207,6 +276,51 @@ class DualViewManager:
             self._tracked_player_bbox = (smooth_x1, smooth_y1, smooth_x2, smooth_y2)
         return self._tracked_player_bbox
 
+    @staticmethod
+    def _resolve_player_area(profile):
+        mirror = getattr(profile, "mirror_view", None) or {}
+        bounds = mirror.get("reflection_roi") if isinstance(mirror, dict) else None
+        if (not getattr(profile, "matched", False) or not getattr(profile, "enabled", False)
+                or getattr(profile, "match_method", None) not in ("stream_id", "source")
+                or not isinstance(bounds, (list, tuple)) or not mirror.get("enabled", True)
+                or len(bounds) != 4 or not all(finite_number(v) is not None for v in bounds)
+                or not 0 <= bounds[0] < bounds[2] <= 1 or not 0 <= bounds[1] < bounds[3] <= 1):
+            return None
+        try:
+            points = np.asarray(getattr(profile, "points", ()), dtype=np.float32)
+        except (ValueError, TypeError):
+            return None
+        size = getattr(profile, "frame_size", None)
+        configured = getattr(profile, "configured_frame_size", None)
+        if (not isinstance(size, (tuple, list)) or len(size) != 2
+                or any(type(d) is not int or d <= 0 for d in size)
+                or not isinstance(configured, (tuple, list)) or tuple(configured) != tuple(size)
+                or points.ndim != 2 or points.shape[1] != 2 or len(points) < 3
+                or not np.isfinite(points).all() or (points < 0).any() or (points > size).any()
+                or not cv2.isContourConvex(points)):
+            return None
+        left, right = math.floor(min(points[:, 0])), math.ceil(max(points[:, 0]))
+        if right - left < 10:
+            return None
+        return PlayerArea(tuple(size), points, bounds[3] * size[1], (left, 0, right, size[1]))
+
+    def _player_area_for_frame(self, width, height) -> Optional[PlayerArea]:
+        area = self._player_area
+        if area is None or area.size != (width, height):
+            return None
+        # A cold crop may miss the player entirely. Retry once, then leave
+        # three regular frames (the pose cache horizon) between wide searches.
+        missed = self._tracking_lost_counter
+        if (missed == 1 and self._tracked_player_bbox is None) or (missed >= 4 and missed % 4 == 0):
+            return replace(area, searching=True)
+        return area
+
+    def _missed_player(self):
+        self._tracking_lost_counter += 1
+        if self._tracking_lost_counter > 45:
+            self._tracked_player_bbox = None
+        return self._tracked_player_bbox
+
     def update_player_from_keypoints(
         self,
         keypoints_orig: Dict[str, Any],
@@ -215,43 +329,55 @@ class DualViewManager:
     ) -> Optional[Tuple[float, float, float, float]]:
         """从姿态关键点提取选手全身包围盒并平滑更新追踪。"""
         if not keypoints_orig:
-            self._tracking_lost_counter += 1
-            if self._tracking_lost_counter > 45:
-                self._tracked_player_bbox = None
-            return self._tracked_player_bbox
+            return self._missed_player()
 
-        valid_xs = []
-        valid_ys = []
-        for kp in keypoints_orig.values():
+        valid = {}
+        for name, kp in keypoints_orig.items():
             if kp is None or not getattr(kp, "observed", True) or getattr(kp, "recovered_from_mirror", False):
                 continue
-            conf = getattr(kp, 'conf', 1.0)
-            if conf >= min_conf:
-                valid_xs.append(kp.x)
-                valid_ys.append(kp.y)
+            source_id = getattr(kp, "source_frame_id", None)
+            if source_id is not None and (type(source_id) is not int or source_id < 0
+                                           or self._last_frame_id is not None and source_id != self._last_frame_id):
+                continue
+            conf = finite_number(getattr(kp, "conf", 1.0))
+            if (conf is not None and min_conf <= conf <= 1 and
+                    finite_number(kp.x) is not None and finite_number(kp.y) is not None):
+                valid[name] = kp
 
-        if len(valid_xs) < 4:
-            self._tracking_lost_counter += 1
-            if self._tracking_lost_counter > 45:
-                self._tracked_player_bbox = None
-            return self._tracked_player_bbox
+        if len(valid) < 4:
+            return self._missed_player()
 
+        valid_xs = [kp.x for kp in valid.values()]
+        valid_ys = [kp.y for kp in valid.values()]
         min_x = min(valid_xs)
         max_x = max(valid_xs)
         min_y = min(valid_ys)
         max_y = max(valid_ys)
 
-        # 防镜面虚影污染：若传入关键点完全落在后墙镜面区域内（包括脚底也在镜中），坚决拒绝污染前景选手追踪
+        # 与正面候选共用镜面判定，缓存点不能作为前景证据。
         if getattr(self, "_last_frame_shape", None) is not None:
             fh, fw = self._last_frame_shape
             cx = (min_x + max_x) / 2.0
             cy = (min_y + max_y) / 2.0
-            if self.is_point_in_mirror(cx, max_y, fw, fh) or (self.is_point_in_mirror(cx, cy, fw, fh) and max_y < 0.55 * fh):
-                return self._tracked_player_bbox
+            def observed_point(name):
+                kp = valid.get(name)
+                if (kp is None or type(self._last_frame_id) is not int
+                        or getattr(kp, "confidence_source", None) == "unavailable"
+                        or getattr(kp, "source_frame_id", None) != self._last_frame_id):
+                    return None
+                return kp.x, kp.y, getattr(kp, "conf", None)
+
+            area = self._player_area_for_frame(fw, fh)
+            if reject_front_pose(cx, cy, max_y, max_y < .55 * fh, observed_point,
+                                 lambda x, y: self.is_point_in_mirror(x, y, fw, fh), area):
+                return self._missed_player()
+            if area and area.searching:
+                # Reacquisition may be far from the previous crop.
+                self._tracked_player_bbox = None
 
         # 保护：若关键点缺少下肢（例如被球网遮挡或半身帧），按人体工学比例扩展为全身高度
         has_lower_body = any(
-            k in keypoints_orig and getattr(keypoints_orig[k], 'conf', 0) >= min_conf
+            k in valid
             for k in ("left_knee", "right_knee", "left_ankle", "right_ankle")
         )
         if not has_lower_body:
@@ -360,6 +486,9 @@ class DualViewManager:
         """计算正面机位最佳裁剪视口（保持比例，充分容纳全身、球拍挥击与来球空间）。"""
         if player_bbox is not None:
             self.update_player_bbox(player_bbox)
+        area = self._player_area_for_frame(frame_w, frame_h)
+        if area and area.searching and player_bbox is None:
+            return area.bounds
 
         effective_player = player_bbox or self._tracked_player_bbox
         if effective_player is not None:
@@ -460,12 +589,14 @@ class DualViewManager:
         """
         fh, fw = frame.shape[:2]
         self._last_frame_shape = (fh, fw)
+        self._last_frame_id = frame_id
         if set(source_views) - {"front", "back"}:
             raise ValueError("Unknown source-pixel pose view")
         front_source_pixels = for_inference and "front" in source_views
 
         # 1. 提取正面机位区域 (Front ROI，优先使用显式指定的精确视口，其次自适应选手跟踪)
-        if front_crop_bbox is not None and len(front_crop_bbox) == 4:
+        explicit_crop = front_crop_bbox is not None and len(front_crop_bbox) == 4
+        if explicit_crop:
             fx1, fy1, fx2, fy2 = front_crop_bbox
         else:
             fx1, fy1, fx2, fy2 = self.compute_front_crop_bbox(fw, fh, player_bbox=player_bbox)
@@ -518,6 +649,9 @@ class DualViewManager:
         if self.mirror_mask_polygon_norm is not None:
             b_view = self.apply_mask_to_view(b_view, back_info, fw, fh)
 
+        area = self._player_area_for_frame(fw, fh)
+        if explicit_crop and area and area.searching:
+            area = self._player_area
         return DualViewFrame(
             frame_id=frame_id,
             original_frame=frame,
@@ -527,6 +661,7 @@ class DualViewManager:
             back_info=back_info,
             timestamp_ms=timestamp_ms,
             is_point_in_mirror_fn=lambda x, y: self.is_point_in_mirror(x, y, fw, fh),
+            player_area=area,
             front_source_pixels=front_source_pixels,
             back_source_pixels=back_source_pixels,
         )

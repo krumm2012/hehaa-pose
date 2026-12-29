@@ -248,6 +248,25 @@ def _quality_grade(score: Optional[float]) -> str:
     return "poor"
 
 
+def _provider_summary(events):
+    """Keep absent providers, unavailable calls and measured response times distinct."""
+    summaries = {}
+    for key, field in (("astra", "llm_advice"), ("deepseek", "deepseek_advice")):
+        rows = [e[field] for e in events if isinstance(e.get(field), dict) and e[field].get("status")]
+        if not rows:
+            continue
+        statuses = Counter(str(r["status"]) for r in rows)
+        reasons = Counter(str(r["reason"]) for r in rows if r.get("reason"))
+        summaries[key] = {
+            "status_counts": dict(statuses), "reason_counts": dict(reasons),
+            "timeouts": sum(r.get("error_type") in ("TimeoutError", "timeout") or
+                            r.get("reason") == "stale_request" for r in rows),
+            "queue_p50_ms": _median(_number(r.get("queue_ms")) for r in rows),
+            "total_latency_p50_ms": _median(_number(r.get("total_latency_ms")) for r in rows),
+        }
+    return summaries
+
+
 def build_session_quality_dashboard(events: Iterable[Dict]) -> Dict:
     """Return one complete session-quality document from ordered events.
 
@@ -525,6 +544,7 @@ def build_session_quality_dashboard(events: Iterable[Dict]) -> Dict:
             ),
         },
         "operations": {
+            "coach_providers": _provider_summary(ordered_events),
             "local_coach_latency_p50_ms": _rounded(
                 _median(
                     _number(point.get("contact_capture_to_coach_ms"))

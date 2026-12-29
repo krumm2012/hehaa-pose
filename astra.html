@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练复盘 · Tennis Analyzer</title>
+<link rel="stylesheet" href="/static/css/student_picker.css">
+<link rel="stylesheet" href="/static/css/astra.css">
+<script src="/static/js/session_label.js" defer></script>
+<script src="/static/js/student_picker.js" defer></script>
+<script src="/static/js/growth.js" defer></script>
+<script src="/static/js/coach_workspace.js" defer></script>
+<script src="/static/js/retest_comparison.js" defer></script>
+<script src="/static/js/astra.js" defer></script>
+</head>
+<body>
+<header><div class="wrap top">
+  <a href="/">← 控制台</a><strong>训练复盘</strong>
+  <div class="session-field">
+    <label for="student-trigger" id="student-label">学员</label>
+    <div class="student-picker">
+      <select id="student" hidden aria-label="当前学员"></select>
+      <button type="button" id="student-trigger" role="combobox" aria-expanded="false"
+              aria-controls="student-list" aria-labelledby="student-label student-name" disabled>
+        <span id="student-avatar" class="student-avatar" aria-hidden="true" hidden></span>
+        <span id="student-name">选择学员</span>
+      </button>
+      <div id="student-list" role="listbox" aria-labelledby="student-label" hidden></div>
+    </div>
+    <label for="session" id="session-label">训练场次</label><select id="session"></select>
+  </div>
+  <button id="reload">刷新</button>
+</div></header>
+<main class="wrap">
+<p id="error" role="alert" hidden></p>
+<div id="overview" hidden>
+  <nav aria-label="复盘视图" class="tabs">
+    <button data-view="review" aria-pressed="true">本场复盘</button>
+    <button data-view="coach" aria-pressed="false">教练待办</button>
+    <button id="editor-tab" data-view="editor" aria-pressed="false">整段核查与评分</button>
+    <button data-view="growth" aria-pressed="false">学员成长</button>
+    <button id="snapshot-tab" data-view="snapshot" aria-pressed="false">原始分析快照</button>
+    <a id="motion-3d" target="_blank" rel="noopener" hidden>3D 动作复盘 ↗</a>
+    <a id="file-motion" target="_blank" rel="noopener" hidden>全窗 3D 分析 ↗</a>
+    <a id="report" target="_blank" rel="noopener" hidden>独立打开 ↗</a>
+  </nav>
+  <section id="summary" aria-label="当前采用的复盘结果"></section>
+</div>
+<section id="growth" hidden aria-label="学员成长记录"></section>
+<section id="coach-queue" hidden aria-label="教练待办"></section>
+<section id="advanced" hidden>
+  <p id="context"></p>
+  <iframe title="整段核查与原始分析" id="legacy"></iframe>
+</section>
+<section id="review">
+<div id="interrupted" class="block review-help" role="status" hidden></div>
+<div id="review-start" class="block" hidden><h2>GPT-6.3 Astra 视频复核</h2>
+<p>向 OpenAI 发送本场裁剪动作帧和数值进行动作校订、五维暂评和质检。画面仍可能识别个人，按 API 用量计费。</p>
+<button class="primary" id="run">发送本场动作帧并开始复核</button></div>
+<div id="reassess-panel" class="rerun" hidden><div><b id="reassess-title"></b>
+<small>保留人工帧号和动作，只重新评估与质检。向 OpenAI 发送相关裁剪帧和数值，画面可能识别个人，按 API 用量计费。</small></div>
+<button class="primary" id="reassess">按修订重新评估</button></div>
+<div class="flex notice-row" id="review-tools">
+  <button id="drill-link" type="button" aria-controls="video" hidden></button>
+  <button id="practice-link" type="button" aria-controls="practice-plan" hidden></button>
+  <p id="notice" role="status"></p>
+</div>
+<div id="workspace" hidden>
+<div id="review-tasks" class="flex" aria-label="按待办筛选拍次" hidden></div>
+<div class="cols">
+<div class="left">
+<section class="media">
+<video controls playsinline id="video" preload="metadata"></video>
+<p id="media-error" hidden></p>
+<div id="transport">
+<div id="replay-status" role="status" hidden></div>
+<div class="controls"><button id="prev" aria-label="上一帧">−1 帧</button><strong id="time"></strong><button id="next" aria-label="下一帧">+1 帧</button></div>
+<div id="anchors" class="flex"></div>
+<details id="evidence"><summary>查看证据帧</summary><div id="frames" class="flex"></div></details>
+</div></section>
+<div class="queue-head"><h2>动作列表</h2><select id="filter" aria-label="筛选拍次">
+<option value="all">全部拍次</option><option value="required">必须复核</option><option value="recommended">建议复核</option>
+<option value="sample">抽查</option><option value="automatic">自动完成</option><option value="reviewed">已人工处理</option>
+<option value="pending">待重评</option><option value="conflict">重评存疑</option></select></div>
+<div id="queue"></div>
+</div>
+<article id="detail"></article>
+</div>
+<div id="usage"></div>
+</div>
+</section>
+</main>
+<dialog id="comparison" aria-labelledby="comparison-title">
+  <div class="bar-head"><h2 id="comparison-title">双场动作对照</h2>
+    <form method="dialog"><button autofocus>关闭对照</button></form></div>
+  <p id="comparison-info"></p>
+  <p id="comparison-status" role="status"></p>
+  <div id="comparison-view" hidden>
+    <div class="comparison-grid">
+      <section>
+        <div class="clip-label"><label for="before-case">基线录像</label><small id="before-date"></small></div>
+        <select id="before-case" aria-describedby="before-date"></select>
+        <video id="before-clip" muted playsinline aria-label="练习基线原片"></video>
+        <div class="bar-head"><output id="before-time"></output><a id="before-open" target="_blank" rel="noopener">查看基线拍 ↗</a></div>
+      </section>
+      <section>
+        <div class="clip-label"><label for="after-case">复测录像</label><small id="after-date"></small></div>
+        <select id="after-case" aria-describedby="after-date"></select>
+        <video id="after-clip" muted playsinline aria-label="复测原片"></video>
+        <div class="bar-head"><output id="after-time"></output><a id="after-open" target="_blank" rel="noopener">查看复测拍 ↗</a></div>
+      </section>
+    </div>
+    <input id="comparison-range" type="range" min="0" step="1" aria-label="按基线帧移动两场画面">
+    <div class="comparison-buttons">
+      <button type="button" id="comparison-play" class="primary">对齐慢放 · 0.5×</button>
+      <button type="button" id="comparison-prev">前一帧</button>
+      <button type="button" id="comparison-anchor">回到触球</button>
+      <button type="button" id="comparison-next">后一帧</button>
+    </div>
+    <small>以两拍触球为零点。逐帧时按基线原片的时间戳，取复测录像中最接近的可用帧。选拍只改变回看画面，复测仍按全部可比拍次取中位分。</small>
+  </div>
+</dialog>
+</body></html>

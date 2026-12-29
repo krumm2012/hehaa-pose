@@ -13,6 +13,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jinja2
 
+from mirror_depth_visualization import render_session_mirror_depth
+
 from evaluation_reference_policy import (
     comparison_metric_rows,
     reference_metric_script,
@@ -26,6 +28,107 @@ from practice_scoring import POLICY
 from report_identity_contract import normalize_report_document
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates" / "reports"
+
+
+def _image_speed_text(speed: Dict) -> str:
+    """Keep the contact/window and event peak tied to their own image points."""
+    def point(key):
+        label = {"sweet_spot_7pt": "甜点", "head_top_7pt": "拍头顶点",
+                 "raw_racket_box_center": "拍框中心"}.get(str(speed.get(key)))
+        return f"（{label}）" if label else ""
+
+    contact, window, peak = (speed.get(k) for k in ("contact_px_s", "contact_window_px_s", "max_px_s"))
+    if contact is not None:
+        text = f"候选触球帧 {float(contact):.0f} px/s" + point("measurement_point")
+    elif window is not None:
+        # Older exports recorded the contact point even for a different fallback sample.
+        suffix = point("measurement_point") if "max_measurement_point" in speed else ""
+        text = f"触球窗口峰值 {float(window):.0f} px/s" + suffix
+    else:
+        text = "触球窗口无有效速度"
+    if peak is not None:
+        text += f" · 事件峰值 {float(peak):.0f} px/s" + point("max_measurement_point")
+        if type(speed.get("max_frame_id")) is int:
+            text += f" F{speed['max_frame_id']}"
+    if (speed.get('fixed_measurement_point') and type(speed.get('interval_count')) is int
+            and type(speed.get('sample_count')) is int):
+        point_name = "固定甜点" if speed['fixed_measurement_point'] == 'sweet_spot_7pt' else "固定拍框中心代理"
+        if speed.get('input_region_policy') == 'offline_front_sweet_spot_v1' and speed['fixed_measurement_point'] == 'sweet_spot_7pt':
+            point_name = "正面裁切 · 固定甜点"
+        text += f" · {point_name} · 有效 {speed['sample_count']}/{speed['interval_count']} 段"
+        excluded = sum(v for v in (speed.get('time_exclusions') or {}).values() if type(v) is int)
+        if excluded:
+            text += f" · 时间异常 {excluded} 段"
+        edges = speed.get('region_edge_frames')
+        if isinstance(edges, list) and speed.get('input_region_policy') == 'offline_front_sweet_spot_v1':
+            ids = [f"F{v}" for v in edges if type(v) is int]
+            if ids:
+                text += " · 候选框触及裁切边缘 · 请核对 " + "、".join(ids[:3]) + (" 等" if len(ids) > 3 else "")
+    elif speed.get('measurement_policy') == 'image_motion_v2_source_identity':
+        text += " · 历史算法 · 未筛查局部帧间隔，测量点可能变化"
+    return text
+
+
+def _racket_speed_display(speed: Dict, ground: Optional[Dict] = None) -> Tuple[str, str]:
+    """Use the same evidence and labels in the live and standalone reports."""
+    status = speed.get("status")
+    state = speed.get("ground_calibration_state")
+    rejected = bool(ground and (ground.get("rejected_reasons") or ground.get("dimensions_measured") is False))
+    digest = speed.get("ground_calibration_sha256")
+    has_matrix = (isinstance(digest, str) and len(digest) == 64
+                  and all(c in "0123456789abcdef" for c in digest))
+    text = _image_speed_text(speed)
+    estimates = []
+    audit = speed.get("geometry_audit") or {}
+    seven = audit.get("model") == "fixed_pitch_seven_point_v1"
+    if (not rejected and (not seven or audit.get("eligible") is True) and has_matrix and state in (None, "eligible") and status in (
+            "homography_height_debiased", "ground_homography_calibrated", "homography_ground_calibrated")):
+        contact, peak = speed.get("contact_kmh"), speed.get("max_kmh")
+        if (speed.get("contact_px_s") is not None and type(contact) in (int, float)
+                and math.isfinite(contact) and contact >= 0):
+            value = "达到模型上限" if speed.get("contact_kmh_at_limit") else f"约 {contact:.1f} km/h"
+            estimates.append("候选触球帧" + value)
+        if type(peak) in (int, float) and math.isfinite(peak) and peak >= 0:
+            value = "达到模型上限" if speed.get("max_kmh_at_limit") else f"约 {peak:.1f} km/h"
+            frame = speed.get("max_kmh_frame_id")
+            point = {"sweet_spot_7pt": "甜点", "head_top_7pt": "拍头顶点",
+                     "raw_racket_box_center": "拍框中心"}.get(str(speed.get("max_kmh_measurement_point")))
+            estimates.append(f"事件峰值{value}" + (f"（{point}）" if point else "")
+                             + (f" F{frame}" if type(frame) is int else ""))
+    if estimates:
+        note = "球拍几何估算 · " + " · ".join(estimates) + " · 未独立验证"
+        geometry = speed.get("max_kmh_geometry_assumptions") or speed.get("geometry_assumptions") or {}
+        if geometry.get("height_source") == "assumed_same_height":
+            note += f"（假设相机高 {geometry.get('camera_height_m')} m、测量点等高 {geometry.get('racket_height_m')} m）"
+        if speed.get("contact_px_s") is None and speed.get("contact_time_basis") == "racket_identity_changed":
+            note += "。候选触球帧与前一帧的球拍或测量点不一致，无法计算该帧速度。"
+    elif not rejected and state == 'projection_model_inconsistent':
+        note = ("七点重投影误差超过门限，无法估算 km/h" if seven else
+                "已载入地面标定，四角与假设相机模型不符，无法估算 km/h")
+    elif not rejected and state == 'outside_calibrated_footprint':
+        note = "测量点超出该高度对应的标定范围，无法估算 km/h"
+    elif not rejected and state in ('inconsistent_projection_height', 'invalid_projection_height',
+                                   'missing_projection_height'):
+        note = "测量点高度不满足等高投影条件，无法估算 km/h"
+    elif rejected or (state and state not in ("eligible", "uncalibrated")):
+        note = "标定或投影条件不满足，无法估算 km/h"
+    elif has_matrix or ground:
+        note = "已载入地面标定，本拍无有效的投影速度"
+    elif state == "uncalibrated" or (state is None and status == "uncalibrated"):
+        note = "本场分析未使用地面标定，无法估算 km/h"
+    elif state or status:
+        note = "标定或投影条件不满足，无法估算 km/h"
+    else:
+        note = "缺少标定记录 · km/h 未标定"
+    if seven and all(type(audit.get(k)) in (int, float) for k in (
+            'camera_height_m', 'camera_pitch_deg', 'max_reprojection_px', 'tolerance_px')):
+        note += (f"。七点模型 · 相机高 {audit['camera_height_m']:.2f} m · 下俯 {audit['camera_pitch_deg']:.2f}°"
+                 f" · 最大重投影误差 {audit['max_reprojection_px']:.2f} px（门限 {audit['tolerance_px']:g} px）。"
+                 "水平投影仅供参考，不参与评分。")
+    outside = speed.get('outside_footprint_count')
+    if type(outside) is int and outside > 0 and state != 'outside_calibrated_footprint':
+        note += f"。另有 {outside} 段超出该高度对应的标定范围"
+    return "球拍测量点像素速度", text + "<br><small>" + html.escape(note) + "</small>"
 
 
 @lru_cache(maxsize=1)
@@ -183,64 +286,17 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
         max_px_s = rkt.get("max_px_s")
         contact_kmh = rkt.get("contact_kmh") if rkt.get("contact_kmh") is not None else rkt.get("contact_speed_kmh")
         max_kmh = rkt.get("max_kmh") if rkt.get("max_kmh") is not None else rkt.get("max_speed_kmh")
-        speed_status = rkt.get("status", "uncalibrated")
         brush_angle = brush.get("low_to_high_angle_deg") if brush.get("low_to_high_angle_deg") is not None else brush.get("angle_deg")
         drop_ratio = brush.get("drop_depth_ratio")
         stance_type = stc.get("stance_type") or stc.get("value")
         leg_ratio = leg.get("drive_ratio") if leg.get("drive_ratio") is not None else leg.get("value")
 
-        has_telemetry = any(v is not None for v in [contact_px_s, max_px_s, contact_kmh, max_kmh, brush_angle, drop_ratio, stance_type, leg_ratio])
+        has_telemetry = any(v is not None for v in [
+            contact_px_s, max_px_s, rkt.get("contact_window_px_s"), contact_kmh, max_kmh,
+            brush_angle, drop_ratio, stance_type, leg_ratio])
         telemetry_html = ""
         if has_telemetry:
-            if speed_status == "homography_height_debiased":
-                speed_label = "球拍速度估计 (km/h · 几何换算)"
-                val_parts = []
-                if contact_kmh is not None:
-                    val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-                if max_kmh is not None:
-                    val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-                kmh_text = " · ".join(val_parts) if val_parts else "已标定"
-                if contact_px_s is not None:
-                    kmh_text += f' <span style="font-size:10px;color:#059669;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证] (像面 {float(contact_px_s):.0f} px/s)</span>'
-                else:
-                    kmh_text += ' <span style="font-size:10px;color:#059669;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证]</span>'
-            elif speed_status in ("ground_homography_calibrated", "homography_ground_calibrated"):
-                speed_label = "球拍物理估速 (km/h · 地面投影)"
-                val_parts = []
-                if contact_kmh is not None:
-                    val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-                if max_kmh is not None:
-                    val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-                kmh_text = " · ".join(val_parts) if val_parts else "已标定"
-                if contact_px_s is not None:
-                    kmh_text += f' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (像面 {float(contact_px_s):.0f} px/s · 建议核验站位高度)</span>'
-                else:
-                    kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
-            elif "degraded" in speed_status:
-                speed_label = "球拍像面像素速度 (单应性已自动降级)"
-                contact_window_px_s = rkt.get("contact_window_px_s")
-                if contact_px_s is not None:
-                    kmh_text = f"{contact_px_s:.0f} px/s"
-                elif contact_window_px_s is not None:
-                    kmh_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-                else:
-                    kmh_text = "未观测"
-                if max_px_s is not None:
-                    kmh_text += f" · 原始峰值 {max_px_s:.0f} px/s"
-                kmh_text += ' <span style="font-size:10px;color:#d97706;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
-            else:
-                speed_label = "球拍框中心像素速度 (未标定)"
-                contact_window_px_s = rkt.get("contact_window_px_s")
-                if contact_px_s is not None:
-                    kmh_text = f"{contact_px_s:.0f} px/s"
-                elif contact_window_px_s is not None:
-                    kmh_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-                else:
-                    kmh_text = "未观测"
-                if max_px_s is not None:
-                    kmh_text += f" · 原始峰值 {max_px_s:.0f} px/s"
-                kmh_text += ' <span style="font-size:10px;color:#dc2626;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
-
+            speed_label, speed_text = _racket_speed_display(rkt, event.get("ground_reference"))
             if brush_angle is not None:
                 brush_text = f"{float(brush_angle):+.1f}°"
             else:
@@ -264,7 +320,7 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
                 stance_text += " · 平立击球 · 无显著下蹲蓄力 (上移极微)"
             telemetry_html = f"""
             <div class="telemetry-grid">
-              <div class="telem-item"><span class="telem-label">{html.escape(speed_label)}</span><strong class="telem-val">{kmh_text}</strong></div>
+              <div class="telem-item"><span class="telem-label">{html.escape(speed_label)}</span><strong class="telem-val">{speed_text}</strong></div>
               <div class="telem-item"><span class="telem-label">球拍像面轨迹与上升比</span><strong class="telem-val">{html.escape(brush_text)}</strong></div>
               <div class="telem-item"><span class="telem-label">足部连线倾角与髋部上移比</span><strong class="telem-val">{html.escape(stance_text)}</strong></div>
             </div>
@@ -397,29 +453,10 @@ def render_standalone_report_html(payload: Dict, output_path: str) -> str:
         payload.get("session_quality") or {}
     )
 
-    # 🪞 算法 2.0 室内光路立体几何与镜面深度剖面卡片
-    ground_calib = payload.get("ground_calibration")
-    dual_view_info = payload.get("dual_view") or {}
-    has_mirror = bool(ground_calib or dual_view_info or any(
-        e.get("dual_view") or e.get("mirror_racket_box") or e.get("relative_depth_z")
-        for e in payload.get("events", [])
-    ))
-    mirror_depth_block = ""
-    if has_mirror:
-        from mirror_depth_visualization import render_mirror_depth_card_html, compute_mirror_depth_geometry
-        rel_zs = [
-            float(e["relative_depth_z"])
-            for e in payload.get("events", [])
-            if e.get("relative_depth_z") is not None
-        ]
-        avg_rel_z = (sum(rel_zs) / len(rel_zs)) if rel_zs else None
-        geom = compute_mirror_depth_geometry()
-        mirror_depth_block = render_mirror_depth_card_html(
-            geometry_data=geom,
-            measured_relative_z=avg_rel_z,
-            ground_calibration=ground_calib,
-            card_id="session-mirror-depth-card",
-        )
+    session = payload.get("session") or {}
+    mirror_depth_block = render_session_mirror_depth(
+        session, payload.get("events", []), session.get("ground_calibration") or payload.get("ground_calibration"),
+        "session-mirror-depth-card", dual_view=bool(payload.get("dual_view")))
 
     env = get_jinja_environment()
     template = env.get_template("standalone_report.html.j2")
@@ -471,11 +508,8 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
 
     session_dashboard = manager._render_live_session_dashboard(document)
     roi = summary.get("roi") or getattr(manager, "roi_metadata", {})
-    cal_meta = (
-        document.get("session")
-        or getattr(manager, "session_metadata", None)
-        or {}
-    ).get("ground_calibration")
+    session = document.get("session") or getattr(manager, "session_metadata", None) or {}
+    cal_meta = session.get("ground_calibration")
     has_cal = bool(
         cal_meta
         and isinstance(cal_meta, dict)
@@ -703,58 +737,7 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         def qualified(section: Dict, field: str) -> Any:
             return display_value(section, field) if section.get('measurement_evidence') else None
 
-        contact_px_s, max_px_s = rkt.get('contact_px_s'), rkt.get('max_px_s')
-        contact_window_px_s = rkt.get('contact_window_px_s')
-        contact_kmh = rkt.get('contact_kmh') if rkt.get('contact_kmh') is not None else rkt.get('contact_speed_kmh')
-        max_kmh = rkt.get('max_kmh') if rkt.get('max_kmh') is not None else rkt.get('max_speed_kmh')
-        speed_status = rkt.get('status', 'uncalibrated')
-
-        if speed_status == 'homography_height_debiased':
-            speed_label = '球拍速度估计 (km/h · 几何换算)'
-            val_parts = []
-            if contact_kmh is not None:
-                val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-            if max_kmh is not None:
-                val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-            speed_text = ' · '.join(val_parts) if val_parts else '已标定'
-            if contact_px_s is not None:
-                speed_text += f' <span style="font-size:10px;color:#34d399;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证] (像面 {float(contact_px_s):.0f} px/s)</span>'
-            else:
-                speed_text += ' <span style="font-size:10px;color:#34d399;font-weight:normal;display:block;margin-top:2px;">⚡ [几何换算估计 · 未独立验证]</span>'
-        elif speed_status in ('ground_homography_calibrated', 'homography_ground_calibrated'):
-            speed_label = '球拍物理估速 (km/h · 地面投影)'
-            val_parts = []
-            if contact_kmh is not None:
-                val_parts.append(f"{float(contact_kmh):.1f} km/h (候选触球帧)")
-            if max_kmh is not None:
-                val_parts.append(f"峰值 {float(max_kmh):.1f} km/h")
-            speed_text = ' · '.join(val_parts) if val_parts else '已标定'
-            if contact_px_s is not None:
-                speed_text += f' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (像面 {float(contact_px_s):.0f} px/s · 建议核验站位高度)</span>'
-            else:
-                speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [地面单应性投影 · 缺失高度去偏] (建议核验站位高度)</span>'
-        elif "degraded" in speed_status:
-            speed_label = "球拍像面像素速度 (单应性已自动降级)"
-            if contact_px_s is not None:
-                speed_text = f"{float(contact_px_s):.0f} px/s"
-            elif contact_window_px_s is not None:
-                speed_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-            else:
-                speed_text = "未观测"
-            if max_px_s is not None:
-                speed_text += f" · 事件峰值 {float(max_px_s):.0f} px/s"
-            speed_text += ' <span style="font-size:10px;color:#fbbf24;font-weight:normal;display:block;margin-top:2px;">⚠️ [单应性几何退化/越界 · 已平滑降级至像面像素]</span>'
-        else:
-            speed_label = '球拍框中心像素速度 (未标定)'
-            if contact_px_s is not None:
-                speed_text = f"{float(contact_px_s):.0f} px/s"
-            elif contact_window_px_s is not None:
-                speed_text = f"{float(contact_window_px_s):.0f} px/s（触球±2帧峰值）"
-            else:
-                speed_text = '未观测'
-            if max_px_s is not None:
-                speed_text += f" · 事件峰值 {float(max_px_s):.0f} px/s"
-            speed_text += ' <span style="font-size:10px;color:#f87171;font-weight:normal;display:block;margin-top:2px;">⚠️ [缺少机位场地标定矩阵 H · km/h 未标定]</span>'
+        speed_label, speed_text = _racket_speed_display(rkt, event.get("ground_reference"))
 
         brush_angle = qualified(brush, 'low_to_high_angle_deg')
         drop_ratio = qualified(brush, 'drop_depth_ratio')
@@ -841,29 +824,38 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         )
         biomechanics_content += ground_reference_html(event)
 
-        deepseek_advice = event.get("deepseek_advice") or {}
+        deepseek_advice = event.get("llm_advice") or event.get("deepseek_advice") or {}
+        provider_label = "GPT-6.3 Astra" if deepseek_advice.get("source") == "astra_sidecar" else "DeepSeek"
         deepseek_status = str(deepseek_advice.get("status") or "")
         deepseek_content = ""
         if deepseek_status == "ready" and deepseek_advice.get("message"):
+            guide = deepseek_advice.get("replay_guide") or {}
+            refs = " ".join(f"F{f}" for f in deepseek_advice.get("evidence_frames") or [] if type(f) is int)
+            guide_html = ""
+            if guide:
+                guide_html = (f'<small>模型关注 · {html.escape(str(guide.get("title", "")))}</small>'
+                              f'<small>本地回看提示 · {html.escape(str(guide.get("action", "")))} '
+                              f'{html.escape(str(guide.get("check", "")))}</small>')
             deepseek_content = (
-                '<div class="deepseek-advice"><span>DeepSeek旁路</span>'
+                f'<div class="deepseek-advice"><span>{provider_label}旁路</span>'
                 f'<strong>{html.escape(str(deepseek_advice["message"]))}</strong>'
-                f'<small>{int(deepseek_advice.get("latency_ms") or 0)} ms</small></div>'
+                f'<small>{refs} {int(deepseek_advice.get("latency_ms") or 0)} ms</small>{guide_html}</div>'
             )
         elif deepseek_status == "pending":
             deepseek_content = (
-                '<div class="deepseek-advice pending"><span>DeepSeek旁路</span>'
+                f'<div class="deepseek-advice pending"><span>{provider_label}旁路</span>'
                 '<strong>分析中…</strong></div>'
             )
         elif deepseek_status == "skipped":
+            reason = "场次结束时仍在排队，未发送" if deepseek_advice.get("reason") == "session_closed" else "本次已跳过"
             deepseek_content = (
-                '<div class="deepseek-advice unavailable"><span>DeepSeek旁路</span>'
-                '<small>本次已跳过，本地建议继续生效</small></div>'
+                f'<div class="deepseek-advice unavailable"><span>{provider_label}旁路</span>'
+                f'<small>{reason}，本地建议继续生效</small></div>'
             )
         elif deepseek_status in {"failed", "unavailable"}:
             deepseek_content = (
-                '<div class="deepseek-advice unavailable"><span>DeepSeek旁路</span>'
-                '<strong>本地建议已生效</strong></div>'
+                f'<div class="deepseek-advice unavailable"><span>{provider_label}旁路</span>'
+                '<strong>未获得旁路建议，保留本地结果</strong></div>'
             )
 
         warnings = ", ".join((event.get("quality_flags") or {}).get("warnings") or []) or "none"
@@ -979,37 +971,11 @@ def render_live_report_html(document: Dict, manager: Any) -> str:
         output_html.parent,
     ).replace(os.sep, "/")
 
-    # 🪞 算法 2.0 室内光路立体几何与镜面深度剖面卡片
-    ground_calib = (
-        getattr(manager, "ground_calibration", None)
-        or getattr(manager, "roi_metadata", {}).get("ground_calibration")
-        or document.get("ground_calibration")
-        or (document.get("session") or {}).get("ground_calibration")
-    )
-    has_mirror = bool(
-        ground_calib
-        or getattr(manager, "is_dual_view", False)
-        or any(
-            e.get("dual_view") or e.get("mirror_racket_box") or e.get("relative_depth_z")
-            for e in document.get("events", [])
-        )
-    )
-    mirror_depth_block = ""
-    if has_mirror:
-        from mirror_depth_visualization import render_mirror_depth_card_html, compute_mirror_depth_geometry
-        rel_zs = [
-            float(e["relative_depth_z"])
-            for e in document.get("events", [])
-            if e.get("relative_depth_z") is not None
-        ]
-        avg_rel_z = (sum(rel_zs) / len(rel_zs)) if rel_zs else None
-        geom = compute_mirror_depth_geometry()
-        mirror_depth_block = render_mirror_depth_card_html(
-            geometry_data=geom,
-            measured_relative_z=avg_rel_z,
-            ground_calibration=ground_calib,
-            card_id="live-mirror-depth-card",
-        )
+    mirror_depth_block = render_session_mirror_depth(
+        session, document.get("events", []),
+        cal_meta or document.get("ground_calibration") or getattr(manager, "ground_calibration", None)
+        or (getattr(manager, "roi_metadata", None) or {}).get("ground_calibration"),
+        "live-mirror-depth-card", dual_view=getattr(manager, "is_dual_view", False))
 
     env = get_jinja_environment()
     template = env.get_template("live_report.html.j2")

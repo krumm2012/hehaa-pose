@@ -13,6 +13,16 @@ from ground_reference import normalize_calibration
 POLICY_VERSION = 'ground_camera_profile_v1_explicit_mapping_exact_size'
 
 
+def camera_profile(calibration, camera_binding):
+    """Hash the canonical source snapshot, including during offline verification."""
+    result = {'schema': 'tennis.ground-camera-profile.v1', 'policy_version': POLICY_VERSION,
+              'application_scope': 'camera_profile', 'camera_binding': dict(camera_binding),
+              'source_calibration': calibration, 'accuracy_validated': False}
+    canonical = json.dumps(result, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    result['profile_id'] = hashlib.sha256(canonical.encode()).hexdigest()
+    return result
+
+
 class GroundCameraProfiles:
     def __init__(self, workspace):
         self.directory = Path(workspace) / 'data' / 'control_ground_profiles'
@@ -27,11 +37,7 @@ class GroundCameraProfiles:
             raise ValueError('导入标定的机位必须与目标机位相同')
         # Validate the target binding with the same strict contract before writing.
         normalize_calibration({**calibration, 'binding': camera_binding})
-        result = {'schema': 'tennis.ground-camera-profile.v1', 'policy_version': POLICY_VERSION,
-                  'application_scope': 'camera_profile', 'camera_binding': dict(camera_binding),
-                  'source_calibration': calibration, 'accuracy_validated': False}
-        canonical = json.dumps(result, sort_keys=True, separators=(',', ':'), allow_nan=False)
-        result['profile_id'] = hashlib.sha256(canonical.encode()).hexdigest()
+        result = camera_profile(calibration, camera_binding)
         text = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)+'\n'
         self.directory.mkdir(parents=True, exist_ok=True)
         revision = self.directory / (result['profile_id']+'.json')

@@ -111,6 +111,18 @@ class TestSessionFatigueConsistency(unittest.TestCase):
                 self.assertEqual(fc['fatigue_status'], 'BLOCKED')
                 self.assertIsNone(fc['speed_decay_percent'])
 
+    def test_landmark_pixel_trend_does_not_merge_with_box_center(self):
+        events = [self._make_event(i, None) for i in range(1, 7)]
+        for i, row in enumerate(events):
+            speed = row["extended_biomechanics"]["racket_head_speed"]
+            speed.update(contact_px_s=3200, measurement_point=(
+                "sweet_spot_7pt" if i < 3 else "raw_racket_box_center"))
+        result = build_session_quality_dashboard(events)["fatigue_and_consistency"]
+        self.assertFalse(result["comparison_ready"])
+        self.assertEqual({g["contract"]["observability"]: g["sample_count"]
+                          for g in result["measurement_groups"]},
+                         {"image_racket_landmark_speed": 3, "image_box_center_speed": 3})
+
     def test_no_measurement_never_claims_consistency(self):
         events = [self._make_event(i, None) for i in range(1, 7)]
         fc = build_session_quality_dashboard(events)['fatigue_and_consistency']

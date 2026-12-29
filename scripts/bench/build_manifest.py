@@ -2,11 +2,12 @@
 """Build benchmarks/manifest.json: pinned regression videos (path, SHA-256, probe info, stream_id)
 and a fingerprint of the currently effective configs. Stdlib only; needs ffprobe on PATH.
 
-Usage: python3 scripts/bench/build_manifest.py [--count 8] [--output benchmarks/manifest.json]
+Usage: ./scripts/bench.sh manifest [--count 8] [--output benchmarks/manifest.json]
 """
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HOME = Path.home()
+DEFAULT_MANIFEST = ROOT / "benchmarks" / "manifest.json"
 
 # (directory, stream_id, how many to pick evenly from the sorted list; None = take --count)
 POOLS = [
@@ -58,8 +60,12 @@ def probe(path: Path) -> dict:
 
 
 def pick_even(items, n):
+    if n == 0:
+        return []
     if len(items) <= n:
         return items
+    if n == 1:
+        return [items[(len(items) - 1) // 2]]
     step = (len(items) - 1) / (n - 1)
     return [items[round(i * step)] for i in range(n)]
 
@@ -67,8 +73,10 @@ def pick_even(items, n):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=8)
-    ap.add_argument("--output", default=str(ROOT / "benchmarks" / "manifest.json"))
+    ap.add_argument("--output", default=str(DEFAULT_MANIFEST))
     args = ap.parse_args()
+    if args.count < 0:
+        ap.error("--count must be nonnegative")
 
     entries = []
     for directory, stream_id, _ in POOLS:
@@ -96,15 +104,20 @@ def main() -> int:
     git_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "--"] + CONFIGS, cwd=ROOT,
                                 capture_output=True, text=True).stdout.strip())
+    out = Path(args.output).resolve()
+    geometry = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))["geometry"]
+    for key in ("roi", "dual_view"):
+        fixture = (DEFAULT_MANIFEST.parent / geometry[key]["path"]).resolve()
+        geometry[key]["path"] = os.path.relpath(fixture, out.parent)
     manifest = {
         "schema": "tennis.benchmark-manifest.v1",
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "git_head": git_head,
         "configs_dirty_vs_head": dirty,
         "config_sha256": configs,
+        "geometry": geometry,
         "videos": videos,
     }
-    out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {out} ({len(videos)} videos, configs_dirty={dirty})")

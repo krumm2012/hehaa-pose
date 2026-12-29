@@ -13,18 +13,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Dict, List, Optional, Tuple
 from analysis_metric_delivery import normalize_swing_event_for_delivery
+from control_panel.player_review_evidence import has_review_observation
+from control_panel.training_policy import canonical_rank, training_status
+from control_panel.recording_time import apply_clocks, training_time
 from control_panel.db_common import (
     _GLOBAL_METRIC_SPECS,
     DEFAULT_PLAYER_ID,
     DEFAULT_PLAYER_NAME,
     MAX_PLAUSIBLE_RACKET_SPEED_PX_S,
     _BACKHAND_SUBTYPES,
-    _EXACT_COMPARE_LABELS,
     _PLAYER_ID_MAX_LENGTH,
     _PLAYER_ID_PATTERN,
     _SESSION_ID_SAFE_PATTERN,
     _STROKE_CATEGORY_BY_LABEL,
-    _VIDEO_SUFFIXES,
     _classify_stroke_side,
     _compute_iqr,
     _compute_quantiles,
@@ -35,6 +36,7 @@ from control_panel.db_common import (
     classify_stroke_category,
     normalize_stroke_side,
 )
+from control_panel.effective_events import event_reference, find_reviewed_event_path, load_effective_event_revision
 from control_panel.db_analytics import (
     _analyze_side_patterns,
     _compute_fatigue_split,
@@ -59,20 +61,18 @@ def _session_dedup_key(row: Dict[str, Any]) -> Tuple[Optional[str], Optional[str
     src_name = str(row.get("source_name") or "").strip()
     if sha:
         label = Path(src_name).name if src_name else f"sha256:{sha[:12]}"
-        return f"sha256:{sha}", "source_sha256", label
-    lower_src = src_name.lower()
-    if src_name and "://" not in lower_src and Path(src_name).suffix.lower() in _VIDEO_SUFFIXES:
-        base = Path(src_name).name
-        return f"name:{base.lower()}", "source_name", base
+        owner = row.get("player_id") or DEFAULT_PLAYER_ID
+        return f"{owner}:sha256:{sha}", "source_sha256", label
     return None, None, None
 
-def _canonical_session_rank(row: Dict[str, Any]) -> Tuple[int, int, int, float]:
-    """Rank sessions so dual_view > higher matched/total swings > newer timestamp."""
-    is_dual = 1 if (row.get("is_dual_view") or str(row.get("view_mode") or "") == "dual_view") else 0
-    matched = int(row.get("forehand_count") or 0) + int(row.get("backhand_count") or 0)
-    ev_cnt = int(row.get("event_count") or 0)
-    ts = float(row.get("timestamp") or 0.0)
-    return (is_dual, max(matched, ev_cnt), ev_cnt, ts)
+
+# Use the same core observations for overall, per-session and A/B consistency.
+_CONSISTENCY_METRICS = frozenset({
+    "shoulder_turn_change", "hip_shoulder_separation", "arm_extension",
+    "preparation_knee_flexion", "contact_lateral_distance", "weight_transfer",
+    "balance_drift", "racket_max_speed",
+})
+
 
 def _group_duplicate_sessions(
     rows: List[Dict[str, Any]],
@@ -104,7 +104,7 @@ def _group_duplicate_sessions(
         if len(grp) <= 1:
             kept_ids.add(str(grp[0]["session_id"]))
             continue
-        sorted_grp = sorted(grp, key=_canonical_session_rank, reverse=True)
+        sorted_grp = sorted(grp, key=canonical_rank, reverse=True)
         canonical = sorted_grp[0]
         dups = sorted_grp[1:]
         c_sid = str(canonical["session_id"])
@@ -142,6 +142,115 @@ def _group_duplicate_sessions(
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _swing_counts(normalized_events):
+    forehand_count = sum(
+        1 for ev in normalized_events
+        if not ev.get("is_shadow_swing") and str(ev.get("stroke_type") or "").lower() == "forehand"
+    )
+    backhand_count = sum(
+        1 for ev in normalized_events
+        if not ev.get("is_shadow_swing") and "backhand" in str(ev.get("stroke_type") or "").lower()
+    )
+    shadow_count = sum(1 for ev in normalized_events if ev.get("is_shadow_swing"))
+    return forehand_count, backhand_count, shadow_count
+
+
+def _insert_swing_rows(conn, session_id, resolved_pid, normalized_events,
+                       event_table="swing_events", metric_table="swing_metrics"):
+    event_rows = []
+    metric_rows = []
+    for idx, ev in enumerate(normalized_events):
+        eid = _safe_int(ev.get("event_id"))
+        if eid is None:
+            eid = idx + 1
+        stroke = str(ev.get("stroke_type") or "Swing")
+        ext = ev.get("extended_biomechanics") or {}
+        speed = ext.get("racket_head_speed") or {}
+        brush = ext.get("brush_angle") or {}
+        leg = ext.get("leg_drive") or {}
+        seq = ev.get("kinematic_sequence") or {}
+        clean_contact_spd, clean_max_spd = _sanitize_racket_speeds(
+            speed.get("contact_px_s"),
+            speed.get("max_px_s"),
+        )
+
+        event_rows.append(
+            (
+                session_id,
+                eid,
+                resolved_pid,
+                stroke,
+                1 if ev.get("is_shadow_swing") else 0,
+                _safe_float(ev.get("swing_score")),
+                str(ev.get("swing_grade") or "REVIEW_REQUIRED"),
+                _safe_int(ev.get("start_frame")),
+                _safe_int(ev.get("end_frame")),
+                _safe_int(ev.get("contact_frame")),
+                clean_contact_spd,
+                clean_max_spd,
+                _safe_float(brush.get("low_to_high_angle_deg")),
+                _safe_float(brush.get("drop_depth_ratio")),
+                _safe_float(leg.get("drive_px")),
+                str(seq.get("sequence_quality") or ""),
+                _safe_float(seq.get("latency_hip_to_shoulder_ms")),
+                json.dumps(ev, ensure_ascii=False, separators=(",", ":")),
+            )
+        )
+
+        for m in ev.get("analysis_metrics") or []:
+            m_key = str(m.get("key") or "").strip()
+            if not m_key:
+                continue
+            val = m.get("value")
+            val_num = _safe_float(val)
+            if m_key in ("racket_max_speed", "racket_head_speed") and val_num is not None:
+                if val_num <= 0 or val_num > MAX_PLAUSIBLE_RACKET_SPEED_PX_S:
+                    val_num = clean_contact_spd if m_key == "racket_max_speed" else None
+                    if val_num is None:
+                        continue
+            val_text = str(val) if val_num is None and val is not None else None
+            metric_rows.append(
+                (
+                    session_id,
+                    eid,
+                    resolved_pid,
+                    stroke,
+                    m_key,
+                    str(m.get("label") or m_key),
+                    val_num,
+                    val_text,
+                    str(m.get("unit") or ""),
+                    _safe_float(m.get("confidence")),
+                    1 if m.get("coach_eligible") else 0,
+                )
+            )
+
+    if event_rows:
+        conn.executemany(
+            f"""
+            INSERT OR REPLACE INTO {event_table} (
+                session_id, event_id, player_id, stroke_type, is_shadow_swing,
+                swing_score, swing_grade, start_frame, end_frame, contact_frame,
+                racket_speed_px_s, racket_max_speed_px_s, brush_angle_deg,
+                drop_depth_ratio, leg_drive_px, sequence_quality,
+                hip_to_shoulder_ms, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            event_rows,
+        )
+    if metric_rows:
+        conn.executemany(
+            f"""
+            INSERT OR REPLACE INTO {metric_table} (
+                session_id, event_id, player_id, stroke_type, metric_key,
+                metric_label, value_num, value_text, unit, confidence, coach_eligible
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            metric_rows,
+        )
+
 
 class SessionDatabase:
     """Thread-safe SQLite store for session traceability and player comparisons."""
@@ -190,6 +299,19 @@ class SessionDatabase:
                     session_dir TEXT,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY (player_id) REFERENCES players(player_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS duplicate_archives (
+                    session_id TEXT PRIMARY KEY, player_id TEXT NOT NULL REFERENCES players(player_id),
+                    source_sha256 TEXT NOT NULL, source_path TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS recording_times (
+                    media_key TEXT PRIMARY KEY,
+                    version TEXT NOT NULL,
+                    recorded_at INTEGER,
+                    basis TEXT NOT NULL,
+                    samples INTEGER NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS swing_events (
@@ -241,6 +363,7 @@ class SessionDatabase:
                     session_ids_json TEXT,
                     video_paths_json TEXT,
                     evidence_json TEXT,
+                    event_revisions_json TEXT,
                     days_scope TEXT,
                     dedup INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -266,6 +389,9 @@ class SessionDatabase:
                 conn.execute("ALTER TABLE sessions ADD COLUMN source_path TEXT")
             if "source_sha256" not in existing_cols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN source_sha256 TEXT")
+            review_cols = {row["name"] for row in conn.execute("PRAGMA table_info(coach_reviews)")}
+            if "event_revisions_json" not in review_cols:
+                conn.execute("ALTER TABLE coach_reviews ADD COLUMN event_revisions_json TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_sessions_sha256 ON sessions(source_sha256)"
             )
@@ -522,36 +648,42 @@ class SessionDatabase:
                 (source_name, source_path, source_sha256, _utc_now_iso(), session_id),
             )
 
+    def _training_exclusions(self, conn, player, excluded=()):
+        excluded = set(excluded)
+        root = self.db_path.parent / "analysis_results" / "control_panel"
+        sql = "SELECT session_id,session_dir FROM sessions"
+        for sid, folder in conn.execute(sql + (" WHERE player_id=?" if player else ""), (player,) if player else ()):
+            if training_status(Path(folder) if folder else root / sid) != "eligible":
+                excluded.add(sid)
+        return excluded
+
+    def _training_rows(self, conn, player, excluded):
+        visibility, hidden = _visible_sessions_clause(self._training_exclusions(conn, player, excluded))
+        where = ("s.player_id = ?" if player else "1") + visibility
+        params = ((player,) if player else ()) + hidden
+        events, metrics, revisions = self._effective_tables(conn, where, params)
+        rows = [dict(row) | revisions.get(row["session_id"], {}) for row in conn.execute(f"""
+            SELECT s.session_id, s.player_id, p.display_name AS player_name,
+                   s.display_time, s.timestamp, s.source_name, s.source_path, s.source_sha256,
+                   s.stream_id, s.processing_mode, s.event_count, s.forehand_count,
+                   s.backhand_count, s.shadow_count, s.session_dir,
+                   EXISTS(SELECT 1 FROM swing_metrics m WHERE m.session_id=s.session_id
+                          AND m.metric_key IN ('takeback_depth','scapular_retraction')) AS is_dual_view
+            FROM sessions s LEFT JOIN players p ON p.player_id=s.player_id
+            WHERE {where} ORDER BY s.timestamp DESC,s.session_id DESC
+        """, params)]
+        for row in rows:
+            row["is_dual_view"] = bool(row["is_dual_view"])
+            row["view_mode"] = "dual_view" if row["is_dual_view"] else "single_view"
+        return events, metrics, rows
+
     def list_duplicate_sessions(
         self, player_id: Optional[str] = None, *, exclude_session_ids: Collection[str] = (),
     ) -> Dict[str, Any]:
         """Group sessions representing the same source video and identify canonical vs duplicate runs."""
         pid = str(player_id).strip() if player_id else None
         with self._lock, self._connect() as conn:
-            sql = """
-                SELECT s.session_id, s.player_id, COALESCE(p.display_name, s.player_id) AS player_name,
-                       s.display_time, s.timestamp, s.source_name, s.source_path, s.source_sha256,
-                       s.stream_id, s.processing_mode, s.event_count, s.forehand_count,
-                       s.backhand_count, s.shadow_count, s.session_dir,
-                       EXISTS(
-                           SELECT 1 FROM swing_metrics m
-                           WHERE m.session_id = s.session_id
-                             AND m.metric_key IN ('takeback_depth', 'scapular_retraction')
-                             AND m.value_num IS NOT NULL
-                       ) AS is_dual_view
-                FROM sessions s
-                LEFT JOIN players p ON p.player_id = s.player_id
-            """
-            params: Tuple[Any, ...] = ()
-            if pid:
-                sql += " WHERE s.player_id = ?"
-                params = (pid,)
-            sql += " ORDER BY s.timestamp DESC"
-            rows = [dict(r) for r in conn.execute(sql, params) if r["session_id"] not in exclude_session_ids]
-            for r in rows:
-                r["is_dual_view"] = bool(r.get("is_dual_view"))
-                r["view_mode"] = "dual_view" if r["is_dual_view"] else "single_view"
-
+            _, _, rows = self._training_rows(conn, pid, exclude_session_ids)
         kept_rows, summary = _group_duplicate_sessions(rows)
         return {
             "player_id": pid,
@@ -564,38 +696,78 @@ class SessionDatabase:
             "recommended_cleanup_ids": summary["hidden_session_ids"],
         }
 
-    def delete_sessions_from_db(self, session_ids: List[str]) -> int:
-        """Remove deleted/archived sessions and their dependent rows from SQLite."""
-        cleaned = [str(s).strip() for s in session_ids if str(s or "").strip()]
-        if not cleaned:
-            return 0
-        placeholders = ",".join("?" for _ in cleaned)
-        with self._lock, self._connect() as conn:
-            conn.execute(f"DELETE FROM swing_metrics WHERE session_id IN ({placeholders})", cleaned)
-            conn.execute(f"DELETE FROM swing_events WHERE session_id IN ({placeholders})", cleaned)
-            cur = conn.execute(f"DELETE FROM sessions WHERE session_id IN ({placeholders})", cleaned)
-            return int(cur.rowcount or 0)
+    def _session_revisions(self, conn, where, params):
+        root = self.db_path.resolve().parent.parent / "data" / "analysis_results" / "control_panel"
+        revisions = {}
+        for row in conn.execute(f"SELECT session_id, player_id, session_dir FROM sessions s WHERE {where}", params):
+            sid = row["session_id"]
+            if not _SESSION_ID_SAFE_PATTERN.fullmatch(sid):
+                continue
+            directory = Path(row["session_dir"]) if row["session_dir"] else root / sid
+            path = find_reviewed_event_path(directory)
+            review = load_effective_event_revision(path) if path is not None else None
+            if review is not None:
+                revisions[sid] = (row["player_id"], review)
+        return revisions
+
+    def _effective_tables(self, conn, where, params):
+        revisions = self._session_revisions(conn, where, params)
+        if not revisions:
+            return "swing_events", "swing_metrics", {}
+        # This read connection sees a snapshot of each publication. Original
+        # events remain indexed in the main database for provenance and reindex.
+        conn.execute("CREATE TEMP TABLE revised_sessions (session_id TEXT PRIMARY KEY)")
+        conn.executemany("INSERT INTO revised_sessions VALUES (?)", [(sid,) for sid in revisions])
+        for relation in ("swing_events", "swing_metrics"):
+            conn.execute(f"CREATE TEMP TABLE revised_{relation} AS SELECT * FROM main.{relation} WHERE 0")
+            conn.execute(f"""
+                CREATE TEMP VIEW effective_{relation} AS
+                SELECT * FROM main.{relation} AS raw
+                WHERE NOT EXISTS (SELECT 1 FROM revised_sessions r WHERE r.session_id = raw.session_id)
+                UNION ALL
+                SELECT * FROM revised_{relation}
+            """)
+        session_meta = {}
+        for sid, (pid, review) in revisions.items():
+            events = review["events"]
+            _insert_swing_rows(conn, sid, pid, events, "revised_swing_events", "revised_swing_metrics")
+            forehand, backhand, shadow = _swing_counts(events)
+            session_meta[sid] = {
+                "event_count": len(events), "forehand_count": forehand, "backhand_count": backhand,
+                "shadow_count": shadow, "event_revision_id": review["revision_id"],
+                "event_revision_source": review["revision_source"],
+            }
+        return "effective_swing_events", "effective_swing_metrics", session_meta
 
     def get_swing_event_record(self, session_id: str, event_id: int) -> Optional[Dict[str, Any]]:
-        """Fetch one swing event together with session directory and player dominant hand."""
+        """Fetch one effective swing with its session directory and dominant hand."""
         sid = str(session_id or "").strip()
         if not sid:
             return None
+        return self.get_swing_event_records({sid: {int(event_id)}}).get((sid, int(event_id)))
+
+    def get_swing_event_records(self, requested):
+        if not requested:
+            return {}
+        session_ids = tuple(requested)
+        placeholders = ",".join("?" for _ in session_ids)
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                """
+            event_table, _, _ = self._effective_tables(conn, f"session_id IN ({placeholders})", session_ids)
+            rows = conn.execute(
+                f"""
                 SELECT e.session_id, e.event_id, e.stroke_type, e.start_frame, e.end_frame,
                        e.contact_frame, e.racket_speed_px_s, e.racket_max_speed_px_s,
                        e.payload_json, s.display_time, s.session_dir,
                        COALESCE(p.dominant_hand, 'right') AS dominant_hand
-                FROM swing_events e
+                FROM {event_table} e
                 JOIN sessions s ON s.session_id = e.session_id
                 LEFT JOIN players p ON p.player_id = s.player_id
-                WHERE e.session_id = ? AND e.event_id = ?
+                WHERE e.session_id IN ({placeholders})
                 """,
-                (sid, int(event_id)),
-            ).fetchone()
-            return dict(row) if row is not None else None
+                session_ids,
+            )
+            return {(row["session_id"], row["event_id"]): dict(row) for row in rows
+                    if row["event_id"] in requested[row["session_id"]]}
 
     def get_session_player_map(self) -> Dict[str, Dict[str, str]]:
         with self._lock, self._connect() as conn:
@@ -640,15 +812,7 @@ class SessionDatabase:
         if not session_id:
             return
         normalized_events = [normalize_swing_event_for_delivery(ev) for ev in (events or [])]
-        forehand_count = sum(
-            1 for ev in normalized_events
-            if not ev.get("is_shadow_swing") and str(ev.get("stroke_type") or "").lower() == "forehand"
-        )
-        backhand_count = sum(
-            1 for ev in normalized_events
-            if not ev.get("is_shadow_swing") and "backhand" in str(ev.get("stroke_type") or "").lower()
-        )
-        shadow_count = sum(1 for ev in normalized_events if ev.get("is_shadow_swing"))
+        forehand_count, backhand_count, shadow_count = _swing_counts(normalized_events)
         now = _utc_now_iso()
 
         with self._lock, self._connect() as conn:
@@ -723,97 +887,21 @@ class SessionDatabase:
             conn.execute("DELETE FROM swing_events WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM swing_metrics WHERE session_id = ?", (session_id,))
 
-            event_rows = []
-            metric_rows = []
-            for idx, ev in enumerate(normalized_events):
-                eid = _safe_int(ev.get("event_id"))
-                if eid is None:
-                    eid = idx + 1
-                stroke = str(ev.get("stroke_type") or "Swing")
-                ext = ev.get("extended_biomechanics") or {}
-                speed = ext.get("racket_head_speed") or {}
-                brush = ext.get("brush_angle") or {}
-                leg = ext.get("leg_drive") or {}
-                seq = ev.get("kinematic_sequence") or {}
-                clean_contact_spd, clean_max_spd = _sanitize_racket_speeds(
-                    speed.get("contact_px_s"),
-                    speed.get("max_px_s"),
-                )
+            _insert_swing_rows(conn, session_id, resolved_pid, normalized_events)
 
-                event_rows.append(
-                    (
-                        session_id,
-                        eid,
-                        resolved_pid,
-                        stroke,
-                        1 if ev.get("is_shadow_swing") else 0,
-                        _safe_float(ev.get("swing_score")),
-                        str(ev.get("swing_grade") or "REVIEW_REQUIRED"),
-                        _safe_int(ev.get("start_frame")),
-                        _safe_int(ev.get("end_frame")),
-                        _safe_int(ev.get("contact_frame")),
-                        clean_contact_spd,
-                        clean_max_spd,
-                        _safe_float(brush.get("low_to_high_angle_deg")),
-                        _safe_float(brush.get("drop_depth_ratio")),
-                        _safe_float(leg.get("drive_px")),
-                        str(seq.get("sequence_quality") or ""),
-                        _safe_float(seq.get("latency_hip_to_shoulder_ms")),
-                        json.dumps(ev, ensure_ascii=False, separators=(",", ":")),
-                    )
-                )
-
-                for m in ev.get("analysis_metrics") or []:
-                    m_key = str(m.get("key") or "").strip()
-                    if not m_key:
-                        continue
-                    val = m.get("value")
-                    val_num = _safe_float(val)
-                    if m_key in ("racket_max_speed", "racket_head_speed") and val_num is not None:
-                        if val_num <= 0 or val_num > MAX_PLAUSIBLE_RACKET_SPEED_PX_S:
-                            val_num = clean_contact_spd if m_key == "racket_max_speed" else None
-                            if val_num is None:
-                                continue
-                    val_text = str(val) if val_num is None and val is not None else None
-                    metric_rows.append(
-                        (
-                            session_id,
-                            eid,
-                            resolved_pid,
-                            stroke,
-                            m_key,
-                            str(m.get("label") or m_key),
-                            val_num,
-                            val_text,
-                            str(m.get("unit") or ""),
-                            _safe_float(m.get("confidence")),
-                            1 if m.get("coach_eligible") else 0,
-                        )
-                    )
-
-            if event_rows:
-                conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO swing_events (
-                        session_id, event_id, player_id, stroke_type, is_shadow_swing,
-                        swing_score, swing_grade, start_frame, end_frame, contact_frame,
-                        racket_speed_px_s, racket_max_speed_px_s, brush_angle_deg,
-                        drop_depth_ratio, leg_drive_px, sequence_quality,
-                        hip_to_shoulder_ms, payload_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    event_rows,
-                )
-            if metric_rows:
-                conn.executemany(
-                    """
-                    INSERT OR REPLACE INTO swing_metrics (
-                        session_id, event_id, player_id, stroke_type, metric_key,
-                        metric_label, value_num, value_text, unit, confidence, coach_eligible
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    metric_rows,
-                )
+    def _analysis_scope(self, conn, pid, excluded, days, dedup):
+        events, metrics, rows = self._training_rows(conn, pid, excluded)
+        apply_clocks(conn, rows, project=True)
+        rows.sort(key=lambda row: (training_time(row), row["session_id"]))
+        days = _safe_int(days)
+        if days and days > 0:
+            now = datetime.now(timezone.utc).timestamp()
+            cutoff = now - days * 86400
+            rows = [row for row in rows if cutoff <= training_time(row) <= now]
+        else:
+            days = None
+        kept, summary = _group_duplicate_sessions(rows)
+        return events, metrics, kept if dedup else rows, summary, days
 
     def compare_player_sessions(
         self,
@@ -821,6 +909,8 @@ class SessionDatabase:
         stroke_type: Optional[str] = None,
         limit: int = 20,
         *,
+        days: Optional[int] = None,
+        dedup: bool = True,
         exclude_session_ids: Collection[str] = (),
     ) -> Dict[str, Any]:
         pid = str(player_id or DEFAULT_PLAYER_ID).strip() or DEFAULT_PLAYER_ID
@@ -829,22 +919,6 @@ class SessionDatabase:
             stroke_filter = ""
 
         stroke_clause, stroke_params = _stroke_sql_clause(stroke_filter, "e.stroke_type")
-        session_clause = ""
-        visibility, excluded = _visible_sessions_clause(exclude_session_ids)
-        session_params = [pid, *excluded]
-        metric_join = ""
-        metric_clause, _ = _stroke_sql_clause(stroke_filter, "m.stroke_type")
-        if stroke_filter.lower() in _EXACT_COMPARE_LABELS:
-            session_clause = f"""
-                AND EXISTS (
-                    SELECT 1 FROM swing_events e
-                    WHERE e.session_id = s.session_id AND e.is_shadow_swing = 0{stroke_clause}
-                )
-            """
-            session_params.extend(stroke_params)
-            metric_join = "JOIN swing_events e ON e.session_id = m.session_id AND e.event_id = m.event_id"
-            metric_clause = f" AND e.is_shadow_swing = 0{stroke_clause}"
-
         with self._lock, self._connect() as conn:
             player_row = conn.execute(
                 "SELECT player_id, display_name, dominant_hand FROM players WHERE player_id = ?",
@@ -853,18 +927,16 @@ class SessionDatabase:
             if player_row is None:
                 raise ValueError(f"未找到球员: {pid}")
 
-            session_rows = conn.execute(
-                f"""
-                SELECT session_id, display_time, timestamp, source_name,
-                       event_count, forehand_count, backhand_count, shadow_count, session_dir
-                FROM sessions s
-                WHERE player_id = ? AND event_count > 0{visibility}{session_clause}
-                ORDER BY timestamp ASC
-                """,
-                session_params,
-            ).fetchall()
-
-            if len(session_rows) > limit:
+            event_table, metric_table, rows, _, days_val = self._analysis_scope(
+                conn, pid, exclude_session_ids, days, dedup)
+            # Apply the same event predicate to chart values and media, before limiting.
+            matched = {r[0] for r in conn.execute(f"""
+                SELECT DISTINCT session_id FROM {event_table} e
+                WHERE e.player_id = ? AND e.is_shadow_swing = 0{stroke_clause}
+            """, (pid, *stroke_params))}
+            session_rows = [r for r in rows if r["session_id"] in matched]
+            available_count = len(session_rows)
+            if limit and limit > 0:
                 session_rows = session_rows[-limit:]
 
             workspace_root = self.db_path.resolve().parent.parent
@@ -882,9 +954,9 @@ class SessionDatabase:
                            start_frame, end_frame, contact_frame,
                            racket_speed_px_s, racket_max_speed_px_s,
                            brush_angle_deg, leg_drive_px, sequence_quality, payload_json
-                    FROM swing_events e
+                    FROM {event_table} e
                     WHERE session_id = ? AND is_shadow_swing = 0{stroke_clause}
-                    ORDER BY event_id ASC
+                    ORDER BY start_frame ASC, event_id ASC
                     """,
                     params,
                 ).fetchall()
@@ -929,6 +1001,8 @@ class SessionDatabase:
                             "start_frame": r["start_frame"],
                             "end_frame": r["end_frame"],
                             "contact_frame": r["contact_frame"],
+                            **event_reference(payload),
+                            "clip_timing": payload.get("clip_timing"),
                             "clip_url": clip_url,
                             "impact_freeze_url": freeze_url,
                             "racket_speed_px_s": clean_c,
@@ -951,7 +1025,10 @@ class SessionDatabase:
                     target_spd = statistics.median(max_speeds) if max_speeds else 0.0
                     rep_swing = min(
                         candidates,
-                        key=lambda sw: abs((sw.get("racket_max_speed_px_s") or target_spd) - target_spd),
+                        key=lambda sw: (
+                            sw["racket_max_speed_px_s"] is None,
+                            abs((sw["racket_max_speed_px_s"] or 0) - target_spd),
+                        ),
                     )
 
                 total_valid = max(1, len(ev_rows))
@@ -970,9 +1047,9 @@ class SessionDatabase:
                 m_rows = conn.execute(
                     f"""
                     SELECT m.metric_key, m.metric_label, m.unit, m.value_num
-                    FROM swing_metrics m
-                    {metric_join}
-                    WHERE m.session_id = ? AND m.value_num IS NOT NULL{metric_clause}
+                    FROM {metric_table} m
+                    JOIN {event_table} e ON e.session_id=m.session_id AND e.event_id=m.event_id
+                    WHERE m.session_id = ? AND m.value_num IS NOT NULL AND e.is_shadow_swing=0{stroke_clause}
                     """,
                     params,
                 ).fetchall()
@@ -985,7 +1062,7 @@ class SessionDatabase:
                 consistency_scores = []
                 for (k, lbl, unit), vals in metric_buckets.items():
                     p25, med, p75, iqr, c_score = _compute_quantiles(vals)
-                    if c_score is not None:
+                    if c_score is not None and k in _CONSISTENCY_METRICS:
                         consistency_scores.append(c_score)
                     metric_medians[k] = {
                         "label": lbl,
@@ -1014,6 +1091,7 @@ class SessionDatabase:
                         "session_id": sid,
                         "display_time": s["display_time"],
                         "timestamp": s["timestamp"],
+                        "time_basis": s["time_basis"],
                         "source_name": s["source_name"],
                         "view_mode": "dual_view" if is_dual_view else "single_view",
                         "matched_swings": len(ev_rows),
@@ -1058,6 +1136,9 @@ class SessionDatabase:
                 "player": dict(player_row),
                 "stroke_type": stroke_filter or "all",
                 "session_count": len(series),
+                "available_count": available_count,
+                "days": days_val,
+                "dedup": bool(dedup),
                 "sessions": series,
                 "latest_delta": deltas,
                 "personal_attribution": personal_attribution,
@@ -1074,12 +1155,6 @@ class SessionDatabase:
         """Aggregate all non-shadow Forehand & Backhand training swings across all sessions for one player."""
         pid = str(player_id or DEFAULT_PLAYER_ID).strip() or DEFAULT_PLAYER_ID
         dedup_enabled = bool(dedup)
-        days_val = _safe_int(days)
-        if days_val is not None and days_val <= 0:
-            days_val = None
-        cutoff_ts = (datetime.now(timezone.utc).timestamp() - days_val * 86400.0) if days_val else None
-        visibility, excluded = _visible_sessions_clause(exclude_session_ids)
-
         with self._lock, self._connect() as conn:
             player_row = conn.execute(
                 "SELECT player_id, display_name, dominant_hand FROM players WHERE player_id = ?",
@@ -1088,35 +1163,8 @@ class SessionDatabase:
             if player_row is None:
                 raise ValueError(f"未找到球员: {pid}")
 
-            session_rows = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT s.session_id, s.display_time, s.timestamp, s.source_name,
-                           s.source_path, s.source_sha256,
-                           s.event_count, s.forehand_count, s.backhand_count, s.shadow_count, s.session_dir,
-                           EXISTS(
-                               SELECT 1 FROM swing_metrics m
-                               WHERE m.session_id = s.session_id
-                                 AND m.metric_key IN ('takeback_depth', 'scapular_retraction')
-                                 AND m.value_num IS NOT NULL
-                           ) AS is_dual_view
-                    FROM sessions s
-                    WHERE s.player_id = ? AND s.event_count > 0{visibility}
-                    ORDER BY s.timestamp ASC
-                    """,
-                    (pid, *excluded),
-                ).fetchall()
-            ]
-            for s_row in session_rows:
-                s_row["is_dual_view"] = bool(s_row.get("is_dual_view"))
-                s_row["view_mode"] = "dual_view" if s_row["is_dual_view"] else "single_view"
-
-            if cutoff_ts is not None:
-                session_rows = [s for s in session_rows if float(s["timestamp"] or 0.0) >= cutoff_ts]
-
-            kept_rows, dedup_summary = _group_duplicate_sessions(session_rows)
-            active_session_rows = kept_rows if dedup_enabled else session_rows
+            event_table, metric_table, active_session_rows, dedup_summary, days_val = self._analysis_scope(
+                conn, pid, exclude_session_ids, days, dedup_enabled)
 
             workspace_root = self.db_path.resolve().parent.parent
             side_swings: Dict[str, List[Dict[str, Any]]] = {
@@ -1130,23 +1178,24 @@ class SessionDatabase:
                     workspace_root / "data" / "analysis_results" / "control_panel" / sid
                 )
                 ev_rows = conn.execute(
-                    """
+                    f"""
                     SELECT event_id, stroke_type, start_frame, end_frame, contact_frame,
                            racket_speed_px_s, racket_max_speed_px_s, sequence_quality, payload_json
-                    FROM swing_events
+                    FROM {event_table}
                     WHERE session_id = ? AND is_shadow_swing = 0
-                    ORDER BY event_id ASC
+                    ORDER BY start_frame ASC, event_id ASC
                     """,
                     (sid,),
                 ).fetchall()
 
                 m_rows = conn.execute(
-                    """
+                    f"""
                     SELECT event_id, metric_key, value_num
-                    FROM swing_metrics
+                    FROM {metric_table}
                     WHERE session_id = ? AND value_num IS NOT NULL
+                      AND event_id IN (SELECT event_id FROM {event_table} WHERE session_id = ? AND is_shadow_swing = 0)
                     """,
-                    (sid,),
+                    (sid, sid),
                 ).fetchall()
                 ev_metric_map: Dict[int, Dict[str, float]] = {}
                 session_has_dual = False
@@ -1187,11 +1236,16 @@ class SessionDatabase:
                     advice_msgs, effective_warnings = _extract_swing_warnings(payload, ev_metrics)
                     side = _classify_stroke_side(r["stroke_type"])
                     category = classify_stroke_category(r["stroke_type"])
+                    post = payload.get("post_review") or {}
+                    suggestion = post.get("suggestion")
+                    if suggestion == post.get("note"):
+                        suggestion = None
 
                     record: Dict[str, Any] = {
                         "session_id": sid,
                         "display_time": s["display_time"],
                         "timestamp": float(s["timestamp"] or 0.0),
+                        "time_basis": s["time_basis"],
                         "source_name": s["source_name"],
                         "view_mode": view_mode,
                         "event_id": int(r["event_id"]),
@@ -1201,6 +1255,17 @@ class SessionDatabase:
                         "start_frame": r["start_frame"],
                         "end_frame": r["end_frame"],
                         "contact_frame": r["contact_frame"],
+                        **event_reference(payload),
+                        "clip_timing": payload.get("clip_timing"),
+                        "contact_status": payload.get("contact_status"),
+                        "human_contact_review": payload.get("human_contact_review"),
+                        "astra_case": payload.get("astra_case"),
+                        "astra_status": payload.get("astra_status"),
+                        "review_action": (payload.get("post_review") or {}).get("action"),
+                        "review_suggestion": suggestion or (payload.get("astra_coaching") or {}).get("drill"),
+                        "phase_timing": payload.get("phase_timing"),
+                        "metric_evidence": {m["key"]: m for m in (payload.get("analysis_metrics") or [])
+                                            if isinstance(m, dict) and m.get("key")},
                         "clip_url": clip_url,
                         "impact_freeze_url": freeze_url,
                         "racket_speed_px_s": clean_c,
@@ -1211,7 +1276,8 @@ class SessionDatabase:
                     for key, _, _, _, _ in _GLOBAL_METRIC_SPECS:
                         val = _safe_float(ev_metrics.get(key))
                         if val is not None:
-                            record[key] = round(val, 2)
+                            # Round only the resulting quantiles, as in A/B comparison.
+                            record[key] = val
                     side_swings[side].append(record)
                     swing_counts[side] += 1
                     if category in _BACKHAND_SUBTYPES:
@@ -1225,8 +1291,11 @@ class SessionDatabase:
                             "session_id": sid,
                             "display_time": s["display_time"],
                             "timestamp": float(s["timestamp"] or 0.0),
+                            "time_basis": s["time_basis"],
                             "source_name": s["source_name"],
                             "source_sha256": s.get("source_sha256"),
+                            "event_revision_id": s.get("event_revision_id"),
+                            "event_revision_source": s.get("event_revision_source", "raw"),
                             "view_mode": view_mode,
                             "forehand_count": swing_counts["forehand"],
                             "backhand_count": swing_counts["backhand"],
@@ -1242,9 +1311,6 @@ class SessionDatabase:
                 n = len(swings)
                 dual_cnt = sum(1 for sw in swings if sw["view_mode"] == "dual_view")
                 sess_ids = {sw["session_id"] for sw in swings}
-                mid = n // 2
-                early_swings = swings[:mid] if n >= 4 else swings
-                recent_swings = swings[mid:] if n >= 4 else swings
 
                 metrics_out: Dict[str, Any] = {}
                 consistency_scores: List[float] = []
@@ -1253,16 +1319,11 @@ class SessionDatabase:
                     if not vals:
                         continue
                     p25, med, p75, iqr, c_score = _compute_quantiles(vals)
-                    if c_score is not None and m_key in (
-                        "shoulder_turn_change", "hip_shoulder_separation", "arm_extension",
-                        "preparation_knee_flexion", "contact_lateral_distance", "weight_transfer",
-                        "balance_drift", "racket_max_speed",
-                    ):
+                    if c_score is not None and m_key in _CONSISTENCY_METRICS:
                         consistency_scores.append(c_score)
-                    early_vals = [float(sw[m_key]) for sw in early_swings if sw.get(m_key) is not None]
-                    recent_vals = [float(sw[m_key]) for sw in recent_swings if sw.get(m_key) is not None]
-                    early_med = round(float(statistics.median(early_vals)), 2) if (n >= 4 and early_vals) else None
-                    recent_med = round(float(statistics.median(recent_vals)), 2) if (n >= 4 and recent_vals) else None
+                    mid = len(vals) // 2
+                    early_med = round(float(statistics.median(vals[:mid])), 2) if len(vals) >= 4 else None
+                    recent_med = round(float(statistics.median(vals[mid:])), 2) if len(vals) >= 4 else None
                     trend_delta = (
                         round(recent_med - early_med, 2)
                         if (early_med is not None and recent_med is not None)
@@ -1281,6 +1342,7 @@ class SessionDatabase:
                         "min": round(min(vals), 2),
                         "max": round(max(vals), 2),
                         "count": len(vals),
+                        "total_swings": n,
                         "early_median": early_med,
                         "recent_median": recent_med,
                         "trend_delta": trend_delta,
@@ -1292,6 +1354,7 @@ class SessionDatabase:
                     else None
                 )
 
+                early_swings, recent_swings = swings[:n // 2], swings[n // 2:]
                 # Warnings (overall + early vs recent rate comparison)
                 total_counts: Dict[str, int] = {}
                 early_counts: Dict[str, int] = {}
@@ -1340,6 +1403,7 @@ class SessionDatabase:
                     pt: Dict[str, Any] = {
                         "session_id": sid_k,
                         "display_time": group[0]["display_time"],
+                        "time_basis": group[0]["time_basis"],
                         "timestamp": group[0]["timestamp"],
                         "view_mode": group[0]["view_mode"],
                         "count": len(group),
@@ -1350,7 +1414,7 @@ class SessionDatabase:
                         if m_vals:
                             _, med, _, _, c_s = _compute_quantiles(m_vals)
                             pt[m_key] = med
-                            if c_s is not None:
+                            if c_s is not None and m_key in _CONSISTENCY_METRICS:
                                 sess_c.append(c_s)
                     pt["consistency_index"] = round(float(statistics.mean(sess_c)), 1) if sess_c else None
                     trend_series.append(pt)
@@ -1377,7 +1441,14 @@ class SessionDatabase:
             for side, swings in side_swings.items():
                 if side != "other":
                     summary = _build_side_summary(side, swings)
-                    summary["latest_review"] = self.get_latest_coach_review(pid, side)
+                    review = self.get_latest_coach_review(
+                        pid, side, days_scope=str(days_val or "all"), dedup=dedup_enabled)
+                    if review and review["session_ids"]:
+                        current_ids = {sw["session_id"] for sw in swings}
+                        if set(review["session_ids"]) != current_ids:
+                            review = None
+                    summary["swings_with_qualified_metrics"] = sum(map(has_review_observation, swings))
+                    summary["latest_review"] = review
                     side_summaries[side] = summary
             fh_summary = side_summaries["forehand"]
             bh_summary = side_summaries["backhand"]
@@ -1416,6 +1487,7 @@ class SessionDatabase:
                     "hidden_session_ids": dedup_summary["hidden_session_ids"] if dedup_enabled else [],
                     "groups": dedup_summary["groups"],
                 },
+                "total_recordings": len(active_session_rows),
                 "total_sessions": len(sessions_catalog),
                 "total_swings": (
                     fh_summary["total_swings"]
@@ -1440,6 +1512,7 @@ class SessionDatabase:
         evidence_packet: Optional[Dict[str, Any]] = None,
         days_scope: str = "all",
         dedup: int = 1,
+        event_revisions: Optional[Dict[str, Optional[str]]] = None,
     ) -> Dict[str, Any]:
         """Save a generated AI coaching review record into SQLite."""
         pid = str(player_id or DEFAULT_PLAYER_ID).strip() or DEFAULT_PLAYER_ID
@@ -1453,17 +1526,22 @@ class SessionDatabase:
         evidence_json = json.dumps(evidence_packet or {}, ensure_ascii=False)
 
         with self._lock, self._connect() as conn:
+            current_revisions = self._review_revision_ids(conn, session_ids or [])
+            if event_revisions is None:
+                event_revisions = current_revisions
+            revisions_json = json.dumps(event_revisions, ensure_ascii=False)
+            stale = self._stale_sessions(event_revisions, current_revisions)
             conn.execute(
                 """
                 INSERT INTO coach_reviews (
                     review_id, player_id, stroke_side, provider, model,
-                    review_text, session_ids_json, video_paths_json, evidence_json,
+                    review_text, session_ids_json, video_paths_json, evidence_json, event_revisions_json,
                     days_scope, dedup, created_at, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     review_id, pid, side, str(provider), str(model),
-                    str(review_text), sids_json, vpaths_json, evidence_json,
+                    str(review_text), sids_json, vpaths_json, evidence_json, revisions_json,
                     str(days_scope or "all"), int(dedup), now_str, now_ts
                 ),
             )
@@ -1478,6 +1556,10 @@ class SessionDatabase:
             "session_ids": session_ids or [],
             "video_paths": video_paths or [],
             "swing_refs": _review_swing_refs(evidence_packet),
+            "evidence_version": (evidence_packet or {}).get("evidence_version"),
+            "event_revisions": event_revisions,
+            "stale": bool(stale),
+            "stale_session_ids": stale,
             "days_scope": days_scope,
             "dedup": dedup,
             "created_at": now_str,
@@ -1488,6 +1570,9 @@ class SessionDatabase:
         self,
         player_id: str,
         stroke_side: str = "forehand",
+        *,
+        days_scope: Optional[str] = None,
+        dedup: Optional[bool] = None,
     ) -> Optional[Dict[str, Any]]:
         """Retrieve the latest coach review for a player and stroke side."""
         pid = str(player_id or DEFAULT_PLAYER_ID).strip() or DEFAULT_PLAYER_ID
@@ -1496,18 +1581,19 @@ class SessionDatabase:
             row = conn.execute(
                 """
                 SELECT review_id, player_id, stroke_side, provider, model,
-                       review_text, session_ids_json, video_paths_json, evidence_json,
+                       review_text, session_ids_json, video_paths_json, evidence_json, event_revisions_json,
                        days_scope, dedup, created_at, timestamp
                 FROM coach_reviews
                 WHERE player_id = ? AND stroke_side = ?
+                  AND (? IS NULL OR days_scope = ?) AND (? IS NULL OR dedup = ?)
                 ORDER BY timestamp DESC
                 LIMIT 1
                 """,
-                (pid, side),
+                (pid, side, days_scope, days_scope, dedup, dedup),
             ).fetchone()
             if not row:
                 return None
-            return self._format_review_row(row)
+            return self._format_review_row(conn, row)
 
     def list_coach_reviews(
         self,
@@ -1528,7 +1614,7 @@ class SessionDatabase:
             rows = conn.execute(
                 f"""
                 SELECT review_id, player_id, stroke_side, provider, model,
-                       review_text, session_ids_json, video_paths_json, evidence_json,
+                       review_text, session_ids_json, video_paths_json, evidence_json, event_revisions_json,
                        days_scope, dedup, created_at, timestamp
                 FROM coach_reviews
                 {clause}
@@ -1537,9 +1623,20 @@ class SessionDatabase:
                 """,
                 params,
             ).fetchall()
-            return [self._format_review_row(r) for r in rows]
+            return [self._format_review_row(conn, r) for r in rows]
 
-    def _format_review_row(self, row: Any) -> Dict[str, Any]:
+    def _review_revision_ids(self, conn, session_ids):
+        if not session_ids:
+            return {}
+        placeholders = ",".join("?" for _ in session_ids)
+        revisions = self._session_revisions(conn, f"session_id IN ({placeholders})", session_ids)
+        return {sid: revisions[sid][1]["revision_id"] if sid in revisions else None for sid in session_ids}
+
+    @staticmethod
+    def _stale_sessions(saved, current):
+        return sorted(sid for sid in saved.keys() | current.keys() if saved.get(sid) != current.get(sid))
+
+    def _format_review_row(self, conn, row: Any) -> Dict[str, Any]:
         try:
             sids = json.loads(row["session_ids_json"] or "[]")
         except Exception:
@@ -1552,6 +1649,13 @@ class SessionDatabase:
             ev = json.loads(row["evidence_json"] or "{}")
         except Exception:
             ev = {}
+        try:
+            saved_revisions = json.loads(row["event_revisions_json"] or "{}")
+        except (TypeError, ValueError):
+            saved_revisions = {}
+        saved_revisions = saved_revisions if isinstance(saved_revisions, dict) else {}
+        stale = self._stale_sessions(saved_revisions, self._review_revision_ids(conn, sids))
+        stale = sorted(set(stale) | (set(sids) & self._training_exclusions(conn, row["player_id"])))
         return {
             "review_id": str(row["review_id"]),
             "player_id": str(row["player_id"]),
@@ -1563,6 +1667,10 @@ class SessionDatabase:
             "video_paths": vpaths,
             "evidence_packet": ev,
             "swing_refs": _review_swing_refs(ev),
+            "evidence_version": ev.get("evidence_version") if isinstance(ev, dict) else None,
+            "event_revisions": saved_revisions,
+            "stale": bool(stale),
+            "stale_session_ids": stale,
             "days_scope": str(row["days_scope"]),
             "dedup": int(row["dedup"]),
             "created_at": str(row["created_at"]),

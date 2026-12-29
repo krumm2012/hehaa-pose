@@ -60,6 +60,8 @@ def sweep(args) -> dict:
             argv += ["--max-frames", str(args.max_frames)]
         if args.python:
             argv += ["--python", args.python]
+        if args.geometry_experiment:
+            argv.append("--geometry-experiment")
         for item in args.overlay:
             argv += ["--overlay", item]
         print(f"== {run_id}: {overrides}", flush=True)
@@ -111,6 +113,7 @@ def main(argv=None) -> int:
     p.add_argument("--param", action="append", required=True, metavar="KEY=V1,V2")
     p.add_argument("--only", action="append", default=[])
     p.add_argument("--overlay", action="append", default=[])
+    p.add_argument("--geometry-experiment", action="store_true")
     p.add_argument("--max-frames", type=int, default=None)
     p.add_argument("--python", default=None)
     p.add_argument("--no-exp", action="store_true", help="do not write docs/experiments/EXP-*.md")

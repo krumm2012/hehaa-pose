@@ -7,6 +7,7 @@ from collections import Counter
 from statistics import median
 
 POLICY = 'joint_racket_2d_v1'
+VIEW_AMBIGUITY_RATIO = .005
 RACKET_POINTS = ('butt_cap', 'grip_center', 'throat', 'sweet_spot', 'head_top', 'frame_left', 'frame_right')
 BODY_POINTS = tuple(f'{side}_{joint}' for side in ('left', 'right')
                     for joint in ('shoulder', 'elbow', 'wrist', 'hip', 'knee', 'ankle'))
@@ -21,7 +22,8 @@ def qualified_point(point, frame_id, threshold=.5):
         return None, 'missing_point'
     if point.get('source_frame_id') != frame_id or type(point.get('source_frame_id')) is not int:
         return None, 'source_frame_mismatch'
-    if point.get('observed') is not True or point.get('recovered_from_mirror'):
+    if (point.get('observed') is not True or point.get('recovered_from_mirror')
+            or point.get('is_recovered') or point.get('measurement_eligible') is False):
         return None, 'derived_or_unobserved'
     if point.get('confidence_source') == 'unavailable':
         return None, 'score_unavailable'
@@ -46,24 +48,61 @@ def source_seconds(row):
     return None
 
 
-def associate_rackets(row, bodies, size, distance_ratio=.05, ambiguity_ratio=.005):
+def declared_racket_view(item):
+    """Honor explicit view metadata at both the observation and candidate level."""
+    views = {("back" if v == "mirror" else v)
+             for v in (item.get("view"), item.get("view_assignment"), item.get("association_view"))
+             if v in ("front", "back", "mirror")}
+    if len(views) > 1:
+        return "conflict"
+    return next(iter(views), None)
+
+
+def current_racket_pose(row):
+    """A stale or missing observation cannot be requalified by a projected wrist."""
+    obs = row.get('racket_pose')
+    fid = row.get('frame_id')
+    if (not isinstance(obs, dict) or type(fid) is not int or fid < 0
+            or type(obs.get('frame_id')) is not int or obs['frame_id'] != fid
+            or type(obs.get('source_frame_id', fid)) is not int or obs.get('source_frame_id', fid) != fid
+            or obs.get('status') != 'observed' or obs.get('observed', True) is not True
+            or obs.get('recovered_from_mirror') or obs.get('is_recovered')
+            or obs.get('measurement_eligible') is False
+            or not isinstance(obs.get('candidates', []), (list, tuple))):
+        return {}
+    return obs
+
+
+def eligible_racket_candidate(candidate, fid, view):
+    return (isinstance(candidate, dict) and isinstance(candidate.get('keypoints'), dict)
+            and candidate.get('source') == 'racket_pose_model' and candidate.get('observed') is True
+            and not candidate.get('recovered_from_mirror') and not candidate.get('is_recovered')
+            and candidate.get('coordinate_space', 'original_source_pixels') == 'original_source_pixels'
+            and candidate.get('measurement_eligible') is not False
+            and declared_racket_view(candidate) in (None, view)
+            and type(candidate.get('source_frame_id')) is int and candidate['source_frame_id'] == fid
+            and finite(candidate.get('confidence')) and .25 <= candidate['confidence'] <= 1)
+
+
+def associate_rackets(row, bodies, size, distance_ratio=.05, ambiguity_ratio=VIEW_AMBIGUITY_RATIO):
     """Independent wrist/grip proximity candidates, rejecting duplicate view use."""
-    fid = row['frame_id']; obs = row.get('racket_pose') or {}
-    limit = math.hypot(*size) * distance_ratio
-    margin = math.hypot(*size) * ambiguity_ratio
-    candidates = obs.get('candidates') or []
+    fid = row['frame_id']
+    obs = current_racket_pose(row)
+    # Old unrendered journals can lack the original dimensions. Retain their
+    # existing 220 px grip limit, without assuming a camera resolution.
+    limit = math.hypot(*size) * distance_ratio if size else 220.
+    margin = math.hypot(*size) * ambiguity_ratio if size else 22.
+    candidates = obs.get('candidates', [])
     result = {}
     for view in ('front', 'back'):
         wrist_entries = [(side, bodies[view].get(side+'_wrist')) for side in ('left', 'right')]
         wrist_entries = [(s, w) for s, w in wrist_entries if w is not None]
         eligible = []
         reason = 'no_qualified_wrist' if not wrist_entries else 'no_qualified_racket_grip'
-        if (wrist_entries and obs.get('frame_id') == fid and obs.get('status') == 'observed'
+        if (wrist_entries and declared_racket_view(obs) in (None, view)
                 and obs.get('coordinate_space') == 'original_source_pixels'):
             for index, candidate in enumerate(candidates):
-                if (candidate.get('source') != 'racket_pose_model' or candidate.get('observed') is not True
-                        or candidate.get('source_frame_id') != fid
-                        or not finite(candidate.get('confidence')) or not .25 <= candidate['confidence'] <= 1):
+                if not eligible_racket_candidate(candidate, fid, view):
                     continue
                 grip, _ = qualified_point((candidate.get('keypoints') or {}).get('grip_center'), fid)
                 if grip is None:
@@ -143,9 +182,8 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
     """
     from mirror_geometry import estimate_cross_view_torso_transform, map_mirror_point_planar
     fid = row['frame_id']
-    obs = row.get('racket_pose') or {}
-    valid_obs = (obs.get('frame_id') == fid and obs.get('status') == 'observed'
-                 and obs.get('coordinate_space') == 'original_source_pixels')
+    obs = current_racket_pose(row)
+    valid_obs = obs.get('coordinate_space') == 'original_source_pixels'
     diag_len = math.hypot(*image_size)
     rescue_limit = diag_len * 0.065
 
@@ -213,7 +251,8 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
 
     if valid_obs and candidates:
         for view in ('front', 'back'):
-            if assoc[view]['candidate_index'] is not None:
+            if (assoc[view]['candidate_index'] is not None or declared_racket_view(obs) not in (None, view)
+                    or assoc[view].get('reason') in ('ambiguous_grip_assignment', 'same_candidate_competes_for_both_views')):
                 continue
             wrists = [(s, merged_body[view].get(s + '_wrist')) for s in ('left', 'right')]
             wrists = [(s, w) for s, w in wrists if w is not None]
@@ -223,9 +262,7 @@ def merge_dual_view_frame(row, bodies, rackets, assoc, candidates, image_size, m
             for idx, cand in enumerate(candidates):
                 if idx in used_indices:
                     continue
-                if (cand.get('source') != 'racket_pose_model' or cand.get('observed') is not True
-                        or cand.get('source_frame_id') != fid
-                        or not finite(cand.get('confidence')) or not 0.25 <= cand['confidence'] <= 1):
+                if not eligible_racket_candidate(cand, fid, view):
                     continue
                 kpts = cand.get('keypoints') or {}
                 grip, _ = qualified_point(kpts.get('grip_center'), fid, threshold=0.35)
@@ -366,7 +403,7 @@ def analyze_frames(rows, image_size):
                 bodies[view][name]=xy;key=f'{view}.body.{name}'
                 tracks[key]=xy;reasons[key]=reason
         assoc=associate_rackets(row,bodies,image_size)
-        obs=row.get('racket_pose')or{}; candidates=obs.get('candidates')or[]
+        candidates = current_racket_pose(row).get('candidates', [])
         metrics={};rackets={}
         for view in ('front','back'):
             index=assoc[view]['candidate_index'];rackets[view]={}
@@ -400,7 +437,7 @@ def analyze_frames(rows, image_size):
         ball, origin=measurement_ball(row)
         if origin != 'fresh_model_observation':ball=None
         tracks['ball']=ball;reasons['ball']=None if ball else 'no_qualified_active_ball'
-        tracks['racket_detector_any']=[0,0] if obs.get('frame_id')==fid and obs.get('status')=='observed' and candidates else None
+        tracks['racket_detector_any'] = [0, 0] if candidates else None
         reasons['racket_detector_any']=None if tracks['racket_detector_any'] else 'no_raw_racket_candidate'
         for view in ('front','back'):
             metrics[view]['ball_sweetspot_distance_px']=math.dist(ball,rackets[view]['sweet_spot']) if view=='front' and ball is not None and rackets[view]['sweet_spot'] is not None else None
@@ -641,148 +678,129 @@ def summarize(frames, events, expected_source_frame_count=None):
 
 
 def summarize_event_2d_diagnostics(frames, event):
-    """Compute 2D biomechanical metrics (7-pt brush angle, lateral distance, shoulder-spine contraction, whip) and evaluate 2D rules."""
+    """Gather source-bound image-plane reference measurements at the declared anchor."""
     from coach_rule_contract import evaluate_2d_observable_diagnostics
-    start_f = int(event['start_frame'])
-    end_f = int(event['end_frame'])
-    contact_f = int(event.get('contact_frame', start_f))
-    ev_frames = [f for f in frames if start_f <= f['frame_id'] <= end_f]
-    by_id = {f['frame_id']: f for f in frames}
-    cf = by_id.get(contact_f) or (ev_frames[-1] if ev_frames else None)
-    if not cf or not ev_frames:
-        return {}
 
-    # Robust reference scale from spine length or shoulder width
-    scales = []
-    for f in ev_frames:
-        m = f['metrics']['front']
-        bw = m.get('body_width_px')
-        sl = m.get('spine_length_px')
-        if sl and sl > 25:
-            scales.append(max(bw or 0.0, sl / 1.40))
-        elif bw and bw > 20:
-            scales.append(bw)
-    ref_scale = sorted(scales)[len(scales) // 2] if scales else 100.0
+    def finish(summary):
+        summary['coach_evaluation'] = evaluate_2d_observable_diagnostics(summary)
+        return summary
 
-    def _best_racket_pt(row):
-        mr = (row.get('dual_view_fusion') or {}).get('merged_racket', {}).get('front', {})
-        return mr.get('sweet_spot') or mr.get('head_top') or row['racket']['front'].get('sweet_spot')
+    start, contact, end = (event.get(key) for key in ('start_frame', 'contact_frame', 'end_frame'))
+    if (any(type(frame) is not int or frame < 0 for frame in (start, contact, end))
+            or not start <= contact <= end or event.get('contact_status') not in ('candidate', 'confirmed')):
+        return finish({'missing_reason': 'missing_qualified_contact_anchor'})
+    event_rows = [row for row in frames if start <= row['frame_id'] <= end]
+    by_id = {row['frame_id']: row for row in event_rows}
+    contact_row = by_id.get(contact)
+    times = [row.get('source_seconds') for row in event_rows]
+    if (not contact_row or len(by_id) != len(event_rows) or any(not finite(t) for t in times)
+            or any(a >= b for a, b in zip(times, times[1:]))):
+        return finish({'missing_reason': 'missing_contact_frame_or_source_pts'})
 
-    # Find racket drop lowest point (max Y) prior to follow-through, then find forward-swing sweet_spot peak after it
-    drop_candidates = [
-        (f['frame_id'], _best_racket_pt(f))
-        for f in ev_frames
-        if _best_racket_pt(f) is not None and f['frame_id'] <= contact_f + 2
-    ]
-    lowest_drop_f = max(drop_candidates, key=lambda x: x[1][1])[0] if drop_candidates else start_f
+    def metrics(row):
+        return row['metrics']['front']
 
-    all_s_speeds = [
-        (f['frame_id'], (f.get('dual_view_fusion') or {}).get('kinematics', {}).get('front', {}).get('sweet_spot_speed_px_s'))
-        for f in ev_frames
-        if f['frame_id'] >= lowest_drop_f and abs(f['frame_id'] - contact_f) <= 9
-    ]
-    all_s_speeds = [(fid, v) for fid, v in all_s_speeds if v is not None]
-    if not all_s_speeds:
-        all_s_speeds = [
-            (f['frame_id'], (f.get('dual_view_fusion') or {}).get('kinematics', {}).get('front', {}).get('sweet_spot_speed_px_s'))
-            for f in ev_frames
-            if (f.get('dual_view_fusion') or {}).get('kinematics', {}).get('front', {}).get('sweet_spot_speed_px_s') is not None
-        ]
-    s_peak_f, max_s = max(all_s_speeds, key=lambda x: x[1]) if all_s_speeds else (None, None)
-    impact_f = s_peak_f if (s_peak_f is not None and abs(contact_f - s_peak_f) <= 10) else contact_f
-    cf = by_id.get(impact_f) or cf
+    def sweet_spot(row):
+        return row['racket']['front'].get('sweet_spot')
 
-    # Forward-swing wrist peak in [impact_f - 5, impact_f + 2]
-    whip_w_rows = [f for f in ev_frames if (impact_f - 5) <= f['frame_id'] <= (impact_f + 2)]
-    w_speeds = [
-        (f['frame_id'], (f.get('dual_view_fusion') or {}).get('kinematics', {}).get('front', {}).get('wrist_speed_px_s'))
-        for f in (whip_w_rows or ev_frames)
-    ]
-    w_speeds = [(fid, v) for fid, v in w_speeds if v is not None]
-    w_peak_f, max_w = max(w_speeds, key=lambda x: x[1]) if w_speeds else (None, None)
-    whip_ratio = round(max_s / max_w, 2) if (max_s and max_w and max_w > 80.0) else None
-    seq_ok = (w_peak_f <= s_peak_f + 1) if (w_peak_f is not None and s_peak_f is not None) else None
+    def complete_torso(row, view='front'):
+        body = row['body'][view]
+        return [body.get(key) for key in ('left_shoulder', 'right_shoulder', 'left_hip', 'right_hip')]
 
-    # 1. Contact arm extension (right_elbow_deg at impact_f +/- 1 frame)
-    elbow_cands = []
-    for fid in (impact_f, impact_f - 1, impact_f + 1):
-        row = by_id.get(fid)
-        if not row:
+    scale_samples = []
+    shoulders = []
+    dual_turns = []
+    prep = [row for row in event_rows if row['frame_id'] <= contact]
+    for row in prep:
+        if any(pt is None for pt in complete_torso(row)):
             continue
-        eb = row['metrics']['front'].get('right_elbow_deg')
-        if eb is None:
-            mb = (row.get('dual_view_fusion') or {}).get('merged_body', {}).get('front', {})
-            eb = angle(mb.get('right_shoulder'), mb.get('right_elbow'), mb.get('right_wrist'))
-        if eb is not None:
-            elbow_cands.append(eb)
-    contact_elbow_deg = round(max(elbow_cands), 1) if elbow_cands else None
+        m = metrics(row)
+        spine, width = m.get('spine_length_px'), m.get('body_width_px')
+        if finite(spine) and spine > 25:
+            scale_samples.append(max(width or 0, spine / 1.4))
+        elif finite(width) and width > 20:
+            scale_samples.append(width)
+        rho = m.get('shoulder_spine_ratio')
+        if finite(rho):
+            shoulders.append(rho)
+        span = m.get('dual_view_turn_deg')
+        scale_x = row['dual_view_fusion'].get('scale_x')
+        if finite(span) and finite(scale_x) and scale_x > 0:
+            dual_turns.append(span)
+    reference_scale = median(scale_samples) if scale_samples else None
+    rho_min = min(shoulders) if shoulders else None
+    rho_max = max(shoulders) if shoulders else None
+    rho_delta = rho_max - rho_min if len(shoulders) >= 2 else None
+    turn_span = max(dual_turns) - min(dual_turns) if len(dual_turns) >= 2 else None
 
-    # 2. 7-point sweet_spot / head_top brush angle & drop depth in [-0.48s, 0s] before impact_f
-    t_contact = cf.get('source_seconds')
-    pre_rows = [
-        f for f in frames
-        if (t_contact is not None and f.get('source_seconds') is not None and (t_contact - 0.48 - 1e-6) <= f['source_seconds'] <= (t_contact + 0.05 + 1e-6))
-        or (t_contact is None and max(start_f, impact_f - 12) <= f['frame_id'] <= impact_f + 1)
-    ]
-    rkt_pts = [(f['frame_id'], _best_racket_pt(f)) for f in pre_rows if _best_racket_pt(f) is not None and f['frame_id'] <= impact_f]
-    c_pt = _best_racket_pt(cf)
-    if c_pt is None and impact_f + 1 in by_id:
-        c_pt = _best_racket_pt(by_id[impact_f + 1])
-    # For upward follow-through trajectory angle, also check impact_f + 1 if impact_f is near bottom of arc
-    end_pt = _best_racket_pt(by_id[impact_f + 1]) if (impact_f + 1 in by_id and _best_racket_pt(by_id[impact_f + 1]) is not None) else c_pt
-    brush_angle_deg = None
-    drop_depth_px = None
-    drop_depth_ratio = None
-    lowest_frame = None
-    if len(rkt_pts) >= 2 and end_pt is not None:
-        lowest_frame, low_pt = max(rkt_pts, key=lambda x: x[1][1])
-        dy = max(0.0, low_pt[1] - end_pt[1])
-        dx = abs(end_pt[0] - low_pt[0])
+    contact_xy = sweet_spot(contact_row)
+    t_contact = contact_row['source_seconds']
+    pre_window = [row for row in prep if t_contact - .48 - 1e-9 <= row['source_seconds']]
+    pre_pts = [(row['frame_id'], sweet_spot(row)) for row in pre_window if sweet_spot(row) is not None]
+    expected_pre = contact - pre_window[0]['frame_id'] + 1
+    angle_deg = rise_px = lowest_frame = None
+    if contact_xy is not None and len(pre_pts) >= 5 and len(pre_pts) / expected_pre >= .8:
+        lowest_frame, lowest = max(pre_pts, key=lambda pt: pt[1][1])
+        dy = max(0., lowest[1] - contact_xy[1])
+        dx = abs(contact_xy[0] - lowest[0])
+        rise_px = dy
         if dy > 0 or dx > 0:
-            brush_angle_deg = round(math.degrees(math.atan2(dy, dx + 1e-5)), 1)
-            drop_depth_px = round(dy, 1)
-            drop_depth_ratio = round(dy / ref_scale, 2)
+            angle_deg = math.degrees(math.atan2(dy, dx))
 
-    # 3. Contact lateral distance (7-point sweet_spot vs torso center X, in spine-calibrated body widths)
-    mb_c = (cf.get('dual_view_fusion') or {}).get('merged_body', {}).get('front', {})
-    sh_pts = [mb_c.get('left_shoulder'), mb_c.get('right_shoulder'), mb_c.get('left_hip'), mb_c.get('right_hip')]
-    sh_pts = [p for p in sh_pts if p is not None]
-    torso_cx = sum(p[0] for p in sh_pts) / len(sh_pts) if sh_pts else None
-    target_contact_xy = c_pt or mb_c.get('right_wrist')
-    contact_lateral_bw = (
-        round(abs(target_contact_xy[0] - torso_cx) / ref_scale, 2)
-        if target_contact_xy is not None and torso_cx is not None and ref_scale > 0
-        else None
-    )
+    torso = complete_torso(contact_row)
+    lateral = None
+    if reference_scale is not None and contact_xy is not None and all(pt is not None for pt in torso):
+        torso_x = sum(pt[0] for pt in torso) / len(torso)
+        lateral = abs(contact_xy[0] - torso_x) / reference_scale
 
-    # 4. 2D Shoulder-to-Spine contraction ratio & Dual-View turn span
-    prep_rows = [f for f in ev_frames if f['frame_id'] <= impact_f + 2]
-    rhos = [f['metrics']['front']['shoulder_spine_ratio'] for f in prep_rows if f['metrics']['front'].get('shoulder_spine_ratio') is not None]
-    dv_turns = [f['metrics']['front']['dual_view_turn_deg'] for f in prep_rows if f['metrics']['front'].get('dual_view_turn_deg') is not None]
-    rho_min = round(min(rhos), 3) if rhos else None
-    rho_max = round(max(rhos), 3) if rhos else None
-    rho_delta = round(rho_max - rho_min, 3) if (rho_min is not None and rho_max is not None) else None
-    turn_span = round(max(dv_turns) - min(dv_turns), 1) if len(dv_turns) >= 2 else None
+    # Report the wrist closest to the associated grip only when the contact
+    # view is a forehand with an unambiguous hand; never default to the right arm.
+    elbow = None
+    grip = contact_row['racket']['front'].get('grip_center')
+    if grip is not None and event.get('stroke_type') == 'Forehand':
+        wrists = contact_row['body']['front']
+        by_distance = sorted((math.dist(grip, wrists[side+'_wrist']), side)
+                             for side in ('left', 'right') if wrists.get(side+'_wrist') is not None)
+        if by_distance and (len(by_distance) == 1 or by_distance[1][0] - by_distance[0][0] >
+                            .15 * (reference_scale or 0.0)):
+            elbow = metrics(contact_row).get(by_distance[0][1] + '_elbow_deg')
 
-    summary = {
-        'reference_scale_px': round(ref_scale, 1),
-        'kinematic_impact_frame': impact_f,
-        'contact_elbow_deg': contact_elbow_deg,
-        'brush_angle_deg': brush_angle_deg,
-        'drop_depth_px': drop_depth_px,
-        'drop_depth_ratio': drop_depth_ratio,
+    # The native journal wrist curve uses the right wrist. Compare it only
+    # when grip proximity identifies that wrist; do not borrow gap-filled peaks.
+    max_racket = max_wrist = racket_peak = wrist_peak = whip_ratio = sequence = None
+    if elbow is not None and by_distance[0][1] == 'right':
+        motion = [row for row in event_rows if -.20 - 1e-9 <= row['source_seconds'] - t_contact <= .08 + 1e-9]
+        samples = [(row['frame_id'], metrics(row).get('sweet_spot_speed_px_s'),
+                    metrics(row).get('wrist_speed_px_s')) for row in motion]
+        if (len(samples) >= 3 and all(finite(racket) and finite(wrist) for _, racket, wrist in samples)
+                and all(b[0] == a[0] + 1 for a, b in zip(samples, samples[1:]))):
+            racket_peak, max_racket, _ = max(samples, key=lambda item: item[1])
+            wrist_peak, _, max_wrist = max(samples, key=lambda item: item[2])
+            if max_wrist > 80.:
+                whip_ratio = max_racket / max_wrist
+                sequence = wrist_peak <= racket_peak + 1
+
+    def rounded(value, places):
+        return round(value, places) if value is not None else None
+
+    return finish({
+        'reference_scale_px': rounded(reference_scale, 1),
+        'contact_anchor_frame': contact,
+        'contact_anchor_status': event['contact_status'],
+        'contact_elbow_deg': rounded(elbow, 1),
+        'brush_angle_deg': rounded(angle_deg, 1),
+        'drop_depth_px': rounded(rise_px, 1),
+        'drop_depth_ratio': rounded(rise_px / reference_scale, 2) if rise_px is not None and reference_scale else None,
         'lowest_racket_frame': lowest_frame,
-        'contact_lateral_bw': contact_lateral_bw,
-        'shoulder_spine_min': rho_min,
-        'shoulder_spine_max': rho_max,
-        'shoulder_spine_contraction_delta': rho_delta,
-        'dual_view_turn_span_deg': turn_span,
-        'max_wrist_speed_px_s': max_w,
-        'max_sweet_spot_speed_px_s': max_s,
-        'wrist_peak_frame': w_peak_f,
-        'sweet_spot_peak_frame': s_peak_f,
-        'whip_amplification_ratio': whip_ratio,
-        'wrist_to_racket_sequential': seq_ok,
-    }
-    summary['coach_evaluation'] = evaluate_2d_observable_diagnostics(summary)
-    return summary
+        'contact_lateral_bw': rounded(lateral, 2),
+        'shoulder_spine_min': rounded(rho_min, 3),
+        'shoulder_spine_max': rounded(rho_max, 3),
+        'shoulder_spine_contraction_delta': rounded(rho_delta, 3),
+        'dual_view_turn_span_deg': rounded(turn_span, 1),
+        'max_wrist_speed_px_s': max_wrist,
+        'max_sweet_spot_speed_px_s': max_racket,
+        'wrist_peak_frame': wrist_peak,
+        'sweet_spot_peak_frame': racket_peak,
+        'whip_amplification_ratio': rounded(whip_ratio, 2),
+        'wrist_to_racket_sequential': sequence,
+    })

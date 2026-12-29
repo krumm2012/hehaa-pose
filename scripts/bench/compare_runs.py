@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import bench_common as bc  # noqa: E402
+import benchmark_geometry as geometry  # noqa: E402
 from pipeline import effective_config as ec  # noqa: E402
 
 DEFAULT_GATES = bc.BENCH_DIR / "gates.json"
@@ -109,6 +110,10 @@ def compare(run_id: str, gates_path: Path) -> dict:
     locked_files = lock["files"].keys()
     manifest_files = {f"{video_id}.json" for video_id in by_id}
     report["run_hard"] = bc.run_coverage_failures(run, by_id)
+    try:
+        geometry.verify_run_geometry(run_dir, run)
+    except ValueError as exc:
+        report["run_hard"].append({"gate": "camera_geometry", "detail": str(exc)})
     if manifest_files != locked_files:
         report["run_hard"].append({"gate": "reference_coverage",
                                    "missing_from_manifest": sorted(locked_files - manifest_files),
@@ -130,12 +135,20 @@ def compare(run_id: str, gates_path: Path) -> dict:
             report["videos"].append({"video_id": result["id"], "hard": [{"gate": "source_sha256"}], "soft": [], "matched": []})
             continue
         analysis = bc.read_json(run_dir / result["events_file"])
-        report["videos"].append(compare_video(result, ref, analysis, gates))
+        comparison = compare_video(result, ref, analysis, gates)
+        if run.get("geometry_inputs") is not None:
+            comparison["geometry_sha256"] = result.get("geometry_sha256")
+            try:
+                geometry.verify_result_geometry(analysis, result)
+            except ValueError as exc:
+                comparison["hard"].append({"gate": "camera_geometry", "detail": str(exc)})
+        report["videos"].append(comparison)
     report["hard_failures"] = len(report["run_hard"]) + sum(len(v["hard"]) for v in report["videos"])
     report["soft_warnings"] = sum(len(v["soft"]) for v in report["videos"])
     report["effective_config_sha256"] = run["effective_config_sha256"]
     report["run_sha256"] = ec.file_sha256(run_path)
     report["reference_lock_sha256"] = ec.file_sha256(lock_path)
+    report["geometry_inputs"] = run.get("geometry_inputs")
     report["overrides"] = run.get("overrides", [])
     report["overlays"] = run.get("overlays", [])
     report["verdict"] = "BLOCK" if report["hard_failures"] else ("WARN" if report["soft_warnings"] else "PASS")

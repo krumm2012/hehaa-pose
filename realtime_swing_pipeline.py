@@ -1036,6 +1036,12 @@ class RealtimeSwingOutputManager:
                 freeze_rel = None
 
         buffered_frame_ids = {int(frame_id) for frame_id, _ in frames}
+        # Clip indices refer to the actual encoded order, including padding and gaps.
+        # They are never source-media times for biomechanical measurements.
+        contact_indices = [i for i, (fid, _) in enumerate(frames) if fid == event.get("contact_frame")]
+        clip_timing = {"fps": self.fps, "frame_count": len(frames)}
+        if len(contact_indices) == 1:
+            clip_timing.update(contact_index=contact_indices[0], contact_frame=contact_fid)
         missing_frame_ids = sorted(
             frame_id
             for frame_id in set(expected_frame_ids)
@@ -1044,6 +1050,7 @@ class RealtimeSwingOutputManager:
         return {
             "status": "partial" if missing_frame_ids else "ready",
             "frame_count": len(frames),
+            "clip_timing": clip_timing,
             "missing_frames": missing_frame_ids,
             "impact_freeze_path": freeze_rel,
             "impact_freeze_source_frame_id": freeze_fid if freeze_rel else None,
@@ -1057,6 +1064,7 @@ class RealtimeSwingOutputManager:
             updates = {
                 "clip_status": str(result.get("status") or "ready"),
                 "clip_frame_count": int(result.get("frame_count") or 0),
+                "clip_timing": result.get("clip_timing"),
                 "clip_missing_frame_count": len(missing_frames),
                 "clip_missing_frames": missing_frames,
                 "clip_telemetry_event_id": result.get("clip_telemetry_event_id"),

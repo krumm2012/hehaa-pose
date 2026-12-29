@@ -1,7 +1,12 @@
 """Source-time image measurements, without guessed metric calibration."""
 import math
+from statistics import median
 
-POLICY_VERSION = 'image_motion_v2_source_identity'
+POLICY_VERSION = 'image_motion_v3_fixed_point_local_pts'
+INTERVAL_POLICY = 'source_interval_v1_local_median'
+NEIGHBORS_PER_SIDE = 12
+MIN_NEIGHBORS = 5
+MIN_INTERVAL_RATIO, MAX_INTERVAL_RATIO = .5, 2.
 DEFAULT_SPEED_CAMERA_HEIGHT_M = 3.10
 DEFAULT_SPEED_RACKET_HEIGHT_M = 1.20
 
@@ -49,6 +54,59 @@ def _is_stream_nominal_pair(previous, current, basis):
     )
 
 
+def source_intervals(rows, samples=None, *, stride=1):
+    """Audit adjacent source intervals without changing PTS or filling gaps.
+
+    Leave the tested interval out of its own local reference. Never borrow
+    cadence across a missing frame, a clock change or a discontinuity. This
+    is a derivative quality screen, not a claim about sensor exposure.
+    """
+    samples = samples if samples is not None else [source_timestamp(r) for r in rows]
+    intervals = []
+    for i, (row, (t, basis)) in enumerate(zip(rows, samples)):
+        fid = row.get('frame_id')
+        prev_id = rows[i-1].get('frame_id') if i else None
+        prev_t, prev_basis = samples[i-1] if i else (None, None)
+        dt = t - prev_t if t is not None and prev_t is not None and basis == prev_basis else None
+        if not i:
+            reason = 'no_previous_frame'
+        elif dt is None or dt <= 0:
+            reason = 'invalid_source_time'
+        elif type(fid) is not int or type(prev_id) is not int or fid != prev_id + stride:
+            reason = 'nonconsecutive_observations'
+        elif basis == 'nominal_fps' and not _is_stream_nominal_pair(rows[i-1], row, basis):
+            reason = 'estimated_time_not_a_speed_measurement'
+        else:
+            reason = None
+        intervals.append(dict(policy=INTERVAL_POLICY, start_frame_id=prev_id, end_frame_id=fid,
+                              basis=basis, dt_seconds=dt, reference_seconds=None,
+                              reference_count=0, ratio=None, reason=reason))
+    # A rejected interval must not make the next one fail just by changing
+    # its reference. Compute neighborhoods from the immutable raw differences.
+    deltas = [v['dt_seconds'] if v['reason'] is None else None for v in intervals]
+    for i, item in enumerate(intervals):
+        if deltas[i] is None or item['basis'] not in ('media_pts', 'legacy_unverified'):
+            continue
+        neighbors = []
+        for direction in (-1, 1):
+            for n in range(1, NEIGHBORS_PER_SIDE+1):
+                j = i + direction*n
+                if not 0 <= j < len(deltas) or deltas[j] is None or intervals[j]['basis'] != item['basis']:
+                    break
+                neighbors.append(deltas[j])
+        item['reference_count'] = len(neighbors)
+        if len(neighbors) < MIN_NEIGHBORS:
+            continue  # Only basic pair checks are available for short legacy clips.
+        reference = median(neighbors)
+        ratio = item['dt_seconds'] / reference
+        item.update(reference_seconds=reference, ratio=ratio)
+        if ratio < MIN_INTERVAL_RATIO - 1e-9:
+            item['reason'] = 'source_interval_short'
+        elif ratio > MAX_INTERVAL_RATIO + 1e-9:
+            item['reason'] = 'source_interval_long'
+    return intervals
+
+
 def racket_image_velocity(previous, current, previous_point, current_point):
     """Fresh consecutive observations only; missing data stays missing."""
     if previous is None or previous_point is None or current_point is None:
@@ -73,6 +131,7 @@ def racket_physical_velocity(
     homography=None,
     height_m=None,
     camera_height_m=DEFAULT_SPEED_CAMERA_HEIGHT_M,
+    camera_center_xy=(0., 0.),
 ):
     """Compute physical ground-plane or height-compensated speed (m/s and km/h) via calibrated Homography.
 
@@ -92,7 +151,7 @@ def racket_physical_velocity(
     t1, b1 = source_timestamp(current)
     if t0 is None or t1 is None or b0 != b1 or t1 <= t0:
         return None, None, 'invalid_source_time'
-    if b1 == 'nominal_fps' and not _is_stream_nominal_pair(previous, current, b1):
+    if b1 != 'media_pts':
         return None, None, 'estimated_time_not_a_speed_measurement'
     if current.get('frame_id', 0) - previous.get('frame_id', 0) != 1:
         return None, None, 'nonconsecutive_observations'
@@ -102,12 +161,19 @@ def racket_physical_velocity(
     if not valid_h:
         return None, None, f'degraded_ill_conditioned_homography: {reason}'
 
-    h = height_m if height_m is not None else current.get('racket_height_m')
+    h = height_m if height_m is not None else current.get('racket_height_m', 0.)
+    from observation_policy import finite_number
+    h, camera_height_m = finite_number(h), finite_number(camera_height_m)
+    if h is None or camera_height_m is None or not 0 <= h < camera_height_m:
+        return None, None, 'invalid_projection_height'
+    for row in (previous, current):
+        if row.get('racket_height_m') is not None and finite_number(row['racket_height_m']) != h:
+            return None, None, 'inconsistent_projection_height'
     try:
         from ground_reference import map_point, map_point_at_height
-        if h is not None and float(h) > 0.0:
-            p0_m = map_point_at_height(homography, previous_point, height_m=float(h), camera_height_m=camera_height_m)
-            p1_m = map_point_at_height(homography, current_point, height_m=float(h), camera_height_m=camera_height_m)
+        if h > 0.0:
+            p0_m = map_point_at_height(homography, previous_point, h, camera_height_m, camera_center_xy)
+            p1_m = map_point_at_height(homography, current_point, h, camera_height_m, camera_center_xy)
             status = 'homography_height_debiased'
         else:
             p0_m = map_point(homography, previous_point)

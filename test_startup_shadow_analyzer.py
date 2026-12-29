@@ -136,6 +136,7 @@ class StartupShadowAnalyzerProperties(unittest.TestCase):
                 )
 
             manager.split_frame.side_effect = split
+            pipeline.dual_view_manager = manager
             renderer = Mock()
             renderer.render_dual_frame.side_effect = lambda frame, *args, **kwargs: np.concatenate(
                 (frame.front_frame, frame.back_frame), axis=1
@@ -153,7 +154,6 @@ class StartupShadowAnalyzerProperties(unittest.TestCase):
 
             display.show.side_effect = show
             with ExitStack() as patches:
-                patches.enter_context(patch('dual_view_manager.DualViewManager', return_value=manager))
                 patches.enter_context(patch('dual_view_renderer.DualViewRenderer', return_value=renderer))
                 patches.enter_context(patch('queued_video_display.QueuedVideoDisplay', return_value=display))
                 patches.enter_context(patch('pipeline.analyzer_worker.cv2.destroyAllWindows'))

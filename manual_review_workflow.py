@@ -320,7 +320,8 @@ def derive_manual_coach_events(
     summary = event_document.get("summary") or {}
     dominant_hand = (summary.get("thresholds") or {}).get("dominant_hand", "right")
     coach_configuration = summary.get("coach_configuration")
-    features = extract_motion_features(frame_records, dominant_hand=dominant_hand)
+    features = extract_motion_features(frame_records, dominant_hand=dominant_hand,
+                                       session_metadata=event_document.get('session'))
     model_by_id = {
         event["event_id"]: event
         for event in event_document.get("events") or []
@@ -365,6 +366,8 @@ def derive_manual_coach_events(
         event.update({key: value for key, value in summary.items() if key != "frame_phases"})
         if summary['manual_anchor_evidence']['anchors']['contact_frame']['status'] != 'observed':
             event['contact_status'] = 'unknown'
+        from player_depth import attach_event_depth
+        attach_event_depth(event, frame_records, event_document.get("session"))
         event['timing'] = {'latency_scope': 'manual_recomputation'}
         event.pop('candidate_runtime_timing', None)
         event['phase_timing'] = analyze_event_source_timing(event, frame_records,
@@ -444,11 +447,24 @@ def _comparison_rows(event_document: Dict, manual_document: Optional[Dict]) -> L
     return rows
 
 
+def review_edit_version(paths):
+    """Guard edits across drafts, signed publications, and AI practice-only revisions."""
+    from control_panel.effective_events import effective_review_signature
+    return _sha256_json([paths['session_dir'].name, _review_source_revision(paths),
+                         effective_review_signature(paths['events'])])
+
+
 def process_manual_review(paths: Dict[str, Path], annotation_document: Dict) -> Dict:
     with _REVIEW_LOCK, (paths['session_dir'] / '.manual_review.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             _recover_review_publication(paths)
+            if isinstance(annotation_document, dict) and '_expected_edit_version' in annotation_document:
+                annotation_document = annotation_document.copy()
+                if annotation_document.pop('_expected_edit_version') != review_edit_version(paths):
+                    raise ValueError('本场已在其他页面更新，请保留草稿并重新核对，未覆盖已有记录')
+                published = _process_manual_review(paths, annotation_document)
+                return dict(published, edit_version=review_edit_version(paths))
             return _process_manual_review(paths, annotation_document)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
@@ -618,7 +634,8 @@ def _auto_calibrate_manual_review(paths: Dict[str, Path], request_payload: Dict,
     thresholds = (event_document.get("summary") or {}).get("thresholds") or {}
     dominant_hand = str(thresholds.get("dominant_hand") or "right")
 
-    features = extract_motion_features(frame_records, dominant_hand=dominant_hand) if frame_records else []
+    features = extract_motion_features(frame_records, dominant_hand=dominant_hand,
+                                       session_metadata=event_document.get('session')) if frame_records else []
     feat_by_frame = {row["frame_id"]: row for row in features}
     energy_by_frame = motion_energy_by_frame(features) if features else {}
     min_fid = min(feat_by_frame, default=0)
@@ -929,8 +946,13 @@ def _auto_calibrate_manual_review(paths: Dict[str, Path], request_payload: Dict,
 
 
 def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) -> Dict:
+    source_revision = _review_source_revision(paths)
     event_document = _load_json(paths["events"])
     frame_records = _load_jsonl(paths["frames"])
+    frame_digest = hashlib.sha256()
+    with paths['frames'].open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            frame_digest.update(chunk)
     validation = validate_manual_annotations(
         event_document,
         annotation_document,
@@ -967,8 +989,12 @@ def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) ->
                 'human_contact_review':annotation.get('contact_review', 'unreviewed'),
                 'human_practice_score':score_review(annotation.get('practice_review') or {}),
                 'changed_fields':['valid_hit']})
+    if source_revision != _review_source_revision(paths):
+        raise ValueError('会话或逐帧证据已变化，请重新复核')
     state = {
         "schema_version": "tennis.manual-review-state.v1",
+        "source_event_sha256": _sha256_json(event_document),
+        "source_frames_sha256": frame_digest.hexdigest(),
         "status": "finalized" if manual_document else "needs_review",
         "review_policy_version": REVIEW_POLICY_VERSION,
         "human_review_summary": review_summary(annotation_document['events']),
@@ -992,12 +1018,17 @@ def _process_manual_review(paths: Dict[str, Path], annotation_document: Dict) ->
     return state
 
 
-def load_review_state(paths: Dict[str, Path]) -> Dict:
+def load_review_state(paths: Dict[str, Path], *, include_edit_version: bool = False) -> Dict:
     with _REVIEW_LOCK, (paths['session_dir'] / '.manual_review.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             _recover_review_publication(paths)
-            return _load_review_state(paths)
+            state = _load_review_state(paths)
+            # Sample the version while the same lock still protects these annotations.
+            # This belongs to the editing response only, never to the signed archive.
+            if include_edit_version:
+                return dict(state, edit_version=review_edit_version(paths))
+            return state
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
 

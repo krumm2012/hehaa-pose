@@ -47,6 +47,7 @@ class ROIStreamProfile:
     mirror_view: Dict[str, Any] = field(default_factory=dict)
     front_view: Dict[str, Any] = field(default_factory=dict)
     exclusion_polygons: Tuple[Tuple[Point, ...], ...] = field(default_factory=tuple)
+    match_method: str = ""
 
     def as_metadata(self) -> Dict[str, Any]:
         return {
@@ -158,8 +159,10 @@ def _scaled_points(
     points: Any,
     configured_size: FrameSize,
     frame_size: FrameSize,
+    *,
+    exclusion: bool = False,
 ) -> Tuple[Point, ...]:
-    if not isinstance(points, list) or len(points) != 4:
+    if not isinstance(points, list) or (len(points) < 3 if exclusion else len(points) != 4):
         return ()
     source_width, source_height = configured_size
     target_width, target_height = frame_size
@@ -213,6 +216,7 @@ def resolve_roi_stream_profile(
     sanitized_source = sanitize_stream_source(source)
     candidates = list(_candidate_profiles(document))
     selected: Optional[Dict[str, Any]] = None
+    match_method = ""
 
     # 1. 显式指定的 target_stream_id 优先匹配
     if target_stream_id:
@@ -220,6 +224,7 @@ def resolve_roi_stream_profile(
             cand_id = str(candidate.get("stream_id") or candidate.get("id") or "").strip()
             if cand_id and cand_id == target_stream_id:
                 selected = candidate
+                match_method = "stream_id"
                 break
 
     # 2. 按视频流来源地址匹配
@@ -228,10 +233,12 @@ def resolve_roi_stream_profile(
             configured_source = _profile_source(candidate)
             if configured_source and sanitize_stream_source(configured_source) == sanitized_source:
                 selected = candidate
+                match_method = "source"
                 break
 
     # 3. 回退到默认码流配置
     if selected is None:
+        match_method = "default"
         selected = next(
             (
                 candidate
@@ -273,7 +280,7 @@ def resolve_roi_stream_profile(
     for item in raw_exclusions:
         raw_pts = item.get("points") if isinstance(item, dict) else item
         if raw_pts and len(raw_pts) >= 3:
-            scaled = _scaled_points(raw_pts, configured_size, frame_size)
+            scaled = _scaled_points(raw_pts, configured_size, frame_size, exclusion=True)
             if scaled:
                 parsed_exclusions.append(scaled)
 
@@ -302,4 +309,5 @@ def resolve_roi_stream_profile(
         mirror_view=mirror_view,
         front_view=front_view,
         exclusion_polygons=tuple(parsed_exclusions),
+        match_method=match_method,
     )

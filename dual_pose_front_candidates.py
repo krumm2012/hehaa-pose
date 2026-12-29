@@ -1,10 +1,11 @@
 """Front-view candidate selection (eye boxes + Ultralytics / Core ML candidates).
 
-Moved verbatim from dual_pose_estimator.py:DualPoseEstimator; bound back as methods."""
+Shared by the two DualPoseEstimator inference paths."""
 
 from __future__ import annotations
 
-from dual_view_manager import DualViewCropInfo
+from dual_view_biomechanics import COCO_KEYPOINTS
+from dual_view_manager import DualViewCropInfo, PlayerArea, reject_front_pose
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -105,6 +106,32 @@ def extract_eye_boxes_from_kp_data(
     return boxes
 
 
+_COCO_INDEX = {name: index for index, name in COCO_KEYPOINTS.items()}
+
+
+def _reject_front(cx, cy, bottom, height, point, crop_info, in_mirror, player_area):
+    if crop_info is None or in_mirror is None:
+        return cy < .40 * height and bottom < .50 * height
+
+    def source_point(name):
+        p = point(name)
+        if p is None or len(p) < 3:
+            return None
+        return (*crop_info.map_to_original(p[0], p[1]), p[2])
+
+    return reject_front_pose(
+        *crop_info.map_to_original(cx, cy), crop_info.map_to_original(cx, bottom)[1],
+        cy < .45 * height and bottom < .55 * height, source_point, in_mirror, player_area,
+    )
+
+
+def _best_front(scored, player_area):
+    # Do not initiate a new track by guessing between two on-court players.
+    if not scored or (player_area and player_area.searching and len(scored) != 1):
+        return None
+    return max(scored, key=lambda item: item[0])[1]
+
+
 def select_front_candidate_ultralytics(
     self,
     kp_data: np.ndarray,
@@ -112,6 +139,7 @@ def select_front_candidate_ultralytics(
     w: int,
     crop_info: Optional[DualViewCropInfo] = None,
     is_point_in_mirror_fn: Optional[Callable[[float, float], bool]] = None,
+    player_area: Optional[PlayerArea] = None,
 ) -> Optional[np.ndarray]:
     """
     正面机位候选人筛选：在多候选人场景中准确识别球场真实前景选手，坚决排除后墙镜面虚影。
@@ -136,24 +164,14 @@ def select_front_candidate_ultralytics(
         cy = (min_y + max_y) / 2.0
 
         # 1. 镜面多边形与几何碰撞检测 (最高优先级)
-        is_mirror = False
-        if crop_info is not None and is_point_in_mirror_fn is not None:
-            orig_cx, orig_cy = crop_info.map_to_original(cx, cy)
-            orig_bx, orig_by = crop_info.map_to_original(cx, max_y)
-            in_mirror_center = bool(is_point_in_mirror_fn(orig_cx, orig_cy))
-            in_mirror_bottom = bool(is_point_in_mirror_fn(orig_bx, orig_by))
-            # 真实选手的双脚站在球场地面上（底部在镜面多边形下方），绝不是后墙镜中虚影；
-            # 只有当底部双脚也完全落在镜面内部，或中心在镜面内且人像位于局部视口上半部/小尺度时，才是后墙镜中倒影。
-            if in_mirror_bottom or (in_mirror_center and cy < 0.45 * h and max_y < 0.55 * h):
-                is_mirror = True
-        elif cy < 0.40 * h and max_y < 0.50 * h:
-            # 当无原图多边形回调时，退化为局部视口顶部禁区几何判断
-            is_mirror = True
+        def point(name):
+            index = _COCO_INDEX[name]
+            return p[index] if index < len(p) and valid_mask[index] else None
+
+        if _reject_front(cx, cy, max_y, h, point, crop_info, is_point_in_mirror_fn, player_area):
+            continue
 
         score = 0.0
-        if is_mirror:
-            score -= 1000.0  # 镜面虚影重罚，严禁作为正面选手
-
         # 2. 尺度特征：前景选手更靠近摄像头，像素高度更高
         score += (cand_h / max(1.0, float(h))) * 120.0
 
@@ -180,15 +198,7 @@ def select_front_candidate_ultralytics(
 
         scored_candidates.append((score, p))
 
-    if not scored_candidates:
-        return None
-
-    scored_candidates.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_candidate = scored_candidates[0]
-    # 若最高分仍低于 -500 分，说明所有候选均在镜面内部，拒绝选用镜面虚影
-    if best_score < -500.0:
-        return None
-    return best_candidate
+    return _best_front(scored_candidates, player_area)
 
 
 def select_front_candidate_coreml(
@@ -198,6 +208,7 @@ def select_front_candidate_coreml(
     w: int,
     crop_info: Optional[DualViewCropInfo] = None,
     is_point_in_mirror_fn: Optional[Callable[[float, float], bool]] = None,
+    player_area: Optional[PlayerArea] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Core ML 正面机位候选人筛选：在多候选人场景中准确识别球场真实前景选手，坚决排除后墙镜面虚影。
@@ -219,23 +230,10 @@ def select_front_candidate_coreml(
         cx = (min_x + max_x) / 2.0
         cy = (min_y + max_y) / 2.0
 
-        is_mirror = False
-        if crop_info is not None and is_point_in_mirror_fn is not None:
-            orig_cx, orig_cy = crop_info.map_to_original(cx, cy)
-            orig_bx, orig_by = crop_info.map_to_original(cx, max_y)
-            in_mirror_center = bool(is_point_in_mirror_fn(orig_cx, orig_cy))
-            in_mirror_bottom = bool(is_point_in_mirror_fn(orig_bx, orig_by))
-            # 真实选手的双脚站在球场地面上（底部在镜面多边形下方），绝不是后墙镜中虚影；
-            # 只有当底部双脚也完全落在镜面内部，或中心在镜面内且人像位于局部视口上半部/小尺度时，才是后墙镜中倒影。
-            if in_mirror_bottom or (in_mirror_center and cy < 0.45 * h and max_y < 0.55 * h):
-                is_mirror = True
-        elif cy < 0.40 * h and max_y < 0.50 * h:
-            is_mirror = True
+        if _reject_front(cx, cy, max_y, h, p.get, crop_info, is_point_in_mirror_fn, player_area):
+            continue
 
         score = 0.0
-        if is_mirror:
-            score -= 1000.0
-
         score += (cand_h / max(1.0, float(h))) * 120.0
         score += (max_y / max(1.0, float(h))) * 100.0
         score += 0.85 * 25.0
@@ -255,11 +253,4 @@ def select_front_candidate_coreml(
 
         scored_candidates.append((score, p))
 
-    if not scored_candidates:
-        return None
-
-    scored_candidates.sort(key=lambda x: x[0], reverse=True)
-    best_score, best_candidate = scored_candidates[0]
-    if best_score < -500.0:
-        return None
-    return best_candidate
+    return _best_front(scored_candidates, player_area)

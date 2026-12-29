@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, List, Optional
 
 from coach_evidence_policy import build_coach_decision_policy
+from observation_policy import finite_point
+from racket_identity import front_racket_measurement
 from swing_quality_policy import (
     is_ball_capture_advice,
 )
@@ -95,21 +97,7 @@ def build_deepseek_evidence_view(packet: Dict) -> Dict:
 def _compact_frame(frame: Dict, feature: Dict, trace: Dict) -> Dict:
     pose = frame.get("pose") or {}
     diagnostics = frame.get("detection_diagnostics") or {}
-    racket = _best_racket(frame.get("rackets") or [])
-    racket_center = feature.get("racket_center")
-    if racket_center is None and racket is not None:
-        box = racket.get("box") or []
-        if len(box) >= 4:
-            racket_center = [
-                round((float(box[0]) + float(box[2])) / 2.0, 4),
-                round((float(box[1]) + float(box[3])) / 2.0, 4),
-            ]
-    compact_racket = None
-    if racket_center is not None or racket is not None:
-        compact_racket = {
-            "center": racket_center,
-            "confidence": racket.get("confidence") if racket else None,
-        }
+    compact_racket = _compact_racket(frame, feature)
     return _prune_none(
         {
             "frame_id": int(frame.get("frame_id", -1)),
@@ -147,11 +135,27 @@ def _compact_frame(frame: Dict, feature: Dict, trace: Dict) -> Dict:
     )
 
 
-def _best_racket(rackets: Iterable[Dict]) -> Optional[Dict]:
-    candidates = [row for row in rackets if isinstance(row, dict)]
-    if not candidates:
+def _compact_racket(frame, feature):
+    """Never attach a different detection's score or promote a display-only point."""
+    if feature.get("racket_center_source", "detected") != "detected":
         return None
-    return max(candidates, key=lambda row: float(row.get("confidence") or 0.0))
+    value = front_racket_measurement(frame, dominant_hand=feature.get("dominant_hand", "right"))
+    if value.point is None:
+        return None
+    if ("racket_measurement_point" in feature and
+            (finite_point(feature["racket_measurement_point"]) != value.point
+             or feature.get("racket_measurement_point_type") != value.kind)):
+        return None
+    if value.kind == "box_center":
+        if not value.box or not value.box.verified_detection:
+            return None
+        candidate = frame["rackets"][0]
+    elif value.association.get("status") == "proximity_candidate":
+        candidate = frame["racket_pose"]["candidates"][value.association["candidate_index"]]
+    else:
+        return None
+    return {"center": list(value.point), "point_type": value.kind,
+            "source_frame_id": frame["frame_id"], "confidence": candidate["confidence"]}
 
 
 def _rows_by_frame(
@@ -176,6 +180,7 @@ def _sanitize_model_evidence(
 ) -> None:
     """Remove stale conclusions that contradict the effective policy."""
     event.pop("deepseek_advice", None)
+    event.pop("llm_advice", None)
     biomechanics = event.get("biomechanics") or {}
     for metric in (biomechanics.get("metrics") or {}).values():
         if not isinstance(metric, dict) or metric.get("coach_eligible") is not False:

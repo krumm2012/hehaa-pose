@@ -1,0 +1,37 @@
+.review-conflict {
+  border:1px solid #82663d; color:#f7e7c7; padding:15px;
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+}
+.review-conflict details {padding:7px 0;max-height:240px;overflow:auto}
+.review-conflict summary {color:#ffda9e;cursor:pointer}
+.review-conflict details p {margin:5px 0;color:#d4dfef;overflow-wrap:anywhere}
+.review-conflict-actions {display:inline-flex;flex-wrap:wrap;gap:8px;margin:6px 8px 6px 0}
+.review-conflict button {
+  min-height:40px;padding:8px 12px;border-radius:8px;cursor:pointer;
+  color:#dfecff;background:#1c3046;border:1px solid #425d78;font:inherit;
+}
+.review-conflict-actions button:first-child {color:#102f25;background:#91ebc5;border-color:#91ebc5}
+.review-conflict button:focus-visible,.review-conflict summary:focus-visible {outline:2px solid #91ebc5;outline-offset:3px}
+.review-guide {
+  position:sticky; top:0; z-index:20; display:flex; flex-wrap:wrap; align-items:center;
+  gap:6px; padding:10px; background:#111e2ef7; border:1px solid #30465c; border-radius:10px;
+  color:#dee8f4; font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;
+  box-shadow:0 6px 20px #02091240;
+}
+.review-guide[hidden] {display:none}
+.review-guide span {font-variant-numeric:tabular-nums; margin-right:auto; padding:0 6px}
+.review-guide button {
+  padding:7px 11px; min-height:38px; color:#82ebc3; background:#163336; cursor:pointer;
+  font:inherit; border:1px solid #346259; border-radius:8px;
+}
+.review-guide button:disabled {background:#132032; color:#9caec3; border-color:#283a4e; cursor:default}
+.review-guide button:hover:enabled {border-color:#82ebc3}
+.review-guide button:focus-visible, [data-annotation-card] [data-field]:focus,
+[data-annotation-card] [data-coach]:focus, [data-annotation-card] [data-rating]:focus {
+  outline:2px solid #82ebc3; outline-offset:3px;
+}
+@media(max-width:700px) {
+  .review-guide {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:7px;gap:5px}
+  .review-guide span {font-size:11px;padding:0}
+  .review-guide button {font-size:12px;min-height:40px;padding:4px}
+}

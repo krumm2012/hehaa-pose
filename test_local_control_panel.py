@@ -40,6 +40,11 @@ class LocalControlPanelTests(unittest.TestCase):
                 build = status['service_build']
                 source = Path(__file__).parent / 'local_control_panel.py'
                 self.assertEqual(build['control_source_sha256'], hashlib.sha256(source.read_bytes()).hexdigest())
+                modules = {
+                    path.relative_to(source.parent).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                    for path in (source.parent / 'control_panel').glob('*.py')
+                }
+                self.assertEqual(build['control_module_sha256'], modules)
                 self.assertEqual(build['schema'], 'tennis.control-service-build.v1')
                 self.assertEqual(build['pid'], os.getpid())
                 self.assertGreater(build['loaded_at_unix_ns'], 0)
@@ -696,6 +701,30 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
             os.utime(old, (time.time() + 100, time.time() + 100))
             self.assertEqual(controller.session_events()['session_id'], new.name)
 
+    def test_live_feed_waits_for_the_active_session_and_keeps_explicit_history(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = self.make_controller(root)
+            base = root / 'data/analysis_results/control_panel'
+            old = base / 'old' / 'old_swing_events.json'
+            new = base / 'new' / 'new_swing_events.json'
+            old.parent.mkdir(parents=True)
+            old.write_text('{"events":[{"event_id":1}]}')
+            self.assertEqual(controller.session_events()['session_id'], 'old')
+            controller._artifacts.update(session_id='new', event_json=str(new.relative_to(root)))
+            self.assertEqual(controller.session_events()['session_id'], 'new')
+            self.assertEqual(controller.session_events()['events'], [])
+            self.assertEqual(controller.session_events('old')['total_events'], 1)
+            new.parent.mkdir()
+            new.write_text('{"events":null}')
+            self.assertEqual(controller.session_events()['events'], [])
+            self.assertEqual(next(s for s in controller.list_sessions() if s['session_id']=='new')['index_status'],
+                             'unavailable')
+            new.write_text('{"events":[{"event_id":2}]}')
+            self.assertEqual(controller.session_events()['events'][0]['event_id'], 2)
+            self.assertEqual(next(s for s in controller.list_sessions() if s['session_id']=='new')['index_status'],
+                             'ready')
+
     def test_http_session_events_and_range_requests(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -703,6 +732,10 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
             artifact_file = root / "sample.mp4"
             test_bytes = b"0123456789abcdefghijklmnopqrstuvwxyz"
             artifact_file.write_bytes(test_bytes)
+            session = root / "data/analysis_results/control_panel/fixture"
+            session.mkdir(parents=True)
+            journal = session / "demo_swing_events.json"
+            journal.write_text('{"events":[{"event_id":1}]}')
             
             server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(controller))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -716,6 +749,17 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     data = json.load(resp)
                     self.assertIn("events", data)
                     self.assertIn("summary", data)
+                    tag = resp.headers["ETag"]
+                    self.assertEqual(tag, '"' + data["feed_version"] + '"')
+                req.add_header("If-None-Match", tag)
+                with self.assertRaises(urllib.error.HTTPError) as unchanged:
+                    urllib.request.urlopen(req, timeout=3)
+                self.assertEqual(unchanged.exception.code, 304)
+                self.assertEqual(unchanged.exception.read(), b"")
+                journal.write_text('{"events":[{"event_id":1,"llm_advice":{"status":"ready"}}]}')
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    self.assertNotEqual(resp.headers["ETag"], tag)
+                    self.assertEqual(json.load(resp)["events"][0]["llm_advice"]["status"], "ready")
 
                 # Test /api/session/summary
                 sum_req = urllib.request.Request(f"{base_url}/api/session/summary")
@@ -813,6 +857,10 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
     def test_sse_events_streaming(self):
         with TemporaryDirectory() as directory:
             controller = self.make_controller(Path(directory))
+            def swings(status):
+                return {"total_events": 1, "events": [{"event_id": 1, "llm_advice": {"status": status}}]}
+
+            controller.session_events = lambda: swings("pending")
             server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(controller))
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -828,8 +876,78 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertTrue(line2.startswith("data: {"))
                     data = json.loads(line2[len("data: "):])
                     self.assertEqual(data.get("state"), "stopped")
+                    for status in ("pending", "ready"):
+                        self.assertEqual(response.readline().strip(), b"")
+                        self.assertEqual(response.readline().strip(), b"event: swings")
+                        frame = json.loads(response.readline()[len(b"data: "):])
+                        self.assertEqual(frame["events"][0]["llm_advice"]["status"], status)
+                        controller.session_events = lambda: swings("ready")
             finally:
                 controller.stop_server()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_dashboard_stream_limits_status_and_updates_full_log_buffer(self):
+        with TemporaryDirectory() as directory:
+            controller = self.make_controller(Path(directory))
+            controller._logs.extend(str(i) for i in range(controller._logs.maxlen))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(controller))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                for route in ("/api/events", "/api/sse"):
+                    request = urllib.request.Request(base + route, headers={"Origin": "http://localhost:9999"})
+                    with self.assertRaises(urllib.error.HTTPError) as denied:
+                        urllib.request.urlopen(request, timeout=3)
+                    self.assertEqual(denied.exception.code, 403)
+                request = urllib.request.Request(base + "/api/events?view=dashboard", headers={"Origin": base})
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+                    def read_event(name):
+                        self.assertEqual(response.readline().strip(), b"event: " + name)
+                        payload = json.loads(response.readline()[len(b"data: "):])
+                        self.assertEqual(response.readline().strip(), b"")
+                        return payload
+                    initial = read_event(b"status")
+                    self.assertNotIn("service_build", initial)
+                    self.assertNotIn("command", initial)
+                    read_event(b"swings")
+                    controller._logs.append("new line")
+                    controller._notify_change()
+                    self.assertEqual(read_event(b"status")["logs"], initial["logs"][1:] + ["new line"])
+            finally:
+                controller.stop_server()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
+
+    def test_dashboard_streams_leave_capacity_for_coach_navigation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller = self.make_controller(root)
+            (root / "astra.html").write_text("coach")
+            server = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(controller))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            streams = []
+            try:
+                for route in ("/api/events", "/api/sse") * 2:
+                    streams.append(urllib.request.urlopen(base + route, timeout=3))
+                    self.assertEqual(streams[-1].readline().strip(), b"event: status")
+                for route in ("/api/events", "/api/sse"):
+                    with urllib.request.urlopen(base + route, timeout=3) as response:
+                        self.assertEqual(response.status, 204)
+                with urllib.request.urlopen(base + "/astra?view=coach", timeout=3) as response:
+                    self.assertEqual(response.read(), b"coach")
+                with urllib.request.urlopen(base + "/api/status", timeout=3) as response:
+                    self.assertEqual(json.load(response)["state"], "stopped")
+            finally:
+                controller.stop_server()
+                for stream in streams:
+                    stream.close()
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2)
@@ -1090,6 +1208,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                 thread.join(timeout=2)
 
     def test_backhand_filter_batch_assign_global_profile_and_review(self):
+        from metric_contracts import metric_contract
+
         with TemporaryDirectory() as directory:
             root = Path(directory)
             base = root / "data" / "analysis_results" / "control_panel"
@@ -1099,6 +1219,15 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
             ], start=1):
                 s_dir = base / sid
                 s_dir.mkdir(parents=True)
+                arm = {
+                    "value": 150., "unit": "deg_2d", "observability": "contact_window_2d",
+                    "coach_eligible": True, "source_frames": [19, 20], "sample_count": 2,
+                    "window_evidence": {
+                        "basis": "media_pts", "source_time_qualified": True,
+                        "source_frame_ids": [19, 20], "requested_window": {"anchor_frame_id": 20},
+                    },
+                }
+                arm["contract"] = metric_contract("arm_extension", arm)
                 (s_dir / "test_swing_events.json").write_text(
                     json.dumps({
                         "events": [
@@ -1109,6 +1238,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                                 "start_frame": 10,
                                 "end_frame": 30,
                                 "contact_frame": 20,
+                                "contact_status": "confirmed",
+                                "biomechanics": {"metrics": {"arm_extension": arm}},
                                 "extended_biomechanics": {"racket_head_speed": {"contact_px_s": spd_fh, "max_px_s": spd_fh}},
                                 "analysis_metrics": [
                                     {"key": "shoulder_turn_change", "label": "转肩角度变化", "unit": "deg_2d", "value": turn_fh},
@@ -1182,9 +1313,14 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertEqual(gp["forehand"]["video_presets"]["best"]["session_id"], "session_20261116T100000Z_g2")
 
                 # 4. Verify POST /api/players/global-review (single stroke_side) with mocked transport
+                selection = {
+                    "metric_id": "arm_extension", "reference_labels": ["S0001", "S0002"],
+                    "next_step": "review_frames",
+                }
+                model_choice = [{"message": {"content": json.dumps(selection)}}]
                 with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "test-key"}), patch(
                     "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-                    return_value={"model": "deepseek-chat", "choices": [{"message": {"content": "【正手评估】测试总评"}}]},
+                    return_value={"model": "deepseek-chat", "choices": model_choice},
                 ):
                     rev_req = urllib.request.Request(
                         f"{base_url}/api/players/global-review",
@@ -1195,7 +1331,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     with urllib.request.urlopen(rev_req) as resp:
                         self.assertEqual(resp.status, 200)
                         rev_data = json.loads(resp.read().decode("utf-8"))
-                        self.assertIn("【正手评估】", rev_data["review_text"])
+                        self.assertIn("S0001 150", rev_data["review_text"])
+                        self.assertEqual(rev_data["evidence_packet"]["metrics"]["arm_extension"]["sample_count"], 2)
                         self.assertEqual(rev_data["stroke_side"], "forehand")
                         self.assertEqual(rev_data["provider"], "deepseek")
                         self.assertEqual(rev_data["model"], "deepseek-chat")
@@ -1214,7 +1351,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     self.assertGreaterEqual(len(saved_revs), 1)
                     self.assertEqual(saved_revs[0]["player_id"], pid)
                     self.assertEqual(saved_revs[0]["stroke_side"], "forehand")
-                    self.assertIn("【正手评估】", saved_revs[0]["review_text"])
+                    self.assertEqual(saved_revs[0]["review_text"], rev_data["review_text"])
+                    self.assertEqual(saved_revs[0]["swing_refs"], rev_data["swing_refs"])
                     self.assertIsInstance(saved_revs[0]["session_ids"], list)
                     self.assertIsInstance(saved_revs[0]["evidence_packet"], dict)
 
@@ -1224,7 +1362,7 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                     {"OPENAI_API_KEY": "sk-test-openai", "OPENAI_BASE_URL": "https://api.openai.com/v1"},
                 ), patch(
                     "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-                    return_value={"model": "gpt-4o", "choices": [{"message": {"content": "【GPT正手总评】测试"}}]},
+                    return_value={"model": "gpt-4o", "choices": model_choice},
                 ) as mock_gpt:
                     gpt_req = urllib.request.Request(
                         f"{base_url}/api/players/global-review",
@@ -1242,7 +1380,7 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                         gpt_data = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(gpt_data["provider"], "openai")
                         self.assertEqual(gpt_data["model"], "gpt-4o")
-                        self.assertIn("【GPT正手总评】", gpt_data["review_text"])
+                        self.assertIn("S0002 150", gpt_data["review_text"])
                     self.assertEqual(mock_gpt.call_args.kwargs["base_url"], "https://api.openai.com/v1")
                     self.assertEqual(mock_gpt.call_args.kwargs["api_key"], "sk-test-openai")
             finally:
@@ -1368,7 +1506,8 @@ print("FAKE_PIPELINE_STOPPED", flush=True)
                 # Archive duplicate s1
                 clean_req = urllib.request.Request(
                     f"{base_url}/api/sessions/dedup-cleanup",
-                    data=json.dumps({"session_ids": ["session_20261114T100000Z_s1"], "mode": "archive"}).encode("utf-8"),
+                    data=json.dumps({"session_ids": ["session_20261114T100000Z_s1"], "mode": "archive",
+                                     "player_id": pid, "preview_id": dup_data["preview_id"]}).encode("utf-8"),
                     headers={"Content-Type": "application/json", "X-Control-Token": controller.token},
                     method="POST",
                 )

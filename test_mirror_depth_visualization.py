@@ -5,7 +5,10 @@ test_mirror_depth_visualization.py
 涵盖物理空间几何解算、SVG 矢量渲染、报告卡片生成与边界防御校验。
 """
 
+import json
 import unittest
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from pathlib import Path
 
 from mirror_depth_visualization import (
@@ -16,6 +19,48 @@ from mirror_depth_visualization import (
 
 
 class MirrorDepthVisualizationTests(unittest.TestCase):
+    def test_reports_and_preview_use_frozen_pitch_at_full_precision(self):
+        from camera_geometry import geometry_sha256
+        from mirror_depth_visualization import preview_camera, render_session_mirror_depth
+        from report_rendering import render_live_report_html, render_standalone_report_html
+        from swing_camera import configured_profile
+        from swing_report_builder import build_report_payload
+        import yaml
+
+        config = yaml.safe_load(Path(__file__).with_name("configs").joinpath("yolo26_tennis_config.yaml").read_text())
+        size = [2560, 1440]
+        stream = "court01-main"
+        profile = configured_profile(config, stream, size)
+        self.assertEqual(preview_camera(config, stream, size)["cam_pitch_deg"], 23.29)
+        self.assertEqual(preview_camera(config, stream, [1280, 720])["source"], "example")
+        self.assertEqual(preview_camera(config, "court02-main", size)["source"], "example")
+        camera = dict(status="resolved", frame_size=size, stream_id=stream, swing_camera=profile)
+        camera["sha256"] = geometry_sha256(camera)
+        session = dict(camera_geometry=camera, stream_id=stream, source="do-not-copy-camera-source")
+        doc = dict(session=session, events=[], summary={})
+        manager = SimpleNamespace(_render_live_session_dashboard=lambda _: "")
+        live = render_live_report_html(doc, manager)
+        with TemporaryDirectory() as d:
+            frames = Path(d)/"frames.json"
+            events = Path(d)/"events.json"
+            frames.write_text('{"frames":[]}')
+            events.write_text(json.dumps(doc))
+            payload = build_report_payload(str(frames), str(events))
+            standalone = render_standalone_report_html(payload, str(Path(d)/"report.html"))
+        expected = compute_mirror_depth_geometry(cam_pitch_deg=23.29)
+        for page in (live, standalone):
+            self.assertIn("俯角23.29°", page)
+            self.assertIn("θ=23.29°", page)
+            self.assertIn(f"k_y={expected['scale_y']}", page)
+            self.assertNotIn("35.0°", page)
+            self.assertNotIn("do-not-copy-camera-source", page)
+        profile['camera_pitch_deg'] = 24.52
+        self.assertIn("快照校验失败", render_session_mirror_depth(session, [], None, "card"))
+        camera.pop("sha256")
+        camera["sha256"] = geometry_sha256(camera)
+        self.assertIn("θ=24.52°", render_session_mirror_depth(session, [], None, "card"))
+        self.assertIn("示例机位", render_session_mirror_depth({}, [], None, "card", dual_view=True))
+
     def test_compute_standard_court02_geometry(self):
         """测试 Court 02 标称实测物理参数的光学解算。"""
         res = compute_mirror_depth_geometry(
@@ -80,6 +125,10 @@ class MirrorDepthVisualizationTests(unittest.TestCase):
         self.assertIn("id=\"test-mirror-card\"", card_html)
         self.assertIn("室内光路立体几何与镜面深度剖面", card_html)
         self.assertIn("×1.652", card_html)
+        pending = render_mirror_depth_card_html(ground_calibration={
+            "views": {"front": {}, "back": {}}, "correspondence_confirmed": False})
+        self.assertIn("镜中对应待核对", pending)
+        self.assertNotIn("已融合双视角", pending)
         self.assertIn("双视角地面单应性网格", card_html)
 
     def test_standalone_report_incorporates_mirror_depth(self):

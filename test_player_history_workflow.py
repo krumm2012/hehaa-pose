@@ -11,6 +11,8 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+import cv2
+import numpy as np
 
 from http.server import ThreadingHTTPServer
 from local_control_panel import LocalPipelineController, create_handler
@@ -45,7 +47,7 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         place = self.root / "data" / "analysis_results" / "control_panel" / session_id
         place.mkdir(parents=True)
         (place / "clip.mp4").write_bytes(b"fixture video")
-        (place / "snapshot.jpg").write_bytes(b"fixture image")
+        cv2.imwrite(str(place / "snapshot.jpg"), np.full((160, 240, 3), 90, np.uint8))
         (place / "test_swing_report.html").write_text("<h1>训练报告</h1>", encoding="utf-8")
         (place / "test_swing_events.json").write_text(json.dumps({
             "session": {"session_id": session_id},
@@ -74,6 +76,145 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
 
     def history(self, **params):
         return self.request("/api/players/training-history", {"player_id": self.player, **params})
+
+    def managed_session(self, sid, *, empty=False):
+        place = self.session(sid, 'Forehand')
+        source = self.root.resolve() / "data/control_uploads" / ("1" * 32 + ".mp4")
+        source.parent.mkdir(exist_ok=True)
+        if not source.exists():
+            source.write_bytes(b"original video")
+        events = place / 'test_swing_events.json'
+        doc = json.loads(events.read_text())
+        doc['session']['source'] = str(source)
+        if empty:
+            doc['events'] = []
+        events.write_text(json.dumps(doc))
+        (place/'test_evidence_manifest.json').write_text(json.dumps({
+            'session':doc['session'], 'capture':{'source':str(source)},
+            'artifacts':[dict(role='source_video', path=os.path.relpath(source,place.resolve()),
+                              sha256=sha256(source.read_bytes()).hexdigest())]}))
+        with patch("control_panel.recording_time.probe_file", return_value=None):
+            self.controller.list_sessions()
+        self.controller.assign_session_player({'session_id':sid,'player_id':self.player})
+        return place,source,dict(session_id=sid, expected_player_id=self.player)
+
+    preview_route = '/api/players/training-history/purge-preview'
+    remove_route = '/api/players/training-history/purge-session'
+
+    def test_session_purge_zero_shots_keeps_upload_and_does_not_reindex(self):
+        place, source, body = self.managed_session('sample_one', empty=True)
+        self.controller._artifacts.update(session_id='sample_one')
+        self.controller.review_center.progress.update('sample_one', None, 'failed', 'review')
+        plan = self.request(self.preview_route, body=body)
+        self.assertTrue(plan['source_allowed'], plan)
+        self.assertEqual(plan['event_count'], 0)
+        self.assertTrue(place.exists())
+        confirmed = dict(body, confirmation='彻底删除',revision=plan['revision'])
+        for invalid,auth in [(confirmed,False), (body,True), (dict(confirmed, confirmation=''),True),
+                             (dict(confirmed, remove_source='true'),True), (dict(confirmed,session_id='../sample_one'),True)]:
+            with self.assertRaises(HTTPError):
+                self.request(self.remove_route,body=invalid,token=auth)
+            self.assertTrue(place.exists() and source.exists())
+        result = self.request(self.remove_route,body=confirmed)
+        self.assertFalse(result['source_deleted'])
+        self.assertFalse(place.exists())
+        self.assertTrue(source.exists())
+        self.assertFalse(self.controller._artifacts)
+        self.controller.list_sessions()
+        self.request('/api/players/training-history/reindex',body={})
+        self.assertEqual(self.history()['total'],0)
+        with self.controller._session_store.db._connect() as conn:
+            for table in ('sessions','training_heads','training_versions','astra_jobs'):
+                self.assertEqual(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=confirmed)
+
+    def test_session_purge_can_remove_exclusive_verified_upload(self):
+        place,source,body = self.managed_session('sample_raw')
+        plan = self.request(self.preview_route,body=body)
+        result = self.request(self.remove_route,body=dict(body,confirmation='彻底删除',
+                             revision=plan['revision'],remove_source=True))
+        self.assertTrue(result['source_deleted'])
+        self.assertFalse(place.exists() or source.exists())
+        with self.controller._session_store.db._connect() as conn:
+            for table in ('swing_metrics','swing_events','training_swings'):
+                self.assertEqual(conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0],0)
+            self.assertFalse(conn.execute('PRAGMA foreign_key_check').fetchall())
+
+    def test_session_purge_blocks_shared_upload_and_changed_files(self):
+        place,source,body = self.managed_session('sample_first')
+        plan = self.request(self.preview_route,body=body)
+        remove = dict(body,confirmation='彻底删除', revision=plan['revision'],remove_source=True)
+        (place/'clip.mp4').write_bytes(b'changed')
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=remove)
+        other,_,_ = self.managed_session('sample_second')
+        shared = self.request(self.preview_route,body=body)
+        self.assertFalse(shared['source_allowed'])
+        remove.update(revision=shared['revision'])
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=remove)
+        self.assertTrue(place.exists() and source.exists())
+        self.request(self.remove_route,body=dict(remove,remove_source=False))
+        self.assertTrue(source.exists() and other.exists())
+        self.assertEqual(self.history()['total'],1)
+
+    def test_session_purge_protects_active_reassigned_and_linked_records(self):
+        place,source,body = self.managed_session('sample_links')
+        sid = body['session_id']
+        self.controller.review_center.jobs[sid] = dict(status='running')
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=body)
+        self.controller.review_center.jobs.clear()
+        link = place/'unsafe'
+        link.symlink_to(source)
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=body)
+        link.unlink()
+        plan = self.request(self.preview_route,body=body)
+        self.controller.assign_session_player(dict(session_id=sid,player_id=self.other))
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route,body=dict(body,revision=plan['revision'],confirmation='彻底删除'))
+        with self.controller._session_store.db._connect() as conn:
+            conn.execute('INSERT INTO player_history_avatars(player_id,session_id) VALUES (?,?)',(self.other,sid))
+        with self.assertRaises(HTTPError):
+            self.request(self.preview_route,body=dict(body,expected_player_id=self.other))
+        self.assertTrue(place.exists() and source.exists())
+
+    def test_session_purge_reports_review_versions_without_removing_them(self):
+        place, source, body = self.managed_session('sample_review')
+        with self.controller._session_store.db._connect() as conn:
+            conn.executemany(
+                "INSERT INTO training_versions(session_id, version_id, kind, recorded_at, source_digest, metadata) "
+                "VALUES (?,?,?,0,'test','{}')",
+                [(body['session_id'], f'review-{i}', kind) for i, kind in enumerate(('draft', 'manual', 'manual'))])
+        with self.assertRaises(HTTPError) as raised:
+            self.request(self.preview_route, body=body)
+        self.assertIn('1 个复核草稿、2 个人工复核版本', json.load(raised.exception)['error'])
+        self.assertTrue(place.exists() and source.exists())
+
+    def test_session_purge_rechecks_original_digest_before_commit(self):
+        place, source, body = self.managed_session('sample_changed')
+        source.write_bytes(b'replaced upload')
+        plan = self.request(self.preview_route, body=body)
+        with self.assertRaises(HTTPError):
+            self.request(self.remove_route, body=dict(body, revision=plan['revision'],
+                         confirmation='彻底删除', remove_source=True))
+        self.assertEqual(source.read_bytes(), b'replaced upload')
+        self.assertTrue((place / 'test_swing_events.json').is_file())
+        self.assertEqual(self.history()['total'], 1)
+
+    def test_session_purge_rollback_restores_directory_and_source(self):
+        from control_panel.session_purge import purge_session
+        place,source,body = self.managed_session('sample_rollback')
+        plan = self.request(self.preview_route,body=body)
+        with self.controller._session_store.db._connect() as conn:
+            conn.execute("CREATE TRIGGER reject_purge BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'test'); END")
+        with self.assertRaisesRegex(ValueError, '已恢复'):
+            purge_session(self.controller,dict(body,revision=plan['revision'],confirmation='彻底删除',remove_source=True),preview=False)
+        self.assertTrue((place/'clip.mp4').is_file())
+        self.assertEqual(source.read_bytes(),b'original video')
+        self.assertEqual(self.history()['total'],1)
 
     def test_missing_record_moves_to_deleted_and_can_be_restored(self):
         missing = "demo_20261128T090000Z_missing"
@@ -333,6 +474,61 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         self.assertEqual(len(db.list_coach_reviews(self.player)), 1)
         self.assertEqual(self.history(scope="project")["entries"][0]["session_id"], sessions["reappeared"])
 
+    def test_legacy_avatar_upgrades_once_and_stops_serving_after_reassignment(self):
+        first, second = "demo_original", "demo_verified"
+        folder = self.session(first, "Forehand")
+        self.session(second, "Forehand")
+        self.controller.list_sessions()
+        for sid in (first, second):
+            self.controller.assign_session_player(dict(session_id=sid, player_id=self.player))
+        workflow = self.controller.training_history
+        with workflow.db._connect() as conn:
+            conn.execute("INSERT INTO player_history_avatars VALUES (?,?)", (self.player, first))
+        path = "/api/players/training-history/avatar"
+        body = dict(session_id=second, player_id=self.player, only_missing=True)
+        photo = self.request(path, body=body)
+        self.assertEqual(photo["session_id"], first)
+        (folder / "snapshot.jpg").unlink()
+        with patch("control_panel.avatar.avatar_jpeg", side_effect=AssertionError("unexpected overwrite")):
+            self.assertEqual(self.request(path, body=body), photo)
+        self.assertEqual(self.history()["player"]["avatar"], photo)
+        self.assertEqual(self.request("/api/players/growth", {"player_id":self.player})["avatar"], photo)
+        self.assertTrue(all(row["avatar"] == photo for row in self.request("/api/sessions")))
+        url = f"http://127.0.0.1:{self.server.server_port}" + photo["url"]
+        with urlopen(url, timeout=3) as result:
+            self.assertIn("no-store", result.headers["Cache-Control"])
+            self.assertEqual(result.headers["Content-Type"], "image/jpeg")
+            raw = result.read()
+            image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(max(image.shape), 192)
+        with workflow.db._connect() as conn:
+            self.assertEqual(conn.execute("SELECT jpeg FROM player_avatar_images").fetchone()[0], raw)
+        with self.assertRaises(HTTPError) as forbidden:
+            urlopen(Request(url, headers={"Sec-Fetch-Site":"cross-site"}), timeout=3)
+        self.assertEqual(forbidden.exception.code, 403)
+        self.controller.assign_session_player(dict(session_id=first, player_id=self.other))
+        self.assertIsNone(self.history()["player"]["avatar"])
+        with self.assertRaises(HTTPError) as missing:
+            urlopen(url, timeout=3)
+        self.assertEqual(missing.exception.code, 404)
+        with workflow.db._connect() as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM player_avatar_images").fetchone()[0], 0)
+
+    def test_changing_owner_while_extracting_cannot_save_the_wrong_portrait(self):
+        self.session("example", "Forehand")
+        self.controller.list_sessions()
+        body = dict(player_id=self.player, session_id="example")
+        self.controller.assign_session_player(body)
+
+        def change_owner(*args):
+            self.controller.assign_session_player(dict(body, player_id=self.other))
+            return b"stale"
+
+        with patch("control_panel.avatar.avatar_jpeg", side_effect=change_owner):
+            with self.assertRaisesRegex(ValueError, "归属已变化"):
+                self.controller.training_history.set_avatar(body)
+        self.assertEqual(self.controller.training_history.avatars(), {})
+
     def test_pending_association_and_avatar_keep_identity_and_metrics(self):
         anchor = "demo_20261128T100000Z_anchor"
         nearby = "demo_20261128T101000Z_candidate"
@@ -357,7 +553,8 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
             self.request("/api/players/training-history/avatar", body=body)
         self.request("/api/players/training-history/assign", body=body)
         avatar = self.request("/api/players/training-history/avatar", body=body)
-        self.assertTrue(avatar["url"].endswith("snapshot.jpg"))
+        self.assertTrue(avatar["url"].startswith("/api/players/avatar?"))
+        self.assertEqual(avatar["session_id"], nearby)
         with self.assertRaises(HTTPError):
             self.request("/api/players/training-history/assign",
                          body={"session_id": nearby, "player_id": self.other})
@@ -419,26 +616,48 @@ class PlayerHistoryWorkflowTests(unittest.TestCase):
         self.assertIsNone(events["events"][0]["clip_url"])
 
     def test_coach_review_persists_exact_local_evidence_after_provider_call(self):
+        from metric_contracts import metric_contract
+
         sid = "demo_20261128T100000Z_report"
-        self.session(sid, "Two-Handed Backhand")
+        snapshot_path = self.session(sid, "Two-Handed Backhand") / "test_swing_events.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        swing = snapshot["events"][0]
+        arm = {
+            "value": 148.4, "unit": "deg_2d", "observability": "contact_window_2d",
+            "coach_eligible": True, "source_frames": [20, 21], "sample_count": 2,
+            "window_evidence": {
+                "basis": "media_pts", "source_time_qualified": True,
+                "source_frame_ids": [20, 21], "requested_window": {"anchor_frame_id": 21},
+            },
+        }
+        arm["contract"] = metric_contract("arm_extension", arm)
+        swing.update(contact_status="confirmed", biomechanics={"metrics": {"arm_extension": arm}})
+        snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
         self.controller.list_sessions()
         self.controller.assign_session_player({"session_id": sid, "player_id": self.player})
+        selection = {"metric_id": "arm_extension", "reference_labels": ["S0001"], "next_step": "review_frames"}
         with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "unit-test-key"}), patch(
             "deepseek_realtime_coach.UrllibDeepSeekTransport.complete",
-            return_value={"model": "test-coach", "choices": [{"message": {"content": "双反测试评语"}}]},
+            return_value={"model": "test-coach", "choices": [{"message": {"content": json.dumps(selection)}}]},
         ) as provider:
             generated = self.request("/api/players/global-review", body={
                 "player_id": self.player, "stroke_side": "two_handed_backhand", "provider": "deepseek"
             })
-            prompt = json.dumps(provider.call_args.kwargs["payload"], ensure_ascii=False)
+            request = provider.call_args.kwargs["payload"]
+            prompt = request["messages"][1]["content"]
             self.assertNotIn("/artifacts/", prompt)
-            self.assertIn("双1(#7)", prompt)
+            self.assertNotIn(sid, prompt)
+            evidence = json.loads(prompt)
+            self.assertEqual(evidence["metrics"]["arm_extension"]["reference_labels"], ["S0001"])
+            self.assertEqual(evidence["per_swing_sequence"][0]["metrics"]["arm_extension"]["source_frames"], [20, 21])
         self.assertEqual(generated["swing_refs"][0]["event_id"], 7)
+        self.assertEqual(generated["swing_refs"][0]["reference_label"], "S0001")
         self.assertTrue(generated["swing_refs"][0]["clip_url"].endswith("clip.mp4"))
         reviews = self.request("/api/players/coach-reviews",
                                {"player_id": self.player, "stroke_side": "two_handed_backhand"})
         self.assertEqual(reviews[0]["swing_refs"], generated["swing_refs"])
         self.assertEqual(reviews[0]["model"], "test-coach")
+        self.assertIn("S0001 148.4", reviews[0]["review_text"])
         mixed = self.request("/api/players/coach-reviews",
                              {"player_id": self.player, "stroke_side": "backhand"})
         self.assertEqual(mixed, [])
