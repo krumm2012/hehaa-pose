@@ -118,7 +118,9 @@ class MultiprocessPipeline:
         processing_mode=None,
         inference_schedule=None,
         racket_ipc=None,
+        live_3d_preview=False,
     ):
+        self.live_3d_preview = bool(live_3d_preview)
         with open(config_path, 'r') as f:
             self.config = yaml.safe_load(f)
 

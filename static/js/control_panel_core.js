@@ -3,19 +3,20 @@
       "roi_enabled", "show_roi_boundary", "show_roi_fill", "show_roi_points",
       "analysis_interval", "settle_frames", "max_suggestions", "min_confidence",
       "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback", "llm_coach",
-      "realtime_frame_output", "evidence_bundle", "display_origin_x",
+      "realtime_frame_output", "evidence_bundle", "live_3d_preview", "display_origin_x",
       "display_origin_y", "save_video", "hdmi_output", "algo2_dual_view",
       "output_dir", "session_name", "analysis_mode", "pose_model"
     ];
     const checkboxIds = new Set([
       "roi_enabled", "show_roi_boundary", "show_roi_fill", "show_roi_points",
       "realtime_swing_events", "realtime_coach", "coach_tts", "coach_tts_playback",
-      "realtime_frame_output", "evidence_bundle", "save_video", "hdmi_output", "algo2_dual_view"
+      "realtime_frame_output", "evidence_bundle", "live_3d_preview", "save_video", "hdmi_output", "algo2_dual_view"
     ]);
     const CUSTOM_STREAM_ID = "custom";
     const SIDEBAR_COLLAPSED_KEY = "tennis_ai_sidebar_collapsed_v1";
     const state = { token: "", streams: [], status: "stopped", previewUrl: null };
     const $ = id => document.getElementById(id);
+    const preview3D = typeof Live3D !== "undefined" && Live3D.connect(document);
 
     function setSidebarCollapsed(collapsed, { persist = true } = {}) {
       const isCollapsed = Boolean(collapsed);
@@ -527,6 +528,7 @@
       const runChanged = status.state !== state.status;
       state.sessionId = sessionId;
       state.status = status.state;
+      if (preview3D) preview3D.status(status);
       if (sessionChanged && sessionId && !selectedSessionId) {
         handleSwingsData({session_id:sessionId, events:[]});
       }
@@ -718,6 +720,7 @@
           localStorage.setItem("tennis-panel-v2", "1");
           localStorage.setItem("tennis-continuous-default-v1", "1");
         } catch (_) {}
+        if (preview3D) preview3D.settings();
         if (modeSelect && !modeSelect.value) {
           modeSelect.value = config.defaults?.analysis_mode || (model640Available ? "standard" : "lite");
         }

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional
 from urllib.parse import unquote, urlsplit
 
 from control_panel.settings import MAX_REQUEST_BYTES, MAX_VIDEO_BYTES, VIDEO_SUFFIXES
+from control_panel.file_motion import FileMotionJobs
 from control_panel.report_workbench import archive_view, report_mode, report_session, workbench_url
 from manual_review_workflow import MAX_ANNOTATION_BYTES, llm_review_request_is_local
 
@@ -58,6 +59,8 @@ def _dashboard_status(status):
     )}
     artifacts = status.get("artifacts") or {}
     result["artifacts"] = {key: artifacts.get(key) for key in ("session_id", "evidence_manifest_url")}
+    if artifacts.get("live_3d_path"):
+        result["artifacts"]["live_3d_enabled"] = True
     return result
 
 
@@ -65,11 +68,15 @@ def create_handler(controller: LocalPipelineController):
     # Each dashboard stream occupies an HTTP/1 connection for its entire lifetime.
     # Leave room in a six-connection browser pool for navigation and API calls.
     stream_slots = threading.BoundedSemaphore(4)
+    motion_slot = threading.Lock()
+    file_motion = FileMotionJobs(controller, motion_slot)
 
     class ControlPanelHandler(BaseHTTPRequestHandler):
         server_version = "TennisControlPanel/1.0"
 
         def log_message(self, format_string, *args):
+            if getattr(self, "path", None) == "/api/live-3d" and len(args) > 1 and str(args[1]) == "200":
+                return
             try:
                 sys.stdout.write(
                     "[web] "
@@ -415,6 +422,9 @@ def create_handler(controller: LocalPipelineController):
                         ),
                         head_only=head_only,
                     )
+                elif path == "/api/live-3d":
+                    after = self.headers.get("X-Live-3D-After")
+                    self._send_json(controller.live_3d_snapshot(after), head_only=head_only)
                 elif path == "/api/live-preview":
                     preview = controller.live_preview_path()
                     if preview is None or not preview.exists():
@@ -484,6 +494,8 @@ def create_handler(controller: LocalPipelineController):
         def do_POST(self):
             path = self.path.split("?", 1)[0]
             allowed_paths = {
+                "/api/motion-3d",
+                "/api/motion-3d/file",
                 "/api/mirror/open", "/api/save_config", "/api/mirror/save_config",
                 "/api/preview_backview", "/api/mirror/preview_backview",
                 "/api/astra",
@@ -548,7 +560,26 @@ def create_handler(controller: LocalPipelineController):
                 if (path in ("/api/astra", "/api/video/face-suggestion", "/api/video/reference") or remote_coach) and not llm_review_request_is_local(self.headers):
                     self._send_json({"error": "llm_requires_local_json_request"}, status=HTTPStatus.FORBIDDEN)
                     return
-                if path == "/api/mirror/open":
+                if path in ("/api/motion-3d", "/api/motion-3d/file"):
+                    if not llm_review_request_is_local(self.headers):
+                        self._send_json({"error": "三维复盘仅支持本机访问"}, status=HTTPStatus.FORBIDDEN)
+                        return
+                    if path == "/api/motion-3d/file":
+                        result = file_motion.request(payload)
+                        if isinstance(result, bytes):
+                            self._send_bytes(result, "application/json; charset=utf-8", no_cache=True)
+                        else:
+                            self._send_json(result)
+                        return
+                    if not motion_slot.acquire(blocking=False):
+                        self._send_json({"error": "另一场三维复盘正在生成，请稍后重试"}, status=HTTPStatus.CONFLICT)
+                        return
+                    try:
+                        data = controller.review_center.motion_replay(payload)
+                    finally:
+                        motion_slot.release()
+                    self._send_bytes(data, "application/json; charset=utf-8", no_cache=True)
+                elif path == "/api/mirror/open":
                     self._send_json(controller.mirror_open(payload))
                 elif path in ("/api/save_config", "/api/mirror/save_config"):
                     self._send_json(controller.mirror_save_config(payload))

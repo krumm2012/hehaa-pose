@@ -33,6 +33,10 @@ echo "[3/3] Running fast Python unit tests..."
   test_physical_speed_homography.py \
   test_player_depth.py \
   test_swing_camera.py \
+  test_motion_3d.py \
+  test_file_motion.py \
+  test_pose_review.py \
+  test_live_3d.py \
   test_racket_speed_quality.py \
   test_racket_speed_region.py \
   test_control_panel_kinematic_display.py \

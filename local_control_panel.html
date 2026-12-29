@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Tennis AI · 本地控制台</title>
   <link rel="stylesheet" href="/static/css/control_panel.css">
+  <link rel="stylesheet" href="/static/css/live_3d.css">
 </head>
 <body>
   <div class="shell">
@@ -17,6 +18,7 @@
         </div>
       </div>
       <div class="header-actions">
+        <a id="header-file-motion" class="button" href="/static/file_motion.html" target="_blank" rel="noopener" title="选择本地视频，离线分析三维动作">3D 文件分析 ↗</a>
         <a class="button" href="/astra?view=coach" target="_blank" rel="noopener">教练待办 ↗</a>
         <button type="button" data-mirror-open class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;">
           🪞 镜面与人像遮挡标定
@@ -24,16 +26,19 @@
         <a id="header-player-compare-link" href="/player-compare" target="_blank" rel="noopener" class="button" style="text-decoration:none;display:inline-flex;align-items:center;gap:6px;background:rgba(74,222,128,0.12);border:1px solid rgba(74,222,128,0.55);color:var(--text);font-weight:600;">
           学员成长 ↗
         </a>
-        <button id="toggle-sidebar-btn" class="button sidebar-toggle-btn" type="button" aria-controls="settings-sidebar" aria-expanded="true" title="收起或展开右侧参数设置栏">隐藏侧边栏</button>
-        <span id="sse-status-badge" class="sse-badge connecting" title="实时事件流推送通道状态">🟡 连接中…</span>
-        <span id="status-pill" class="status-pill">已停止</span>
-        <button id="start-button" class="button primary">启动分析</button>
-        <button id="stop-button" class="button danger" disabled>停止</button>
+        <div class="run-controls">
+          <button id="toggle-sidebar-btn" class="button sidebar-toggle-btn" type="button" aria-controls="settings-sidebar" aria-expanded="true" title="收起或展开右侧参数设置栏">隐藏侧边栏</button>
+          <span id="sse-status-badge" class="sse-badge connecting" title="实时事件流推送通道状态">🟡 连接中…</span>
+          <span id="status-pill" class="status-pill">已停止</span>
+          <button id="start-button" class="button primary">启动分析</button>
+          <button id="stop-button" class="button danger" disabled>停止</button>
+        </div>
       </div>
     </header>
 
     <div id="workspace-layout" class="layout">
       <div class="main-column" style="display: flex; flex-direction: column; gap: 18px; min-width: 0;">
+        <section class="card" id="live-3d-card" aria-label="实时三维骨架" hidden></section>
         <main class="card">
           <div class="card-heading">
             <div>
@@ -160,6 +165,7 @@
                   <span id="video-upload-status" role="status">视频上传至本机后，可刷新预览并启动分析。</span>
                   <button id="retry-upload" type="button" hidden>重试上传</button>
                 </div>
+                <a class="button" id="file-motion" target="_blank" rel="noopener" hidden>全窗 3D 动作分析 ↗</a>
                 <div style="margin-top: 8px;">
                   <label for="mapped_stream_id">拍摄机位</label>
                   <select id="mapped_stream_id" name="mapped_stream_id" style="width: 100%; margin-top: 4px;">
@@ -375,6 +381,8 @@
             <div class="section-title"><h3>镜面与遮挡标定</h3><span>单机双视角</span></div>
             <div class="switches" style="margin-top: 0; margin-bottom: 10px; grid-template-columns: 1fr;">
               <label class="switch"><input id="algo2_dual_view" type="checkbox">同时分析真人与镜中动作</label>
+              <label class="switch"><input id="live_3d_preview" type="checkbox" disabled aria-describedby="live-3d-hint">实时三维骨架预览</label>
+              <small id="live-3d-hint">先开启双视角，再选择三维预览。仅用于观察动作。</small>
             </div>
             <button type="button" data-mirror-open class="button" style="text-decoration:none;display:flex;align-items:center;justify-content:center;gap:8px;background:rgba(0,240,255,0.12);border:1px solid var(--blue);color:var(--text);font-weight:600;padding:10px;">
               设置镜面区域与人像遮挡 ↗
@@ -546,8 +554,11 @@
   </div>
 
   <!-- Modular Scripts -->
+  <script src="/static/js/video_upload.js"></script>
   <script src="/static/js/video_context.js"></script>
   <script src="/static/js/calibration_status.js"></script>
+  <script src="/static/js/motion_scene.js"></script>
+  <script src="/static/js/live_3d.js"></script>
   <script src="/static/js/control_panel_core.js"></script>
   <script src="/static/js/video_modal.js"></script>
   <script src="/static/js/session_label.js"></script>

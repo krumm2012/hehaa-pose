@@ -146,6 +146,8 @@ def build_argument_parser():
                         help='滚动FrameRecord数量上限，默认200；源PTS上下文最多8秒，容量不是时间精度')
     parser.add_argument('--realtime-clip-workers', type=int, default=None,
                         help='异步 Swing 片段编码线程数，默认 1')
+    parser.add_argument('--live-3d-preview', action='store_true',
+                        help='复用双视角观测，仅更新 <output_stem>_3d_latest.json，不参与评分')
     parser.add_argument('--realtime-frame-output', action='store_true',
                         help='异步保存已完成推理的逐帧 JSONL 与最近帧 JSON 快照')
     parser.add_argument('--realtime-frame-jsonl',
@@ -303,6 +305,7 @@ def main_cli(argv=None, pipeline_cls=None):
         realtime_settle_frames=args.realtime_settle_frames,
         realtime_window_frames=args.realtime_window_frames,
         realtime_clip_workers=args.realtime_clip_workers,
+        live_3d_preview=args.live_3d_preview,
         realtime_frame_output=args.realtime_frame_output,
         realtime_frame_jsonl=args.realtime_frame_jsonl,
         realtime_frame_snapshot_json=args.realtime_frame_snapshot_json,

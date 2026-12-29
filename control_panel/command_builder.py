@@ -82,6 +82,8 @@ def build_command(
         command.append("--no-dual-view")
     if settings.live_mode and settings.processing_mode in ('auto', 'realtime'):
         command.extend(["--live-mode", "--drop-stale-frames"])
+    if settings.live_3d_preview:
+        command.append("--live-3d-preview")
     if not settings.save_video:
         command.append("--no-save-video")
     if settings.realtime_swing_events:
@@ -158,4 +160,6 @@ def build_command(
         ),
         "preview_path": relative(preview),
     }
+    if settings.live_3d_preview:
+        artifacts["live_3d_path"] = relative(output_video.with_name(output_video.stem + "_3d_latest.json"))
     return command, artifacts

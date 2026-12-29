@@ -202,6 +202,7 @@ class ControlSettings:
     pose_model: str = "configured"
     analysis_mode: str = "standard"
     llm_coach: str = "off"
+    live_3d_preview: bool = False
 
     @classmethod
     def from_payload(cls, payload: Dict[str, Any]) -> "ControlSettings":
@@ -390,6 +391,7 @@ class ControlSettings:
                 integer=True,
             ),
             algo2_dual_view=_bool(payload, "algo2_dual_view", False),
+            live_3d_preview=_bool(payload, "live_3d_preview", False),
         )
 
 

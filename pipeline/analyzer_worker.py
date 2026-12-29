@@ -387,6 +387,14 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
     from player_depth import PlayerDepth
     depth_model = PlayerDepth.for_session(pipeline.session_metadata)
     pipeline.analyzer_ready.set()
+    preview_3d = None
+    if getattr(pipeline, 'live_3d_preview', False):
+        try:
+            from pipeline.live_3d import LivePreview
+            preview_3d = LivePreview(pipeline.session_metadata, (pipeline.width, pipeline.height),
+                                     f'{output_stem}_3d_latest.json')
+        except Exception as exc:
+            print(f'⚠️ [Live-3D] 三维预览不可用 ({type(exc).__name__})')
     startup_shadow_error = None
     while not pipeline.stop_event.is_set():
         try:
@@ -711,6 +719,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                     frame_record['joint_racket_2d_live'] = joint_2d_live.update(
                         frame_record, (pipeline.width, pipeline.height)
                     )
+        if preview_3d is not None:
+            preview_3d.submit(frame_record, data)
         if realtime_runtime is not None and frame_record is not None:
             realtime_runtime.submit_frame(frame_record)
             if rendered_canvas is not None:
@@ -741,6 +751,8 @@ def run_analyzer_process(pipeline, ignore_child_interrupts_fn=None):
                 f" | 100F: {snapshot.window_100_fps:.2f}"
             )
 
+    if preview_3d is not None:
+        preview_3d.close()
     if realtime_runtime is not None:
         try:
             realtime_runtime.close()

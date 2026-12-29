@@ -1,6 +1,7 @@
 """Bounded, opt-in Astra workers for completed local uploads."""
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import sqlite3
 import threading
 from urllib.parse import quote
@@ -131,6 +132,13 @@ class ReviewCenter:
                   'report': '/artifacts/' + quote(str(paths['report'].relative_to(self.controller.workspace)))}
         doc = _load_json(paths['events'])
         result.update(media_options(directory, doc))
+        # The independent local solver can also use an uncalibrated upload.
+        # This is only a UI hint. The job rechecks the manifest and file bytes.
+        uploads = self.controller.workspace/'data/control_uploads'
+        source = (doc.get('session') or {}).get('source')
+        source_path = Path(source) if isinstance(source, str) else None
+        result['file_motion_available'] = bool(
+            source_path and source_path.parent == uploads and not source_path.is_symlink() and source_path.is_file())
         revision = load_effective_event_revision(paths['events'])
         source = revision['revision_source'] if revision else 'raw'
         finalized = source == 'manual'
@@ -189,6 +197,17 @@ class ReviewCenter:
                             comparison.clear()
                             comparison['stale'] = True
         return result
+
+    def motion_replay(self, payload):
+        from control_panel.motion_3d import render
+        from reconstruction import DEFAULT_POSE_MODE
+        sid = payload.get('session_id')
+        directory = self._directory(sid)
+        data = render(self.controller, directory, payload.get('page', 0),
+                      refine_racket=payload.get('refine_racket', False),
+                      pose_review=payload.get('pose_review', DEFAULT_POSE_MODE))
+        self._directory(sid)  # The session may have been hidden or removed while solving.
+        return data
 
     def request(self, payload):
         sid = payload.get('session_id')

@@ -486,9 +486,18 @@ function summary(){
   if(!current.items)return current.manual?"查看整段审核记录和已签署的教练意见。":"选择已有证据清单、已绑定机位的训练录像。";
   return [current.items.some(conflict)?"存疑拍保留人工修订，不生成练习。":"",current.camera_view].filter(Boolean).join(" ");
 }
+function fileMotionLink(across){
+  const link=el("file-motion");
+  if(!link)return;
+  link.hidden=across||!sid()||current?.session_id!==sid()||!current?.file_motion_available;
+  if(!link.hidden)link.href="/static/file_motion.html?session_id="+encodeURIComponent(sid());
+}
 function setView(name){
   if(name!=="review")hideReplay();
   const across=["growth","coach"].includes(name);
+  fileMotionLink(across);
+  el("motion-3d").hidden=across||!sid();
+  el("motion-3d").href="/static/motion_3d.html?session_id="+encodeURIComponent(sid());
   el("session").hidden=el("session-label").hidden=el("editor-tab").hidden=el("snapshot-tab").hidden=across;
   for(const button of document.querySelectorAll("[data-view]"))button.setAttribute("aria-pressed",String(button.dataset.view===name));
   el("summary").hidden=across;
@@ -553,6 +562,7 @@ async function load(reset=true,view="review"){
   if(["growth","coach"].includes(view)){el("overview").hidden=false;setView(view);return;}
   const data=await request("state");if(turn!==serial)return;
   current=data;
+  fileMotionLink(false);
   const working=["queued","running"].includes(data.job.status);
   overview();
   if(["editor","snapshot"].includes(view)){setView(view);return;}

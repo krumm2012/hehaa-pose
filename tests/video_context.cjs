@@ -14,6 +14,7 @@ function makePage(){
     Option:class{constructor(text,value){this.textContent=text;this.value=value}},
     refreshPreview:async()=>calls.push(state.videoProfile?.key),updateStreamMeta:()=>{},
     window:{confirm:()=>true}});
+  vm.runInContext(fs.readFileSync('static/js/video_upload.js','utf8'),page);
   vm.runInContext(fs.readFileSync('static/js/video_context.js','utf8'),page);
   page.initVideoContext();
   page.populateVideoPlayers([{player_id:'p',display_name:'Student'}]);
@@ -60,6 +61,7 @@ function uploadPage(){
     matchUpload:async(id,name)=>{state.matched={id,name}}
   });
   Object.assign($('video-upload-status'),{removeAttribute(){},setAttribute(){}});
+  $('file-motion').removeAttribute=function(key){delete this[key];};
   $('preview-loading').classList={remove(){}};
   $('local_video_file').files=[{name:'15.19.MP4',size:6793642}];
   state.token='old';
@@ -67,30 +69,52 @@ function uploadPage(){
   return {page,$,state};
 }
 
+test('3D header opens the current file and returns to the standalone picker on reset',async()=>{
+  const {page,$,state}=makePage();
+  const frame=$('file-motion');
+  const header=$('header-file-motion');
+  frame.removeAttribute=function(key){delete this[key];};
+  Object.assign(page,{location:{search:''},api:async()=>({json:async()=>({profiles:[]})})});
+  $('video-upload-status').removeAttribute=()=>{};
+  $('preview-loading').classList={remove(){}};
+  const id='a'.repeat(32)+'.mov';
+  await page.matchUpload(id,'a.mov');
+  assert.equal(frame.href,'/static/file_motion.html?video_id='+id);
+  assert.equal(header.href,frame.href);
+  assert.equal(frame.hidden,false);
+  page.resetUpload();
+  assert.equal(frame.href,undefined);
+  assert.equal(frame.hidden,true);
+  assert.equal(header.href,'/static/file_motion.html');
+  assert.ok(!header.hidden);
+  assert.equal(state.videoId,'');
+});
+
 test('Local upload refreshes the service token and retries only an explicit rejection once',async()=>{
   const {page,$,state}=uploadPage();
   let reads=0;
   const attempts=[];
-  page.api=async(path,options)=>{
-    if(path==='/api/config')return {json:async()=>({token:'new'+ ++reads})};
-    attempts.push([path,state.token,options.headers['X-Video-Suffix']]);
-    if(attempts.length===1)throw Object.assign(new Error('expired'),{status:403});
-    return {json:async()=>({video_id:'ok'})};
+  page.fetch=async(path,options)=>{
+    if(path==='/api/config')return {ok:true,json:async()=>({token:'new'+ ++reads})};
+    attempts.push([path,options.headers['X-Control-Token'],options.headers['X-Video-Suffix']]);
+    if(attempts.length===1)return {ok:false,status:403};
+    return {ok:true,json:async()=>({video_id:'ok'})};
   };
   await $('local_video_file').onchange();
   assert.deepEqual(attempts,[['/api/video/upload','new1','.mp4'],['/api/video/upload','new2','.mp4']]);
   assert.equal(state.matched.id,'ok');
+  assert.equal(state.token,'new2');
   assert.equal($('retry-upload').hidden,true);
 });
 
 test('Interrupted uploads keep the file for manual retry; later preview failure does not trigger a reupload',async()=>{
   const {page,$}=uploadPage();
   const uploads=[];
-  page.api=async(path,options)=>{
-    if(path==='/api/config')return {json:async()=>({token:'new'})};
+  page.fetch=async(path,options)=>{
+    if(path==='/api/config')return {ok:true,json:async()=>({token:'new'})};
     uploads.push(options.body);
     if(uploads.length===1)throw new TypeError('Failed to fetch');
-    return {json:async()=>({video_id:'received'})};
+    return {ok:true,json:async()=>({video_id:'received'})};
   };
   await $('local_video_file').onchange();
   assert.equal(uploads.length,1);
@@ -108,9 +132,9 @@ test('Changing a video cancels its outstanding upload and ignores late results',
   const {page,$,state}=uploadPage();
   let finish,signal;
   const started=new Promise(resolve=>{
-    page.api=async(path,options)=>{
-      if(path==='/api/config')return {json:async()=>({token:'current'})};
-      if(options.body.name==='new.mp4')return {json:async()=>({video_id:'new'})};
+    page.fetch=async(path,options)=>{
+      if(path==='/api/config')return {ok:true,json:async()=>({token:'current'})};
+      if(options.body.name==='new.mp4')return {ok:true,json:async()=>({video_id:'new'})};
       signal=options.signal;
       return new Promise(done=>{finish=done;resolve()});
     };
@@ -120,7 +144,7 @@ test('Changing a video cancels its outstanding upload and ignores late results',
   $('local_video_file').files=[{name:'new.mp4',size:1000}];
   await $('local_video_file').onchange();
   assert.equal(signal.aborted,true);
-  finish({json:async()=>({video_id:'old'})});
+  finish({ok:true,json:async()=>({video_id:'old'})});
   await old;
   assert.equal(state.matched.id,'new');
 });

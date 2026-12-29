@@ -398,6 +398,7 @@ class LocalPipelineController:
                     realtime.get("frame_output_enabled", False)
                 ),
                 "evidence_bundle": True,
+                "live_3d_preview": False,
                 "realtime_coach": True,
                 "max_suggestions": int(
                     realtime.get("coach_max_suggestions", 3)
@@ -971,6 +972,42 @@ class LocalPipelineController:
 
     def live_preview_path(self) -> Optional[Path]:
         return self._session_store.live_preview_path()
+
+    def live_3d_snapshot(self, after=None):
+        """Serve only the active run. Never seek a previous session for preview."""
+        from pipeline.live_3d import MAX_AGE_MS, SCHEMA
+        with self._lock:
+            self._refresh_process_state()
+            sid = self._artifacts.get("session_id")
+            value = self._artifacts.get("live_3d_path")
+            if self._state != "running" or not sid or not value:
+                return {"state": "inactive"}
+        try:
+            path = self.artifact_path(value)
+            # Bounded long poll in this HTTP request only. No controller lock
+            # or analysis queue is held while waiting for a replacement.
+            deadline = time.monotonic() + .080
+            while True:
+                with path.open("rb") as stream:
+                    packet = json.loads(stream.read(32768))
+                if (after is None or str(packet.get("frame_id")) != after
+                        or time.monotonic() >= deadline or self._server_stop_event.wait(.008)):
+                    break
+            if (packet.get("schema") != SCHEMA or packet.get("session_id") != sid
+                    or type(packet.get("captured_at_ms")) is not int
+                    or type(packet.get("frame_id")) is not int or packet["frame_id"] < 0):
+                raise ValueError("Preview binding mismatch")
+            age = time.time_ns() // 1_000_000 - packet["captured_at_ms"]
+            if not 0 <= age <= MAX_AGE_MS:
+                return {"state": "stale", "session_id": sid}
+        except FileNotFoundError:
+            return {"state": "waiting", "session_id": sid}
+        except (AttributeError, ValueError, TypeError, OSError):
+            return {"state": "unavailable", "session_id": sid}
+        with self._lock:
+            if self._state != "running" or self._artifacts.get("session_id") != sid:
+                return {"state": "inactive"}
+        return dict(packet, state="live", age_ms=age, max_age_ms=MAX_AGE_MS)
 
     def manual_review_paths(self, report_path: Optional[str] = None) -> Dict[str, Path]:
         return self._session_store.manual_review_paths(report_path)

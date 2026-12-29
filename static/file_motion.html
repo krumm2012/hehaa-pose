@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>全窗 3D 动作分析 · Tennis Analyzer</title>
+  <link rel="stylesheet" href="/static/css/file_motion.css">
+  <script defer src="/static/js/motion_scene.js"></script>
+  <script defer src="/static/js/motion_source.js"></script>
+  <script defer src="/static/js/file_steps.js"></script>
+  <script defer src="/static/js/video_upload.js"></script>
+  <script defer src="/static/js/file_motion.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap mast">
+    <a id="home" href="/">← 工作台</a>
+    <div><div class="wordmark">TENNIS ANALYZER</div><h1>全窗 3D 动作分析</h1></div>
+    <div id="source" class="muted">正在核对原片…</div>
+    <a id="change-video" href="/static/file_motion.html" hidden>选择其他视频</a>
+    <label id="versions" hidden>分析版本 <select id="version"></select></label>
+    <button id="settings" hidden>分析设置</button>
+  </div>
+</header>
+<main class="wrap">
+  <div id="error" role="alert" hidden></div>
+  <section id="picker" class="paper" aria-labelledby="picker-title" hidden>
+    <h2 id="picker-title">选择视频，查看三维动作</h2>
+    <p>上传到本机后可设置惯用手和器材尺寸。已有分析结果的原片会直接打开回放。</p>
+    <div class="buttons">
+      <input id="video-file" type="file" accept=".mp4,.mov,.mkv,.avi,.webm,.m4v" hidden>
+      <button id="choose-video" class="primary" type="button" aria-describedby="file-formats">选择本地视频</button>
+      <button id="retry-upload" type="button" hidden>重试上传</button>
+    </div>
+    <p id="file-formats">支持 MP4、MOV、MKV、AVI、WebM、M4V，最大 2 GB。</p>
+    <p id="upload-status" role="status"></p>
+  </section>
+  <section id="setup" class="paper" hidden>
+    <div>
+      <h2>从本地原片重建挥拍动作</h2>
+      <p>自动识别挥拍，结合镜中影像、拍框和球路对整段击球窗口拟合。镜面证据不足时，保留髋部相对动作。</p>
+      <p>请按真实器材尺寸设置。仅在本机离线运行，实时任务启动后会中止本次计算。</p>
+    </div>
+    <form id="options">
+      <label>惯用手<select id="hand"><option value="auto">自动判断</option><option value="right">右手</option><option value="left">左手</option></select></label>
+      <label>拍长（英寸）<input type="number" id="racket" min="15" max="32" step="any" value="27" required></label>
+      <label>球径（毫米）<input type="number" id="ball" min="40" max="95" step="any" value="67" required></label>
+      <button id="start" class="primary" type="submit">自动分析原片</button>
+    </form>
+  </section>
+  <section id="progress" role="status" hidden>
+    <span class="spin" aria-hidden="true"></span>
+    <b id="stage"></b><span id="elapsed"></span>
+    <button id="cancel" type="button">取消任务</button>
+  </section>
+  <div id="results" hidden>
+    <div id="summary"></div>
+    <p id="notice" hidden></p>
+    <nav id="views" aria-label="分析视图">
+      <button data-view="motion" aria-pressed="true">动力链回放</button>
+      <button data-view="frames" aria-pressed="false">逐帧对照</button>
+      <button data-view="review" aria-pressed="false">复核重算</button>
+      <a id="native" target="_blank" rel="noopener">独立打开报告 ↗</a>
+    </nav>
+    <section id="motion">
+      <iframe id="report" sandbox="allow-scripts allow-downloads" title="原片三维动力链交互回放" allow="fullscreen"></iframe>
+    </section>
+    <section id="frames" hidden>
+      <div id="loading" class="paper" role="status" hidden>
+        <span class="spin"></span> 正在按源帧核对原片和姿态
+      </div>
+      <button id="retry" hidden>重试加载此页</button>
+      <div id="viewer" hidden>
+        <div class="tools">
+          <div id="shots" aria-label="跳到参考帧"></div>
+          <label>骨架来源<select id="layer">
+            <option value="smart">自动选择</option><option value="window">原版击球窗口</option>
+            <option value="session">会话整段拟合</option><option value="stereo">会话双目对照</option>
+            <option value="relative">单目相对姿态</option>
+          </select></label>
+        </div>
+        <div class="viewer-grid">
+          <article>
+            <div class="panel-head">
+              <b>原片 <span id="frame-label"></span></b>
+              <select id="overlay" aria-label="画面叠加">
+                <option value="both">观测 + 回投</option><option value="observed">仅观测</option>
+                <option value="projected">仅回投</option><option value="clean">原画</option>
+              </select>
+            </div>
+            <canvas id="image" aria-label="同步原片与关节观测"></canvas>
+            <div class="caption" id="image-note"></div>
+          </article>
+          <article>
+            <div class="panel-head">
+              <b id="mode">三维骨架</b>
+              <select id="angle" aria-label="三维视角">
+                <option value="oblique">斜视</option><option value="front">正面</option>
+                <option value="left">左侧</option><option value="right">右侧</option>
+                <option value="back">背面</option><option value="top">俯视</option>
+                <option value="custom" disabled>自由旋转</option>
+              </select>
+            </div>
+            <canvas id="scene" aria-label="三维人体动作，可拖动旋转和滚轮缩放"></canvas>
+            <div class="caption"><span class="left">左侧</span><span class="right">右侧</span><span class="estimate">虚线为推算</span><span id="arm-status"></span></div>
+          </article>
+        </div>
+        <div class="transport">
+          <div class="position">
+            <label>F <input id="jump" type="number" min="0" aria-label="源帧号"></label>
+            <input id="scrub" type="range" min="0" value="0" aria-label="逐帧拖动">
+            <output id="time"></output>
+          </div>
+          <div class="buttons">
+            <button id="prev">上一帧</button><button id="play" class="primary">播放</button><button id="next">下一帧</button>
+            <select id="rate" aria-label="播放速度"><option value=".25">0.25×</option><option value=".5" selected>0.5×</option><option value="1">1×</option></select>
+            <label><input id="trail" type="checkbox" checked>腕点轨迹</label>
+            <select id="side" aria-label="腕点侧别"><option value="right">右腕</option><option value="left">左腕</option></select>
+            <button id="reset">复位视角</button>
+            <button id="download-page">导出本页关节 ↓</button>
+            <div id="pages" hidden><button id="earlier">上一页</button><span id="page"></span><button id="later">下一页</button></div>
+          </div>
+        </div>
+        <div class="evidence">
+          <div><b id="coverage"></b><p id="evidence"></p></div>
+          <div><b id="status"></b><p id="caution"></p></div>
+        </div>
+        <p class="muted">方向键逐帧 · 空格播放 · 拖动骨架旋转 · 滚轮缩放。无效时间、剪切点、坐标系变化和腕点缺失都会断开轨迹。</p>
+      </div>
+    </section>
+    <section id="review" class="paper" hidden>
+      <h2>复核参考帧与握拍方式</h2>
+      <p>核对原片后再确认动作。明确勾选双手反拍或双手正拍，才会尝试双腕握拍约束。参考帧从 0 开始，真实碰撞可能发生在两帧之间。</p>
+      <form id="review-form">
+        <div id="review-rows"></div>
+        <datalist id="strokes"><option>正手</option><option>双手反拍</option><option>单手反拍</option><option>双手正拍</option><option>发球</option><option>挥拍</option></datalist>
+        <div class="buttons">
+          <button type="button" id="add">添加参考帧</button>
+          <button type="button" id="restore">恢复当前版本</button>
+          <button type="submit" id="recompute" class="primary">按复核表重算</button>
+        </div>
+      </form>
+      <p id="review-params"></p>
+    </section>
+    <footer>
+      <span id="provenance"></span>
+      <div><a id="download-review" download>复核表</a> · <a id="download-joints" download>逐帧观测</a> · <a id="download-3d" download>三维动力链</a> · <a id="download-json" download>完整分析</a></div>
+    </footer>
+  </div>
+</main>
+</body>
+</html>

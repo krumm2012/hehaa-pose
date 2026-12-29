@@ -1,0 +1,2 @@
+# Optional in venv_yolo26 (Python 3.9, Apple Silicon). Loaded in offline review only.
+onnxruntime==1.19.2

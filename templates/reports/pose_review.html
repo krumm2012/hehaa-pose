@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>三维姿态复核对照 · Tennis Analyzer</title>
+<style>
+:root{color-scheme:light;--ink:#183c3c;--gray:#55706c;--green:#0e6856;--line:#dce5df;--paper:#f3f6f3}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);margin:0;font:14px/1.45 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+h1,h2,p{margin:0}h1{font-size:21px;letter-spacing:-.6px;font-weight:690}h2{font-size:16px}
+header{background:white;border-bottom:1px solid var(--line)}
+button,a,select{font:inherit;color:inherit;cursor:pointer;border-radius:8px;background:white;border:1px solid var(--line);padding:7px 12px;text-decoration:none;font-size:13px;font-weight:550;white-space:nowrap}
+button:hover,a:hover,select:hover{border-color:#70a89a;background:#edf6f0}
+:focus-visible{outline:3px solid #37b385;outline-offset:2px}
+button[aria-pressed=true],a.primary,#play{background:var(--green);color:white;border-color:var(--green)}
+button[disabled]{opacity:.5;cursor:default}
+.wrap{width:min(94%,1390px);margin:auto}.flex{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.end{margin-left:auto}
+.mast{min-height:75px;padding:12px 0;gap:14px}.mast .back-to-workbench{padding-left:0;border:0;color:var(--gray);background:none}
+small,.muted,footer{color:var(--gray);font-size:12px}.brand{letter-spacing:1.8px;font:800 10px system-ui;color:var(--green)}
+#totals{display:grid;grid-template-columns:repeat(4,1fr);padding:20px 0}
+#totals div{padding-left:26px;border-left:1px solid #cfded7}
+#totals div:first-child{padding-left:0;border:0}#totals span{display:block;font-size:13px;color:var(--gray)}
+#totals b{font-size:clamp(20px,2vw,27px);font-weight:650;letter-spacing:-.7px}#totals em{font:600 13px system-ui;font-style:normal;color:var(--green);margin-left:10px}
+.panel{background:white;border-radius:15px;overflow:hidden;border:1px solid var(--line)}
+.toolbar{padding:12px 18px}.tabs{display:flex;gap:5px}.tabs button{border-radius:18px;padding:6px 15px}
+#boards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));color:white;background:#365058;gap:1px}
+article{position:relative;background:#0e272e;min-width:0}
+article .top,article .bottom{display:flex;justify-content:space-between;align-items:center;gap:5px;flex-wrap:wrap;padding:10px 16px;font-size:13px}
+article .top{font-weight:640}article .top span{font-weight:500;color:#bdcecc;font-size:12px}
+article .bottom{background:#122d32;color:#c2d5d2;font-size:12px}
+article .bottom b{font-weight:550;color:#b8f087}article .bottom b.gap{color:#ffcd87}
+canvas{display:block;width:100%;height:clamp(235px,34vh,410px);touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+.transport{padding:13px 18px 15px}
+#timeline{display:grid;grid-template-columns:70px 1fr;gap:10px;margin-bottom:12px;align-items:center}
+#labels{font:550 11px/16px system-ui;color:var(--gray)}
+#rails{position:relative}
+.track{display:flex;gap:1px;padding:2px 0;height:16px}.track i{min-width:0;flex:1;background:#cedbd8;border-radius:1px}
+.track i.arm{background:#249578}.track i.partial{background:#eabb6a}.track i.add{background:#8e6bd3}
+#cursor{position:absolute;top:-3px;bottom:-3px;width:3px;background:#0d3635;box-shadow:0 0 0 1px white;pointer-events:none}
+#cursor:before{content:"";position:absolute;left:-3px;top:-2px;background:var(--ink);border-radius:50%;height:9px;width:9px}
+#scrub{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:ew-resize}
+#rails:focus-within{outline:2px solid #7cad9e;outline-offset:2px}
+#play{border-radius:50%;width:36px;height:36px;padding:0;line-height:1}
+#frame{font-size:17px;min-width:42px}#stamp{min-width:63px;color:var(--gray)}
+#note{color:var(--gray);font-size:12px}
+.legend{font-size:12px;color:var(--gray);padding:10px 3px 17px;gap:8px 16px}.legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:5px}
+.analysis{padding:18px 20px}.scroll{overflow:auto}table{width:100%;border-collapse:collapse;text-align:right;white-space:nowrap;font-size:13px}
+td,th{padding:10px 8px;border-bottom:1px solid var(--line)}th{font-size:12px;color:var(--gray);font-weight:500}
+td:first-child,th:first-child{text-align:left;padding-left:0}td:last-child,th:last-child{padding-right:0}
+tbody tr:last-child{color:var(--green);font-weight:650}tbody tr:last-child td{border-bottom:0}
+#cost{padding-top:11px;font-size:13px;color:var(--gray)}
+summary{cursor:pointer;font-weight:600;font-size:13px}details{margin-top:14px;border-top:1px solid var(--line);padding-top:13px}
+details p{font-size:13px;color:var(--gray);margin:9px 0 0}footer{padding:14px 4px 30px}
+@media(max-width:970px){#totals div{padding-left:12px}article .top,article .bottom{padding:10px}#note{display:none}.toolbar{padding:10px 14px}.toolbar .end{margin-left:auto}#totals em{display:block;margin:0}}
+@media(max-width:680px){
+ .wrap{width:95%}.mast{gap:8px;min-height:60px}.mast svg{width:29px}.mast a{font-size:11px;padding:6px 8px}.mast .back-to-workbench{display:none}h1{font-size:17px}
+ #totals{grid-template-columns:1fr 1fr;gap:11px 0;padding:12px 4px}#totals div:nth-child(odd){border:0;padding-left:0}
+ #totals span,#totals em{font-size:11px}#totals b{font-size:19px}#totals em{display:inline;margin-left:6px}
+ button,a,select{font-size:12px;padding:6px 8px}.toolbar,.transport,.analysis{padding:10px}
+ .flex{gap:7px}.tabs button{padding:5px 8px}.toolbar .muted{display:none}
+ #boards{grid-template-columns:repeat(2,minmax(0,1fr))}article:nth-child(2){display:none}
+ article .top,article .bottom{padding:7px;font-size:11px}article .top span,article .bottom span{font-size:10px}
+ canvas{height:clamp(200px,28vh,270px)}#timeline{grid-template-columns:44px 1fr;gap:6px}.track{gap:0}
+ .controls .primary{margin-left:0}#stamp{min-width:0}.legend{font-size:11px;padding:9px 2px}.legend .end{display:none}
+ .analysis .muted{font-size:11px}td,th{padding:9px 6px;font-size:12px}#frame{min-width:36px;font-size:15px}
+}
+[hidden]{display:none!important}
+#boards.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+#photo .top{padding:7px 12px}#photo canvas{cursor:default}#photo select{background:#173b41;color:#e8f2ed;border-color:#38616b;padding:2px 6px;font-size:12px}
+#photo .bottom{justify-content:center}
+#finding{padding:11px 18px;background:#ecf5f0;color:#245e54;font-size:13px;border-bottom:1px solid var(--line)}
+#finding[data-kind=gap]{background:#fff6e8;color:#805015}
+#wristStats{border-top:1px solid var(--line);margin-top:14px;padding-top:15px}
+#wristStats .flex{gap:6px 16px}#wristStats #chart{height:134px;cursor:crosshair;touch-action:pan-y}
+#wristStats b{font-weight:600}#common{color:var(--green)}
+#causes{display:flex;gap:6px 10px;flex-wrap:wrap;margin:8px 0}
+#causes button{font-size:12px;background:#f3f7f3}
+#causes button:hover{background:#e6f3eb}
+#boards.pair article{display:block}
+@media(max-width:680px){
+  #boards.arm article#photo{display:block;grid-column:1/-1;order:-1;border-bottom:1px solid #365058}
+  #boards.arm #photo .bottom{display:none}
+  #boards.arm canvas{height:clamp(155px,20vh,205px)}
+  #boards.arm #photo canvas{height:clamp(180px,25vh,250px)}
+  #boards.arm .top{gap:4px}#boards.arm .bottom{min-height:45px}
+  #finding{font-size:12px;padding:8px 10px}#wristStats #chart{height:115px}
+  #boards.arm article:not(#photo){display:block}
+}
+</style>
+</head>
+<body>
+<header><div class="wrap flex mast">
+<svg width="38" height="38" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+<rect width="40" height="40" rx="11" fill="#123d3c"/><path d="M8 27 19 10l13 6-11 15zM14 18l13 6M15 29l11-16" stroke="#b9f779" stroke-width="1.6" stroke-linejoin="round"/><circle cx="26" cy="13" r="3.5" fill="#f4ffe6" stroke="#123d3c"/></svg>
+<div><div class="brand">TENNIS ANALYZER</div><h1>三维姿态复核对照</h1></div>
+<div id="note"></div><span class="end"></span><a id="back" class="back-to-workbench" href="/">返回工作台</a>
+<a href="comparison.json" download>下载对比数据 ↓</a>
+</div></header>
+<main class="wrap">
+<section id="totals" aria-label="全部录像的原始记录和精修结果"></section>
+<section class="panel">
+<div class="toolbar flex"><nav class="tabs" id="tabs" aria-label="选择录像"></nav>
+<span class="muted" id="tag"></span><span class="end muted">拖动可同步旋转</span>
+<select id="view" aria-label="视角"><option value="oblique">斜视</option><option value="front">正面</option><option value="left">左侧</option><option value="right">右侧</option><option value="top">俯视</option></select>
+</div>
+<div id="boards"></div>
+<div id="finding" hidden></div>
+<div class="transport">
+<div id="timeline">
+<div id="labels">原记录<br>M 复核<br>M + X</div>
+<div id="rails"><div id="rows"></div><div id="cursor"></div><input id="scrub" aria-label="选择源帧" type="range" min="0" step="1" value="0"></div>
+</div>
+<div class="flex controls">
+<button id="prev" aria-label="上一帧">−1</button><button id="play" aria-label="播放">▶</button><button id="next" aria-label="下一帧">+1</button>
+<strong id="frame"></strong><span id="stamp"></span>
+<select id="speed" aria-label="速度"><option value=".125">⅛ ×</option><option value=".25" selected>¼ ×</option><option value=".5">½ ×</option><option value="1">1 ×</option></select>
+<button id="gain">下一补回帧</button><button id="gap" hidden>下一缺口</button><button id="hit">下一候选触球</button><a id="open" class="primary end">看原片与三维回放 ↗</a>
+</div>
+</div>
+</section>
+<div class="flex legend">
+<span><i style="background:#249578"></i>持拍臂完整</span><span><i style="background:#8e6bd3"></i>新补回持拍臂</span>
+<span><i style="background:#eabb6a"></i>臂不完整</span><span><i style="background:#cedbd8"></i>躯干不足</span>
+<span class="end">仅显示双目关节　·　左右方向按球员自身区分</span>
+</div>
+<section class="panel analysis">
+<div class="flex"><h2 id="heading">逐档对照</h2><span class="muted end" id="rounds"></span></div>
+<div class="scroll">
+<table><thead><tr><th>姿态来源</th><th>可用骨架</th><th>完整持拍臂</th><th>连续臂帧对</th><th>最长缺臂</th><th>候选触球</th><th>导出耗时</th></tr></thead><tbody id="metrics"></tbody></table>
+</div>
+<p id="cost"></p>
+<section id="wristStats" hidden>
+<div class="flex"><h2>腕点轨迹波动</h2><b id="common"></b><span class="end muted">点击曲线定位源帧</span></div>
+<canvas id="chart" aria-label="按源帧排列的持拍腕三帧偏离，单位毫米"></canvas>
+<div class="flex muted"><span style="color:#996130">━ M + X</span><span style="color:#0b7762">━ 持拍臂精修</span>
+<span>断线处缺少连续三帧双目观测。偏离包含真实加减速。</span><span id="fit" class="end"></span></div>
+<h2 style="margin-top:18px" id="breakdown">缺失原因</h2><div id="causes"></div>
+<p class="muted">按旧版腕点的主要拒绝原因归类，点击可逐帧查看。低置信度、遮挡或串人可能同时发生。</p>
+</section>
+<details id="details"><summary>查看轨迹波动、计时与统计口径</summary>
+<div class="scroll"><table><thead><tr><th>处理方式</th><th>连续骨架帧对</th><th>四个肩髋点齐全</th><th>腕偏离 P95 · 共有</th><th>腕偏离 P95 · 全部</th><th>姿态复核耗时</th></tr></thead><tbody id="motion"></tbody></table></div>
+<p>肩髋四点至少三个有直接双目观测才计为可用骨架。再要求持拍侧肩、肘、腕都通过双目检查才计为完整持拍臂。相邻帧须源帧号连续且媒体时间间隔有效，缺测与计时中断均断开。候选触球列仅统计候选帧上的完整臂。</p>
+<p>腕偏离为连续三帧中间腕点与两端按源时间线性估计位置的距离。共有数据只看各档都有直接观测的三帧组合。全部数据包含高速挥拍时新补回的点。此值包含动作本身的加速和观测波动。</p>
+<p>每次均用独立进程，轮换执行顺序。耗时从进程启动算到写完三维网页与数据，包含读取、模型加载、视频解码、关节和球拍求解。复核只替换可信的同一人双视角整帧姿态，球拍检测沿用原记录。</p>
+</details>
+</section>
+<footer>本机离线复核 · 原始会话与实时评分保持不变。未使用人工三维真值，覆盖率和轨迹连续性不能证明定位精度。</footer>
+</main>
+<script id="payload" type="application/json"><!--DATA--></script>
+<script>
+/*RENDERER*/
+(()=>{
+"use strict";
+const $=id=>document.getElementById(id),S=MotionScene;
+const {summary,tracks}=JSON.parse($("payload").textContent);
+const armOnly=summary.schema==="tennis.arm-comparison.v1",ids=Object.keys(summary.clips);
+const modes=armOnly?["cascade","arm"]:["recorded","m","cascade"];
+const names=armOnly?["M + X","持拍臂精修"]:["原始记录","M 复核","M + X 精修"];
+const first=modes[0],last=modes[modes.length-1];
+if(armOnly){
+  document.querySelector("h1").textContent="三维持拍臂对照";
+  document.title="持拍臂与腕迹 · Tennis Analyzer";
+  $("labels").innerHTML="M + X<br>精修后";
+  $("boards").classList.add("arm","pair");
+  $("totals").setAttribute("aria-label","常规复核和持拍臂精修的覆盖对照");
+  $("gap").hidden=$("finding").hidden=$("wristStats").hidden=false;
+}
+if(location.protocol==="file:")$("back").hidden=true;
+const models={n:"YOLO26-N",m:"YOLO26-M",x:"RTMPose-X",x_context:"RTMPose-X · 扩框"};
+const elem=(tag,parent,text="")=>{const n=document.createElement(tag);n.textContent=text;parent.append(n);return n;};
+const amount=(mode,field)=>ids.reduce((n,k)=>n+field(summary.clips[k].modes[mode]),0);
+const fmt=x=>Number.isFinite(x)?x.toFixed(1)+" mm":"—";
+const secs=x=>x.toFixed(2)+" s";
+const clips=summary.clips;
+let current,group,meta,index,view,timer,dragging;
+const boards=[];
+const allFrames=amount(first,q=>q.frames);
+$("note").textContent=ids.length+" 段原片  ·  共 "+allFrames+" 帧";
+$("rounds").textContent="每档 "+summary.runs+" 轮 · 独立进程耗时中位数";
+for(const [title,get,unit] of [
+  ["可用三维骨架",q=>q.skeleton.frames,"帧"],["完整持拍臂",q=>q.arm.frames,"帧"],
+  ["连续持拍臂帧对",q=>q.arm.links,"对"],["候选触球帧持拍臂",q=>q.contact_arm,"帧"]]){
+  const before=amount(first,get),after=amount(last,get);
+  const d=elem("div",$("totals"));elem("span",d,title);
+  elem("b",d,before===after?after+" "+unit:before+" → "+after);
+  elem("em",d,before===after?"保持不变":"+"+(after-before)+" "+unit);
+}
+for(const [i,mode] of modes.entries()){
+  const card=elem("article",$("boards")),top=elem("div",card,names[i]);top.className="top";
+  const source=elem("span",top),canvas=elem("canvas",card);
+  canvas.setAttribute("aria-label",names[i]+"的三维双目骨架");
+  const bottom=elem("div",card);bottom.className="bottom";
+  const status=elem("b",bottom),error=elem("span",bottom);
+  boards.push({canvas,source,status,error,mode});
+  canvas.onpointerdown=e=>{
+    canvas.setPointerCapture(e.pointerId);
+    dragging={canvas,x:e.clientX,y:e.clientY,base:view.angles};
+  };
+  canvas.onpointermove=e=>{
+    if(dragging?.canvas!==canvas)return;
+    const {base,x,y}=dragging;
+    view.angles=[base[0]+(e.clientX-x)*.01,Math.max(-1.55,Math.min(1.55,base[1]+(e.clientY-y)*.01))];draw();
+  };
+  canvas.onlostpointercapture=()=>{dragging=null;};
+  canvas.ondblclick=()=>{view.angles=S.presets[$("view").value];draw();};
+}
+function draw(){
+  if(!group)return;
+  if(armOnly){drawPhoto();drawChart();}
+  for(const b of boards){
+    const rows=group[b.mode],f=rows[index],key=meta.hand+"_wrist",path=[];
+    const label=models[f.source==="recorded"?meta.recorded_model:f.source]||"RTMPose-X · 重测";
+    b.source.textContent=f.source==="recorded"&&Object.keys(f.stages).length?"保留 "+label:label;
+    b.status.textContent=f.arm?"持拍臂完整":f.torso>=3?"肩肘腕不全":"躯干证据不足";
+    b.status.classList.toggle("gap",!f.arm);
+    const residual=armOnly?f.fit_px:f.wrist_px;
+    b.error.textContent="腕回投 "+(Number.isFinite(residual)?residual.toFixed(1)+" px":"—");
+    if(!b.canvas.clientWidth)continue;
+    for(let j=index;j>=Math.max(0,index-14);j--){
+      const point=rows[j],next=rows[j+1];
+      if(!point.arm||!Number.isFinite(point.pts)||!point.joints[key]||f.pts-point.pts>.48)break;
+      if(j<index&&(!next.continuous||next.frame_id!==point.frame_id+1||next.pts<=point.pts))break;
+      path.push(point.joints[key]);
+    }
+    S.draw(b.canvas,{frames:rows,meta:{geometry:{},hand:meta.hand}},index,{...view,wristPath:path});
+  }
+}
+function show(n){
+  index=Math.max(0,Math.min(group[first].length-1,n));
+  const f=group[first][index];
+  $("frame").textContent="F"+f.frame_id;
+  $("stamp").textContent=Number.isFinite(f.pts)?f.pts.toFixed(3)+" s":"仅帧序";
+  $("prev").disabled=!index;$("next").disabled=index===group[first].length-1;
+  $("scrub").value=index;
+  $("scrub").setAttribute("aria-valuetext","第 "+f.frame_id+" 帧");
+  $("cursor").style.left="calc("+((index+.5)/group[first].length*100)+"% - 1.5px)";
+  if(armOnly)explain(f.frame_id);
+  $("open").href=current+"/index.html#frame="+f.frame_id;
+  draw();
+}
+function stop(){
+  clearTimeout(timer);timer=null;$("play").textContent="▶";$("play").setAttribute("aria-label","播放");
+}
+function step(n){stop();show(n);}
+function toggle(){
+  if(timer){stop();return;}
+  if(index===group[first].length-1)show(0);
+  $("play").textContent="Ⅱ";$("play").setAttribute("aria-label","暂停");
+  function tick(){
+    const a=group[first][index],b=group[first][index+1];
+    if(!b){stop();return;}
+    const dt=b.continuous&&Number.isFinite(a.pts)&&b.pts>a.pts?(b.pts-a.pts)*1000:40;
+    timer=setTimeout(()=>{show(index+1);tick();},dt/Number($("speed").value));
+  }
+  tick();
+}
+function jump(frames){
+  const target=frames.find(n=>n>group[first][index].frame_id)??frames[0];
+  const i=group[first].findIndex(f=>f.frame_id===target);if(i>=0)step(i);
+}
+function table(id,data){
+  const tr=elem("tr",$(id));
+  data.forEach(val=>elem("td",tr,String(val)));
+}
+function choose(key,fid){
+  stop();current=key;meta=clips[key];group=tracks[key];
+  const count=group[first].length;
+  view={center:S.center(group[last]),angles:S.presets[$("view").value],zoom:1.02,only:true};
+  for(const b of $("tabs").children)b.setAttribute("aria-pressed",String(b.dataset.key===key));
+  $("heading").textContent=(meta.label||key)+" · 逐档对照";
+  $("tag").textContent=count+" 帧 · "+(meta.hand==="right"?"右":"左")+"手持拍";
+  $("rows").replaceChildren();$("metrics").replaceChildren();$("motion").replaceChildren();
+  for(const [i,mode] of modes.entries()){
+    const row=elem("div",$("rows"));row.className="track";
+    group[mode].forEach((f,j)=>{
+      const cell=elem("i",row);cell.className=f.arm?(group[first][j].arm?"arm":"add"):f.torso>=3?"partial":"";
+    });
+    const m=meta.modes[mode],arm=m.arm,w=m.wrist_chord_mm;
+    const full=x=>x+" / "+count;
+    table("metrics",[names[i],full(m.skeleton.frames),full(arm.frames),arm.links+" / "+m.intervals,
+                     arm.longest_gap+" 帧",m.contact_arm+" / "+m.contacts,secs(m.medians.wall_s)]);
+    table("motion",[names[i],m.skeleton.links+" / "+m.intervals,full(m.torso4),
+                    fmt(w.common.p95),fmt(w.all.p95),mode==="recorded"?"—":secs(m.medians.review_s)]);
+  }
+  const q=meta.modes[last],st=q.stages,extra=st.x.retries;
+  $("cost").textContent="M "+(meta.recorded_model==="m"?"复用原始记录":"复核 "+st.m.calls+" 帧")+
+    "，X 精修 "+(st.x.calls-extra)+" 帧，另有 "+extra+" 次同帧扩框重测。最终采用 M 新观测 "+st.m.selected+" 帧、X 新观测 "+st.x.selected+" 帧。";
+  if(armOnly){
+    describeClip();
+    loadPhotos(key);
+  }
+  $("gain").disabled=!q.arm_gains.length;$("hit").disabled=!meta.candidates.length;
+  $("scrub").max=count-1;
+  const best=q.arm_gains.find(n=>meta.candidates.includes(n))??
+    q.arm_gains.find(n=>meta.candidates.some(c=>Math.abs(c-n)===1))??q.arm_gains[0]??group[first][0].frame_id;
+  const requested=group[first].findIndex(f=>f.frame_id===(fid??best));
+  show(requested<0?0:requested);
+}
+const issues={missing_pair:"腕点缺少双目配对",bone_outlier:"前臂骨长异常",reprojection:"腕点回投超限",
+  missing_parent:"肘或肩的支撑不足",torso_conflict:"躯干不足",arm_jump:"肘腕同步跳变",outside_mirror:"超出镜区"};
+const viewIssues={low_score:"置信度低",missing_point:"未检出",derived_or_unobserved:"非直接观测"};
+function explain(fid){
+  const note=$("finding"),f=group.arm[index],problem=meta.missing.find(x=>x.frame_id===fid);
+  const parts=[];
+  note.dataset.kind=f.arm?"ok":"gap";
+  if(problem){
+    const views=Object.entries(problem.views).map(([k,r])=>(k==="front"?"正面":"镜面")+(viewIssues[r]||"缺少合格腕点"));
+    parts.push("原缺口 · "+(views.join("、")||issues[problem.reason]||"证据不足"));
+    if(problem.restored){
+      parts.push((problem.source.startsWith("contrast_")?"增强亮度对比后":"同帧重新裁剪后")+"肩肘腕通过双目检查");
+      if(problem.confirmed_by)parts.push("第二组裁剪也支持肘腕位置");
+    }else parts.push("保留缺口，腕迹断开");
+  }else parts.push("两版都通过持拍臂检查");
+  if(f.locked)parts.push("稳迹时固定高速峰值");
+  if(f.adjusted_mm!=null)parts.push("腕点微调 "+fmt(f.adjusted_mm));
+  if(f.chord_mm!=null)parts.push("三帧偏离 "+(group.cascade[index].chord_mm==null?"":fmt(group.cascade[index].chord_mm)+" → ")+fmt(f.chord_mm));
+  note.textContent=parts.join("　·　");
+}
+function describeClip(){
+  const a=meta.modes.cascade,b=meta.modes.arm,x=meta.arm_review;
+  $("gap").disabled=!b.gap_starts.length;
+  const longest=a.arm.longest===b.arm.longest?"仍为 ":"由 "+a.arm.longest+" 帧增至 ";
+  $("cost").textContent="常规复核后，"+x.frames+" 帧进入持拍臂精修。额外运行 RTMPose-X "+x.calls+
+    " 次，补回 "+x.accepted+" 帧。持拍臂最长连续观测"+longest+b.arm.longest+" 帧。";
+  $("common").textContent="共有 "+b.wrist_chord_mm.common.n+" 组三帧的 P95　"+
+    fmt(a.wrist_chord_mm.common.p95)+" → "+fmt(b.wrist_chord_mm.common.p95);
+  const pixels=m=>Number.isFinite(m.wrist_reprojection_px.common.p95)?m.wrist_reprojection_px.common.p95.toFixed(2)+" px":"—";
+  $("fit").textContent="共有腕点回投 P95　"+pixels(a)+" → "+pixels(b);
+  $("breakdown").textContent="原缺失 "+meta.missing.length+" 帧，仍缺 "+(b.frames-b.arm.frames)+" 帧";
+  $("causes").replaceChildren();
+  for(const [key,n] of Object.entries(meta.causes).sort((a,b)=>b[1]-a[1])){
+    const found=n-(meta.remaining[key]||0);
+    const button=elem("button",$("causes"),(issues[key]||"其他")+" "+n+" 帧 · 补回 "+found);
+    button.onclick=()=>jump(meta.missing.filter(x=>x.reason===key).map(x=>x.frame_id));
+  }
+}
+function drawChart(){
+  const {ctx,w,h}=S.context($("chart")),n=group.arm.length;
+  const max=Math.max(10,...modes.map(mode=>meta.modes[mode].wrist_chord_mm.all.peak||0));
+  const ceiling=Math.ceil(max/20)*20;
+  const x=i=>39+(w-47)*(i+.5)/n,y=mm=>h-16-(h-36)*mm/ceiling;
+  ctx.font="11px system-ui";ctx.fillStyle="#627779";
+  for(const mm of [0,ceiling/2,ceiling]){
+    S.path(ctx,[[39,y(mm)],[w-8,y(mm)]],"#e3ece8");
+    ctx.fillText(mm===0?"0 mm":String(mm),2,y(mm)+4);
+  }
+  for(const mode of modes){
+    const color=mode==="arm"?"#0b7762":"#bb824c";
+    let line=[];
+    function finish(){
+      if(line.length===1)S.disk(ctx,line[0],1.7,color);
+      else S.path(ctx,line,color,mode==="arm"?1.9:1.4);
+      line=[];
+    }
+    group[mode].forEach((f,i)=>{
+      if(!Number.isFinite(f.chord_mm)){finish();return;}
+      line.push([x(i),y(f.chord_mm)]);
+    });
+    finish();
+    const value=group[mode][index].chord_mm;
+    if(value!=null)S.disk(ctx,[x(index),y(value)],3.5,color,"white",1);
+  }
+  S.path(ctx,[[x(index),11],[x(index),h-12]],"#244e4e",1.3,[3,3]);
+  ctx.fillText("F"+group.arm[index].frame_id,Math.min(w-34,x(index)+4),13);
+}
+let photo,layer,reader,loading;
+function drawPhoto(){
+  if(!photo||!reader)return;
+  const {ctx,w,h}=S.context(photo),image=reader(index,"both");
+  if(!image?.naturalWidth)return;
+  const [a,b,c,d]=meta.rect,k=Math.min(w/(c-a),h/(d-b));
+  const convert=p=>[w/2+(p[0]-(a+c)/2)*k,h/2+(p[1]-(b+d)/2)*k];
+  ctx.drawImage(image,...convert([a,b]),(c-a)*k,(d-b)*k);
+  if(layer.value==="clean")return;
+  const points=group[layer.value][index].pixels;
+  for(const view of points){
+    let lastPoint=null;
+    for(const point of view){
+      if(!point){lastPoint=null;continue;}
+      const p=convert(point),tint=layer.value==="cascade"?"#ffd182":"#a8ffac";
+      if(lastPoint){S.path(ctx,[lastPoint,p],"#123c47",4);S.path(ctx,[lastPoint,p],tint,2);}
+      S.disk(ctx,p,3.6,tint,"#0b3034",1.2);lastPoint=p;
+    }
+  }
+}
+async function loadPhotos(key){
+  // Reuse the sibling export. Never execute its scripts or display a
+  // different clip's image while a new selection is loading.
+  if(!photo)return;
+  loading?.abort();
+  const request=loading=new AbortController();
+  reader=null;
+  const {ctx,w,h}=S.context(photo);
+  S.text(ctx,"正在读取同帧画面",w/2,h/2);
+  try{
+    const response=await fetch(key+"/index.html",{signal:request.signal});
+    if(!response.ok)throw Error();
+    const source=await response.text();
+    if(request!==loading)return;
+    const marker='<script type="application/json" id="bundle">';
+    const at=source.indexOf(marker);
+    if(at<0)throw Error();
+    const data=JSON.parse(source.slice(at+marker.length,source.indexOf("<"+"/script>",at)));
+    if(!data.meta.preview.original_pixels||data.meta.hashes.video!==meta.hashes.video||
+       data.meta.hashes.frame_journal!==meta.hashes.frame_journal||data.images.length!==group.arm.length||
+       data.frames.length!==group.arm.length||data.frames.some((f,i)=>f.frame_id!==group.arm[i].frame_id||f.pts!==group.arm[i].pts))throw Error();
+    meta.rect=data.meta.preview.rect;
+    reader=MotionSource.loader({images:data.images},drawPhoto);
+    drawPhoto();
+  }catch(error){
+    if(request===loading)S.text(ctx,"请打开原片回放核对画面",w/2,h/2);
+  }
+}
+if(armOnly){
+  $("gap").onclick=()=>jump(meta.modes.arm.gap_starts);
+  $("chart").onclick=e=>step(Math.floor((e.offsetX-39)/(e.currentTarget.clientWidth-47)*group.arm.length));
+  if(location.protocol!=="file:"){
+    const card=elem("article",$("boards"));card.id="photo";
+    $("boards").insertBefore(card,$("boards").children[1]);
+    $("boards").classList.remove("pair");
+    const top=elem("div",card,"同帧原片");top.className="top";
+    layer=elem("select",top);layer.id="layer";layer.setAttribute("aria-label","原片叠加");
+    for(const [value,label] of [["arm","精修观测"],["cascade","M + X 观测"],["clean","仅原片"]]){
+      const o=elem("option",layer,label);o.value=value;
+    }
+    layer.onchange=drawPhoto;
+    photo=elem("canvas",card);photo.id="source";
+    elem("div",card,"肩、肘、腕二维检测点 · 正面与镜面").className="bottom";
+  }
+}
+for(const key of ids){
+  const b=elem("button",$("tabs"),clips[key].label||key);b.dataset.key=key;
+  b.onclick=()=>choose(key);
+}
+$("view").onchange=()=>{view.angles=S.presets[$("view").value];draw();};
+$("scrub").oninput=()=>step(Number($("scrub").value));
+$("prev").onclick=()=>step(index-1);$("next").onclick=()=>step(index+1);$("play").onclick=toggle;
+$("gain").onclick=()=>jump(meta.modes[last].arm_gains);$("hit").onclick=()=>jump(meta.candidates);
+addEventListener("resize",draw);
+addEventListener("keydown",e=>{
+  if(["SELECT","INPUT","BUTTON","SUMMARY","A"].includes(e.target.tagName))return;
+  if(e.key==="ArrowLeft")step(index-1);
+  else if(e.key==="ArrowRight")step(index+1);
+  else if(e.code==="Space")toggle();
+  else return;
+  e.preventDefault();
+});
+function load(){
+  const args=new URLSearchParams(location.hash.slice(1)),clip=args.get("clip"),n=args.get("frame");
+  choose(ids.includes(clip)?clip:ids[0],n!==null&&/^\d+$/.test(n)?Number(n):undefined);
+}
+addEventListener("hashchange",load);
+load();
+})();
+</script>
+</body>
+</html>

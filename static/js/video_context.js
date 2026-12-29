@@ -1,4 +1,14 @@
 // Per-upload state stays independent of the history player's assignment and shared camera settings.
+function updateFileMotionLinks(id) {
+  const path = "/static/file_motion.html";
+  const header = $("header-file-motion"), sidebar = $("file-motion");
+  header.href = id ? path + "?video_id=" + encodeURIComponent(id) : path;
+  header.title = id ? "打开当前视频的三维动作分析" : "选择本地视频，离线分析三维动作";
+  sidebar.hidden = !id;
+  if (id) sidebar.href = header.href;
+  else sidebar.removeAttribute("href");
+}
+
 function resetUpload() {
   state.uploadController?.abort();
   state.uploadController = null;
@@ -12,6 +22,7 @@ function resetUpload() {
   state.uploadGeneration = (state.uploadGeneration || 0) + 1;
   state.previewRequestId = (state.previewRequestId || 0) + 1;
   state.videoId = state.videoName = "";
+  updateFileMotionLinks("");
   state.videoProfile = null;
   state.videoProfiles = [];
   state.matchingVideo = false;
@@ -39,53 +50,12 @@ async function uploadLocalVideo() {
   const generation = resetUpload();
   if (!file) return;
   const note = $("video-upload-status");
-  const suffix = /\.(mp4|mov|mkv|avi|webm|m4v)$/i.exec(file.name)?.[0].toLowerCase();
-  if (!suffix || !file.size || file.size > 2 * 1024 ** 3) {
-    note.textContent = suffix ? "请选择不超过 2 GB 的非空视频" : "请选择 MP4、MOV、MKV、AVI、WebM 或 M4V 视频";
-    note.setAttribute("data-error","");
-    return;
-  }
   const controller = state.uploadController = new AbortController();
-  const {signal} = controller;
-  let videoId, checking = true;
-  try {
-    // A tab may outlive its local service. Resolve the current token before
-    // streaming bytes so a rejected request cannot reset an in-flight upload.
-    for (let attempt=0; attempt<2; attempt++) {
-      checking = true;
-      note.textContent = attempt ? "正在重新连接本机服务…" : "正在连接本机服务…";
-      const config = await (await api("/api/config", {signal})).json();
-      if (signal.aborted) return;
-      if (!config.token) throw Error("无法读取本机配置，请刷新页面");
-      state.token = config.token;
-      checking = false;
-      note.textContent = file.name + " · 正在上传到本机…";
-      try {
-        const response = await api("/api/video/upload", {
-          method:"POST", body:file, signal,
-          headers:{"Content-Type":"application/octet-stream","X-Video-Suffix":suffix}
-        });
-        const result = await response.json();
-        if (!result.video_id) throw Error("未收到录像编号，请检查本机服务");
-        videoId = result.video_id;
-        break;
-      } catch (error) {
-        // Only a definite rejection can be replayed without creating a second copy.
-        if (signal.aborted || attempt || error.status !== 403) throw error;
-      }
-    }
-  } catch (error) {
-    if (generation !== state.uploadGeneration) return;
-    note.setAttribute("data-error","");
-    note.textContent = error instanceof TypeError
-      ? checking ? "无法连接本机服务，请在服务恢复后重试。" : "上传连接中断，请重试。若文件已移动，请重新选择。"
-      : "上传失败：" + error.message;
-    $("retry-upload").hidden = false;
-    return;
-  } finally {
-    if (state.uploadController === controller) state.uploadController = null;
-  }
-  if (generation !== state.uploadGeneration) return;
+  const videoId = await uploadVideoFile(file, {
+    note, retry:$("retry-upload"), signal:controller.signal, onToken:token=>{state.token = token;}
+  });
+  if (state.uploadController === controller) state.uploadController = null;
+  if (!videoId || generation !== state.uploadGeneration) return;
   try {
     await matchUpload(videoId, file.name);
   } catch (error) {
@@ -108,6 +78,7 @@ async function matchUpload(id, name) {
   const generation = state.uploadGeneration;
   state.videoId = id;
   state.videoName = name;
+  updateFileMotionLinks(id);
   state.matchingVideo = true;
   $("mapped_stream_id").disabled = true;
   $("video-upload-status").textContent = name + " · 正在比对原片和历史画面…";
